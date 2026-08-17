@@ -130,6 +130,12 @@ pub const REPORT_STATUS_POSITIVE: &str = "positive";
 /// `(MAX(study_date), patient.id)`：`cursor_id == 0` 表示第一页；否则从
 /// `(cursor_date, cursor_id)` 之后继续（日期 NULL 排在最后，按 id 递增）。
 /// 内部取 `limit + 1` 行以判定 `has_more`。
+///
+/// keyset 现实（审查 I-2）：游标键是聚合 `MAX(study_date)`，翻页条件只能放在 HAVING，
+/// 无法下推为索引条件——每页仍需对该机构做全量 GROUP BY + Sort，`避免深翻页 O(n)`
+/// 并未完全达成（受益的是筛选本身下推到 `study_filter` CTE，以及 0028 的
+/// `studies_institution_date_idx` 加速日期范围扫描）。P2 优化方向：物化
+/// `patients.latest_study_date`（入库时维护），使游标条件落到普通 WHERE、走索引。
 #[allow(clippy::too_many_arguments)]
 pub async fn list_patients(
     pool: &PgPool,
