@@ -6,6 +6,7 @@
 use chrono::{NaiveDate, NaiveTime};
 use serde::Serialize;
 use sqlx::PgPool;
+use uuid::Uuid;
 
 use crate::DbError;
 
@@ -94,21 +95,80 @@ pub struct SeriesSummary {
     pub instance_count: i32,
 }
 
+/// [`list_patients`] 的分页结果：`patients` 已按 `limit` 截断，`has_more` 指示是否还有下一页。
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct PatientPage {
+    pub patients: Vec<PatientSummary>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct FilterDevice {
+    pub id: Uuid,
+    pub name: String,
+}
+
+/// 病人列表筛选条的候选值（设备下拉 + 模态下拉）。
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct PatientFilterOptions {
+    pub devices: Vec<FilterDevice>,
+    pub modalities: Vec<String>,
+}
+
+/// 报告状态筛选：`pending`（无报告或 draft）/ `submitted`（待审）/ `signed`（已签发）/
+/// `positive`（阳性报告）。空字符串表示不筛选。
+pub const REPORT_STATUS_PENDING: &str = "pending";
+pub const REPORT_STATUS_SUBMITTED: &str = "submitted";
+pub const REPORT_STATUS_SIGNED: &str = "signed";
+pub const REPORT_STATUS_POSITIVE: &str = "positive";
+
 /// 搜索一个机构下的病人。搜索文本按字面量包含匹配，不把 `%`/`_` 当通配符。
+///
+/// 组合筛选（全部可选）：`from_date`/`to_date` 限定 study_date 范围；`device_id` 经
+/// `series.source_device_fk` EXISTS 过滤；`modality` 匹配 `studies.modalities`；
+/// `report_status` 按 [`REPORT_STATUS_*`] 常量过滤。分页为 keyset 游标
+/// `(MAX(study_date), patient.id)`：`cursor_id == 0` 表示第一页；否则从
+/// `(cursor_date, cursor_id)` 之后继续（日期 NULL 排在最后，按 id 递增）。
+/// 内部取 `limit + 1` 行以判定 `has_more`。
+#[allow(clippy::too_many_arguments)]
 pub async fn list_patients(
     pool: &PgPool,
     institution_id: i64,
     user_id: i64,
     is_admin: bool,
     query: &str,
+    from_date: Option<NaiveDate>,
+    to_date: Option<NaiveDate>,
+    device_id: Option<Uuid>,
+    modality: Option<&str>,
+    report_status: Option<&str>,
+    cursor_date: Option<NaiveDate>,
+    cursor_id: i64,
     limit: i64,
-    offset: i64,
-) -> Result<Vec<PatientSummary>, DbError> {
+) -> Result<PatientPage, DbError> {
     let normalized = pacs_core::normalize_person_name(query);
     let id_pattern = contains_pattern(query);
     let name_pattern = contains_pattern(&normalized);
     let rows: Vec<PatientRow> = sqlx::query_as(
-        "SELECT p.id, p.patient_id, p.issuer_of_patient_id, p.name, p.birth_date, p.sex,
+        "WITH study_filter AS (
+             SELECT st.id, st.patient_fk, st.study_date
+             FROM studies st
+             LEFT JOIN diagnostic_reports r ON r.study_fk = st.id
+             WHERE st.institution_id = $1
+               AND st.storage_tier <> 'quarantine'
+               AND ($7::date IS NULL OR st.study_date >= $7)
+               AND ($8::date IS NULL OR st.study_date <= $8)
+               AND ($9::uuid IS NULL OR EXISTS (
+                    SELECT 1 FROM series s
+                    WHERE s.study_fk = st.id AND s.source_device_fk = $9))
+               AND ($10::text IS NULL OR st.modalities @> ARRAY[$10])
+               AND ($11::text IS NULL OR $11::text = '' OR
+                    ($11 = 'pending' AND (r.id IS NULL OR r.status = 'draft'))
+                    OR ($11 = 'submitted' AND r.status = 'submitted')
+                    OR ($11 = 'signed' AND r.status = 'signed')
+                    OR ($11 = 'positive' AND r.is_positive))
+         )
+         SELECT p.id, p.patient_id, p.issuer_of_patient_id, p.name, p.birth_date, p.sex,
                 COUNT(DISTINCT st.id)::BIGINT,
                 COUNT(DISTINCT se.id)::BIGINT,
                 COALESCE(SUM(se.number_of_instances), 0)::BIGINT,
@@ -118,8 +178,7 @@ pub async fn list_patients(
                 COUNT(DISTINCT st.id) FILTER (WHERE r.status IN ('draft','amending') AND r.author_fk <> $2)::BIGINT,
                 COUNT(DISTINCT st.id) FILTER (WHERE r.status = 'signed')::BIGINT
          FROM patients p
-         JOIN studies st ON st.patient_fk = p.id AND st.institution_id = $1
-              AND st.storage_tier <> 'quarantine'
+         JOIN study_filter st ON st.patient_fk = p.id
          JOIN series se ON se.study_fk=st.id
          LEFT JOIN dicom_devices d ON d.id=se.source_device_fk
          LEFT JOIN diagnostic_reports r ON r.study_fk=st.id
@@ -130,8 +189,13 @@ pub async fn list_patients(
            AND ($4 = '' OR p.patient_id ILIKE $5 ESCAPE '\\'
                 OR p.name_normalized LIKE $6 ESCAPE '\\')
          GROUP BY p.id
-         ORDER BY MAX(st.study_date) DESC NULLS LAST, p.patient_id, p.id
-         LIMIT $7 OFFSET $8",
+         HAVING $13 = 0
+             OR ($12 IS NULL AND MAX(st.study_date) IS NULL AND p.id > $13)
+             OR ($12 IS NOT NULL AND (MAX(st.study_date) IS NULL
+                  OR MAX(st.study_date) < $12
+                  OR (MAX(st.study_date) = $12 AND p.id > $13)))
+         ORDER BY MAX(st.study_date) DESC NULLS LAST, p.id
+         LIMIT $14",
     )
     .bind(institution_id)
     .bind(user_id)
@@ -139,13 +203,20 @@ pub async fn list_patients(
     .bind(query)
     .bind(id_pattern)
     .bind(name_pattern)
-    .bind(limit)
-    .bind(offset)
+    .bind(from_date)
+    .bind(to_date)
+    .bind(device_id)
+    .bind(modality)
+    .bind(report_status)
+    .bind(cursor_date)
+    .bind(cursor_id)
+    .bind(limit + 1)
     .fetch_all(pool)
     .await?;
 
-    Ok(rows
-        .into_iter()
+    let has_more = rows.len() as i64 > limit;
+    let rows = rows.into_iter().take(limit as usize);
+    let patients = rows
         .map(
             |(
                 id,
@@ -179,7 +250,61 @@ pub async fn list_patients(
                 signed_studies,
             },
         )
-        .collect())
+        .collect();
+
+    Ok(PatientPage { patients, has_more })
+}
+
+/// 病人列表筛选条的候选值：机构内有可见序列的设备 + 出现的模态（升序、去重）。
+pub async fn list_patient_filter_options(
+    pool: &PgPool,
+    institution_id: i64,
+    user_id: i64,
+    is_admin: bool,
+) -> Result<PatientFilterOptions, DbError> {
+    let devices: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT DISTINCT d.id, d.name
+         FROM dicom_devices d
+         JOIN series se ON se.source_device_fk = d.id
+         JOIN studies st ON st.id = se.study_fk
+         WHERE st.institution_id = $1
+           AND st.storage_tier <> 'quarantine'
+           AND ($2 OR (d.status='active' AND se.source_status='trusted'
+                AND EXISTS(SELECT 1 FROM user_device_grants g
+                           WHERE g.user_fk=$3 AND g.device_fk=d.id)))
+         ORDER BY d.name",
+    )
+    .bind(institution_id)
+    .bind(is_admin)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    let modalities: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT unnest(st.modalities) AS modality
+         FROM studies st
+         WHERE st.institution_id = $1
+           AND st.storage_tier <> 'quarantine'
+           AND cardinality(st.modalities) > 0
+           AND ($2 OR EXISTS (
+                SELECT 1 FROM series se
+                JOIN dicom_devices d ON d.id = se.source_device_fk AND d.status = 'active'
+                JOIN user_device_grants g ON g.device_fk = d.id AND g.user_fk = $3
+                WHERE se.study_fk = st.id AND se.source_status = 'trusted'))
+         ORDER BY modality",
+    )
+    .bind(institution_id)
+    .bind(is_admin)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(PatientFilterOptions {
+        devices: devices
+            .into_iter()
+            .map(|(id, name)| FilterDevice { id, name })
+            .collect(),
+        modalities,
+    })
 }
 
 pub async fn list_patient_studies(

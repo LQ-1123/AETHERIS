@@ -100,7 +100,9 @@ pub use window_presets::{
     list_user_window_presets, rename_user_window_preset,
 };
 pub use worklist::{
-    PatientSummary, SeriesSummary, StudySummary, list_patient_studies, list_patients,
+    FilterDevice, PatientFilterOptions, PatientPage, PatientSummary, REPORT_STATUS_PENDING,
+    REPORT_STATUS_POSITIVE, REPORT_STATUS_SIGNED, REPORT_STATUS_SUBMITTED, SeriesSummary,
+    StudySummary, list_patient_filter_options, list_patient_studies, list_patients,
     list_study_series,
 };
 

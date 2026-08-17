@@ -3,9 +3,9 @@
 use crate::ai::AiState;
 use crate::mpr::{MprMetadata, MprRenderOptions, PixelStatistics, Plane, ProjectionMode, RoiShape};
 use crate::remote::{
-    AdminUser, ClinicalWorkItem, DiagnosticReport, DicomDevice, DownloadProgress, PatientSummary,
-    RemoteState, RemoteUser, ReportTemplate, ReportVersion, SeriesSourceEntry, SeriesSummary,
-    StudySummary, UserWindowPreset,
+    AdminUser, ClinicalWorkItem, DiagnosticReport, DicomDevice, DownloadProgress,
+    PatientFilterOptions, PatientListResponse, RemoteState, RemoteUser, ReportTemplate,
+    ReportVersion, SeriesSourceEntry, SeriesSummary, StudySummary, UserWindowPreset,
 };
 use crate::state::{SeriesMetadata, ViewerState};
 use pacs_ai::{SegmentationEngine, SegmentationRequest, SegmentationResult};
@@ -685,11 +685,35 @@ pub async fn replace_user_device_grants(
 pub async fn list_patients(
     query: String,
     limit: u32,
-    offset: u64,
+    from_date: Option<String>,
+    to_date: Option<String>,
+    device_id: Option<String>,
+    modality: Option<String>,
+    report_status: Option<String>,
+    cursor: Option<String>,
     state: State<'_, RemoteState>,
-) -> Result<Vec<PatientSummary>, String> {
+) -> Result<PatientListResponse, String> {
     state
-        .list_patients(&query, limit, offset)
+        .list_patients(
+            &query,
+            limit,
+            from_date.as_deref(),
+            to_date.as_deref(),
+            device_id.as_deref(),
+            modality.as_deref(),
+            report_status.as_deref(),
+            cursor.as_deref(),
+        )
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn list_patient_filter_options(
+    state: State<'_, RemoteState>,
+) -> Result<PatientFilterOptions, String> {
+    state
+        .list_patient_filter_options()
         .await
         .map_err(|error| error.to_string())
 }

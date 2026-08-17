@@ -112,6 +112,7 @@ fn main() {
             commands::list_user_device_grants,
             commands::replace_user_device_grants,
             commands::list_patients,
+            commands::list_patient_filter_options,
             commands::list_patient_studies,
             commands::list_study_series,
             commands::list_shared_annotations,

@@ -9,7 +9,9 @@ import type {
   DicomDevice,
   DicomRevision,
   ImportTransferResponse,
-  PatientSummary,
+  PatientListFilters,
+  PatientListResponse,
+  PatientFilterOptions,
   MprMetadata,
   MprPlane,
   MprProjectionMode,
@@ -540,10 +542,26 @@ export async function localStackInfo(): Promise<LocalModeInfo | null> {
 export async function listPatients(
   query: string,
   limit: number,
-  offset: number,
-): Promise<PatientSummary[]> {
+  filters: PatientListFilters,
+  cursor: string | null,
+): Promise<PatientListResponse> {
   const invoke = await getInvoke();
-  return invoke<PatientSummary[]>('list_patients', { query, limit, offset });
+  return invoke<PatientListResponse>('list_patients', {
+    query,
+    limit,
+    fromDate: filters.fromDate || null,
+    toDate: filters.toDate || null,
+    deviceId: filters.deviceId || null,
+    modality: filters.modality || null,
+    reportStatus: filters.reportStatus || null,
+    cursor,
+  });
+}
+
+/** 病人列表筛选条的候选值（设备下拉 + 模态下拉）。 */
+export async function listPatientFilterOptions(): Promise<PatientFilterOptions> {
+  const invoke = await getInvoke();
+  return invoke<PatientFilterOptions>('list_patient_filter_options');
 }
 
 export async function listPatientStudies(patientId: number): Promise<StudySummary[]> {
