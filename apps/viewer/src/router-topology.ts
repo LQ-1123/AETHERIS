@@ -204,10 +204,11 @@ function drawEdge(
 }
 
 function fitLabel(context: CanvasRenderingContext2D, value: string, width: number): string {
-  if (context.measureText(value).width <= width) return value;
-  let end = value.length;
-  while (end > 1 && context.measureText(`${value.slice(0, end)}...`).width > width) end -= 1;
-  return `${value.slice(0, end)}...`;
+  const text = value ?? '';
+  if (context.measureText(text).width <= width) return text;
+  let end = text.length;
+  while (end > 1 && context.measureText(`${text.slice(0, end)}...`).width > width) end -= 1;
+  return `${text.slice(0, end)}...`;
 }
 
 function statusColor(status: TopologyStatus): string {

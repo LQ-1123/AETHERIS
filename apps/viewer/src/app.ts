@@ -4985,7 +4985,7 @@ export class App {
       const kind = document.createElement('span');
       kind.textContent = `${revisionKindLabel(revision.derivation_kind)} · ${revision.reason}`;
       const created = document.createElement('small');
-      created.textContent = `${new Date(revision.created_at).toLocaleString('zh-CN')} · ${revision.file_sha256_hex.slice(0, 12)}`;
+      created.textContent = `${new Date(revision.created_at).toLocaleString('zh-CN')} · ${(revision.file_sha256_hex ?? '').slice(0, 12)}`;
       detail.append(kind, created);
       row.append(version, detail);
       if (this.canEditDicomTags() && !revision.is_current) {

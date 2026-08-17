@@ -192,12 +192,14 @@ export class RouterPanel {
   }
 }
 
-function destinationStatusText(destination: RouteDestination): string {
+export function destinationStatusText(destination: RouteDestination): string {
   if (!destination.enabled) return '已停用';
   if (destination.status === 'online') {
     return `在线${destination.last_latency_ms == null ? '' : ` · ${destination.last_latency_ms} ms`}`;
   }
-  return ({ offline: '离线', unknown: '未检测' })[destination.status];
+  // 覆盖 TopologyStatus 全部取值（online/recent/offline/unknown/disabled），
+  // 未知状态兜底，避免返回 undefined 导致 fitLabel 的 .slice 崩溃。
+  return ({ recent: '近期在线', offline: '离线', unknown: '未检测', disabled: '已停用' })[destination.status] ?? '未知';
 }
 
 function destinationEndpoint(destination: RouteDestination): string {

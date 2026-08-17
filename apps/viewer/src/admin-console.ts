@@ -753,7 +753,7 @@ export class AdminConsole {
       entry.study_instance_uid ? `Study ${entry.study_instance_uid}` : '',
       entry.patient_id ? `病人 ${entry.patient_id}` : '',
       entry.client_ip ? `IP ${entry.client_ip}` : '',
-      entry.detail ? `详情 ${JSON.stringify(entry.detail).slice(0, 120)}` : '',
+      entry.detail ? `详情 ${(JSON.stringify(entry.detail) ?? '').slice(0, 120)}` : '',
     ]
       .filter(Boolean)
       .join(' · ');
