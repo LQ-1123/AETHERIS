@@ -33,6 +33,12 @@ pub fn routes(state: WebState, auth: Arc<AuthService>) -> Router {
         .route("/series-sources", get(series_sources))
         .route("/worklist/{work_id}/assign", post(assign))
         .with_state(state.clone())
+        // 审计查询端点(Phase 0 审计补链):路由注册在 routes::audit_routes,
+        // 挂进 admin 子树随 clinical_routes 一起在 /api/v1 下提供
+        .merge(crate::routes::audit_routes(
+            state.clone(),
+            Arc::clone(&auth),
+        ))
         .layer(axum::middleware::from_fn(move |request, next| {
             let auth = Arc::clone(&admin_auth);
             async move { pacs_auth::require(auth, Permission::ManageUsers, request, next).await }
@@ -980,14 +986,8 @@ async fn audit(
     action: pacs_auth::audit::Action,
     detail: serde_json::Value,
 ) {
-    pacs_auth::audit::record(
-        &state.pool,
-        action,
-        pacs_auth::audit::Outcome::Success,
-        pacs_auth::audit::Entry::for_user(identity.user_id, &identity.username, identity.role)
-            .with_detail(detail),
-    )
-    .await;
+    // 共享实现已提取到 routes::audit(Phase 0 审计补链,供 qido/worklist/wado/transfers 复用)
+    crate::routes::audit(state, identity, action, detail).await;
 }
 
 #[derive(Debug)]

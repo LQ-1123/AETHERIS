@@ -65,7 +65,25 @@ async fn patients(
     )
     .await
     .map_err(WorklistError::db)?;
+    // 病人列表搜索入审计（Phase 0 审计补链）：只加审计调用，不动查询逻辑。
+    crate::routes::audit(
+        &state,
+        &identity,
+        pacs_auth::audit::Action::QueryImages,
+        serde_json::json!({
+            "match": params.query.trim(),
+            "result_count": rows.len(),
+            "wildcard": query_is_unbounded(&params.query),
+        }),
+    )
+    .await;
     Ok(Json(rows))
+}
+
+/// 病人搜索的通配标记:含 `%`/`*`/`_` 是通配;空串是列出全部(万能匹配)。
+fn query_is_unbounded(query: &str) -> bool {
+    let trimmed = query.trim();
+    trimmed.is_empty() || trimmed.contains('%') || trimmed.contains('*') || trimmed.contains('_')
 }
 
 async fn patient_studies(

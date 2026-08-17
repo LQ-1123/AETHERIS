@@ -325,6 +325,23 @@ async fn create_export(
         },
     )
     .await?;
+    // 导出入审计（Phase 0 审计补链）：导出类型 + 对象计数。
+    // 服务账号（无用户身份）不在此处审计 —— 服务账号的调用轨迹由
+    // service_accounts 侧记录，不混入用户审计。
+    if let Some(user) = user {
+        crate::routes::audit(
+            &state,
+            &user,
+            pacs_auth::audit::Action::ExportImages,
+            json!({
+                "export_type": if input.series_instance_uid.is_some() { "series" } else { "study" },
+                "study_instance_uid": input.study_instance_uid,
+                "series_instance_uid": input.series_instance_uid,
+                "object_count": sources.len(),
+            }),
+        )
+        .await;
+    }
     Ok((StatusCode::ACCEPTED, Json(json!({"job": job}))))
 }
 

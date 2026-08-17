@@ -30,6 +30,8 @@ pub enum Action {
     QueryImages,
     /// 取回影像(WADO-RS / C-MOVE / C-GET)。
     RetrieveImages,
+    /// 导出影像(归档 ZIP 导出)。
+    ExportImages,
     /// 上传影像(STOW-RS / C-STORE)。
     StoreImages,
     DeleteImages,
@@ -63,6 +65,7 @@ impl Action {
             Self::UserDeactivated => "user_deactivated",
             Self::QueryImages => "query_images",
             Self::RetrieveImages => "retrieve_images",
+            Self::ExportImages => "export_images",
             Self::StoreImages => "store_images",
             Self::DeleteImages => "delete_images",
             Self::ViewAuditLog => "view_audit_log",
@@ -233,6 +236,7 @@ mod tests {
             Action::UserDeactivated,
             Action::QueryImages,
             Action::RetrieveImages,
+            Action::ExportImages,
             Action::StoreImages,
             Action::DeleteImages,
             Action::ViewAuditLog,
