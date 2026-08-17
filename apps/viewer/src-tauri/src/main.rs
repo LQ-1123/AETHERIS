@@ -114,6 +114,7 @@ fn main() {
             commands::resolve_series_source,
             commands::list_users,
             commands::audit_log_get,
+            commands::workload_get,
             commands::list_user_device_grants,
             commands::replace_user_device_grants,
             commands::list_user_permission_grants,

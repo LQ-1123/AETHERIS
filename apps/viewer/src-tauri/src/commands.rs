@@ -5,8 +5,8 @@ use crate::mpr::{MprMetadata, MprRenderOptions, PixelStatistics, Plane, Projecti
 use crate::remote::{
     AdminUser, AuditLogFilters, AuditLogPage, ClinicalWorkItem, DiagnosticReport, DicomDevice,
     DownloadProgress, PatientFilterOptions, PatientListResponse, RemoteState, RemoteUser,
-    ReportTemplate, ReportVersion, ReviewQueueEntry, SeriesSourceEntry, SeriesSummary, StudySummary,
-    UserWindowPreset,
+    ReportTemplate, ReportVersion, ReviewQueueEntry, SeriesSourceEntry, SeriesSummary,
+    StudySummary, UserWindowPreset, WorkloadFilters, WorkloadSummary,
 };
 use crate::state::{SeriesMetadata, ViewerState};
 use pacs_ai::{SegmentationEngine, SegmentationRequest, SegmentationResult};
@@ -712,6 +712,17 @@ pub async fn audit_log_get(
 ) -> Result<AuditLogPage, String> {
     state
         .audit_log_get(&filters)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn workload_get(
+    filters: WorkloadFilters,
+    state: State<'_, RemoteState>,
+) -> Result<WorkloadSummary, String> {
+    state
+        .workload_get(&filters)
         .await
         .map_err(|error| error.to_string())
 }

@@ -158,6 +158,52 @@ pub struct AuditLogFilters {
     pub offset: Option<i64>,
 }
 
+/// 单个分组的工作量指标（对应 `GET /admin/workload` 的 groups 项）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkloadGroup {
+    pub group: String,
+    pub group_id: Option<String>,
+    pub written: i64,
+    pub signed: i64,
+    pub reviewed: i64,
+    pub rejected: i64,
+    /// 退回率 0..1；无审核决策时为 null。
+    pub reject_rate: Option<f64>,
+    /// 平均书写耗时（小时）；无可计算行时为 null。
+    pub avg_hours: Option<f64>,
+}
+
+/// 合计指标（跨分组汇总）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkloadTotals {
+    pub written: i64,
+    pub signed: i64,
+    pub reviewed: i64,
+    pub rejected: i64,
+    pub reject_rate: Option<f64>,
+    pub avg_hours: Option<f64>,
+}
+
+/// 工作量统计结果：分组列表 + 合计。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkloadSummary {
+    pub groups: Vec<WorkloadGroup>,
+    pub total: WorkloadTotals,
+}
+
+/// `GET /admin/workload` 的筛选参数。全部可选。
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct WorkloadFilters {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    /// 分组维度：doctor | institution | day。
+    pub group_by: Option<String>,
+    /// 只看某位用户（书写按作者、签发按签发人、审核按审核人）。
+    pub user_id: Option<i64>,
+    /// 额外限定机构。与调用方机构不同时返回空结果（同 `audit_log` 口径）。
+    pub institution_id: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClinicalWorkItem {
     pub id: String,
@@ -819,6 +865,36 @@ impl RemoteState {
         }
         if let Some(offset) = filters.offset {
             url.query_pairs_mut().append_pair("offset", &offset.to_string());
+        }
+        self.get_json(url).await
+    }
+
+    /// `GET /admin/workload`：查询工作量统计，筛选参数全部可选。
+    pub async fn workload_get(
+        &self,
+        filters: &WorkloadFilters,
+    ) -> Result<WorkloadSummary, RemoteError> {
+        let mut url = self.session_url("api/v1/admin/workload").await?;
+        if let Some(from) = filters.from.as_deref().filter(|value| !value.is_empty()) {
+            url.query_pairs_mut().append_pair("from", from);
+        }
+        if let Some(to) = filters.to.as_deref().filter(|value| !value.is_empty()) {
+            url.query_pairs_mut().append_pair("to", to);
+        }
+        if let Some(group_by) = filters
+            .group_by
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
+            url.query_pairs_mut().append_pair("group_by", group_by);
+        }
+        if let Some(user_id) = filters.user_id {
+            url.query_pairs_mut()
+                .append_pair("user_id", &user_id.to_string());
+        }
+        if let Some(institution_id) = filters.institution_id {
+            url.query_pairs_mut()
+                .append_pair("institution_id", &institution_id.to_string());
         }
         self.get_json(url).await
     }
