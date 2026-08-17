@@ -39,6 +39,9 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   store_images: '上传影像',
   delete_images: '删除影像',
   view_audit_log: '查看审计',
+  annotation_created: '新建标注',
+  annotation_updated: '修改标注',
+  annotation_deleted: '删除标注',
   device_approved: '设备批准',
   device_registered: '设备注册',
   device_grant_changed: '设备授权变更',
@@ -47,8 +50,15 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   report_drafted: '报告起草',
   report_signed: '报告签发',
   report_amendment_started: '报告修订',
+  report_submitted: '报告提交审核',
+  report_review_started: '审核开始',
+  report_approved: '审核通过',
+  report_rejected: '审核退回',
+  permission_grant_changed: '权限授权变更',
   segmentation_created: '创建分割',
   segmentation_deleted: '删除分割',
+  segmentation_tags_updated: '分割标签更新',
+  segmentation_mask_updated: '分割掩码更新',
 };
 
 const AUDIT_OUTCOME_LABELS: Record<string, string> = {

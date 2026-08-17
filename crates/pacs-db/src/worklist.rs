@@ -25,6 +25,8 @@ type PatientRow = (
     i64,
     i64,
     i64,
+    i64,
+    i64,
 );
 type StudyRow = (
     String,
@@ -61,10 +63,12 @@ pub struct PatientSummary {
     pub series_count: i64,
     pub instance_count: i64,
     pub latest_study_date: Option<NaiveDate>,
-    /// 报告状态计数（按检查）：待书写 / 我书写中 / 他人锁定 / 已签发。
+    /// 报告状态计数（按检查）：待书写 / 我书写中 / 他人锁定 / 待审核 / 审核中 / 已签发。
     pub pending_studies: i64,
     pub writing_studies: i64,
     pub locked_studies: i64,
+    pub submitted_studies: i64,
+    pub under_review_studies: i64,
     pub signed_studies: i64,
 }
 
@@ -80,7 +84,8 @@ pub struct StudySummary {
     pub modalities: Vec<String>,
     pub series_count: i32,
     pub instance_count: i32,
-    /// 报告状态：pending（待书写）| writing（书写中）| signed（已签发）。
+    /// 报告状态：pending（待书写）| writing（书写中）| submitted（待审核）|
+    /// under_review（审核中）| signed（已签发）。
     pub report_status: String,
 }
 
@@ -182,6 +187,8 @@ pub async fn list_patients(
                 COUNT(DISTINCT st.id) FILTER (WHERE r.id IS NULL)::BIGINT,
                 COUNT(DISTINCT st.id) FILTER (WHERE r.status IN ('draft','amending') AND r.author_fk = $2)::BIGINT,
                 COUNT(DISTINCT st.id) FILTER (WHERE r.status IN ('draft','amending') AND r.author_fk <> $2)::BIGINT,
+                COUNT(DISTINCT st.id) FILTER (WHERE r.status = 'submitted')::BIGINT,
+                COUNT(DISTINCT st.id) FILTER (WHERE r.status = 'under_review')::BIGINT,
                 COUNT(DISTINCT st.id) FILTER (WHERE r.status = 'signed')::BIGINT
          FROM patients p
          JOIN study_filter st ON st.patient_fk = p.id
@@ -238,6 +245,8 @@ pub async fn list_patients(
                 pending_studies,
                 writing_studies,
                 locked_studies,
+                submitted_studies,
+                under_review_studies,
                 signed_studies,
             )| PatientSummary {
                 id,
@@ -253,6 +262,8 @@ pub async fn list_patients(
                 pending_studies,
                 writing_studies,
                 locked_studies,
+                submitted_studies,
+                under_review_studies,
                 signed_studies,
             },
         )
@@ -327,6 +338,8 @@ pub async fn list_patient_studies(
                 st.number_of_series, st.number_of_instances,
                 CASE WHEN r.id IS NULL THEN 'pending'
                      WHEN r.status = 'signed' THEN 'signed'
+                     WHEN r.status = 'submitted' THEN 'submitted'
+                     WHEN r.status = 'under_review' THEN 'under_review'
                      ELSE 'writing' END
          FROM studies st
          JOIN patients p ON st.patient_fk = p.id

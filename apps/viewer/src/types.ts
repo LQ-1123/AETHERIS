@@ -623,6 +623,8 @@ export interface PatientSummary {
   pending_studies: number;
   writing_studies: number;
   locked_studies: number;
+  submitted_studies: number;
+  under_review_studies: number;
   signed_studies: number;
 }
 

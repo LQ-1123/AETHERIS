@@ -239,6 +239,15 @@ async fn combined_filters_each_apply_and_compose() {
     let mut ids: Vec<i64> = page.patients.iter().map(|p| p.id).collect();
     ids.sort_unstable();
     assert_eq!(ids, vec![p_a, p_b, p_c, p_d, p_e]);
+    // 计数桶：B=我的 draft（writing）、C=无报告（pending）、D=submitted（待审）、A/E=signed。
+    let by_id: std::collections::HashMap<i64, &pacs_db::PatientSummary> =
+        page.patients.iter().map(|p| (p.id, p)).collect();
+    assert_eq!(by_id[&p_b].writing_studies, 1);
+    assert_eq!(by_id[&p_c].pending_studies, 1);
+    assert_eq!(by_id[&p_d].submitted_studies, 1);
+    assert_eq!(by_id[&p_d].under_review_studies, 0);
+    assert_eq!(by_id[&p_a].signed_studies, 1);
+    assert_eq!(by_id[&p_e].signed_studies, 1);
 
     // 日期范围：2024-02-01..2024-04-30 → B、C、D。
     let page = pacs_db::list_patients(
@@ -659,6 +668,69 @@ async fn keyset_pagination_walks_all_pages_without_duplicates() {
     }
     assert_eq!(pages, 3, "10 个日期内病人按 limit=4 应为 3 页");
     assert_eq!(seen_dated.len(), 10);
+}
+
+/// N-1 回归：submitted / under_review 计入独立计数桶（前端徽标据此区分五态），
+/// 且 study 级报告状态原样透出，供展开列表显示 待审核/审核中。
+#[tokio::test]
+async fn review_states_are_counted_and_surfaced() {
+    let Some(pool) = pool().await else { return };
+    ensure_five_state_check(&pool).await;
+    let inst = seed_institution(&pool).await;
+    let admin = seed_user(&pool, inst, "admin").await;
+    let dev = seed_device(&pool, inst, "CT-Scanner-A").await;
+
+    let (p_sub, _) = seed_study(
+        &pool,
+        inst,
+        "RS1",
+        "审核提交者",
+        Some(date(2024, 7, 1)),
+        &["CT"],
+        dev,
+        Some(("submitted", false)),
+        admin,
+    )
+    .await;
+    let (p_rev, _) = seed_study(
+        &pool,
+        inst,
+        "RS2",
+        "审核中者",
+        Some(date(2024, 7, 2)),
+        &["CT"],
+        dev,
+        Some(("under_review", false)),
+        admin,
+    )
+    .await;
+
+    let page = pacs_db::list_patients(
+        &pool, inst, admin, true, "", None, None, None, None, None, None, 0, 100,
+    )
+    .await
+    .unwrap();
+    let by_id: std::collections::HashMap<i64, &pacs_db::PatientSummary> =
+        page.patients.iter().map(|p| (p.id, p)).collect();
+    let sub = by_id.get(&p_sub).unwrap();
+    assert_eq!(sub.submitted_studies, 1);
+    assert_eq!(sub.under_review_studies, 0);
+    assert_eq!(sub.signed_studies, 0);
+    let rev = by_id.get(&p_rev).unwrap();
+    assert_eq!(rev.submitted_studies, 0);
+    assert_eq!(rev.under_review_studies, 1);
+    assert_eq!(rev.signed_studies, 0);
+
+    // study 级状态原样透出。
+    let studies = pacs_db::list_patient_studies(&pool, inst, admin, true, p_sub)
+        .await
+        .unwrap();
+    assert_eq!(studies.len(), 1);
+    assert_eq!(studies[0].report_status, "submitted");
+    let studies = pacs_db::list_patient_studies(&pool, inst, admin, true, p_rev)
+        .await
+        .unwrap();
+    assert_eq!(studies[0].report_status, "under_review");
 }
 
 /// 筛选候选值：设备下拉 + 模态下拉（含设备可见性）。

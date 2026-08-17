@@ -4046,6 +4046,16 @@ body[data-tool="crosshair"] .mpr-viewport canvas[id$="overlay-canvas"] {
   color: #ffab70;
 }
 
+.worklist-report-badge[data-status="submitted"] {
+  background: #463d18;
+  color: #f2d488;
+}
+
+.worklist-report-badge[data-status="under_review"] {
+  background: #38294d;
+  color: #d4b3ff;
+}
+
 .worklist-report-badge[data-status="signed"] {
   background: #17382b;
   color: #7fe3a8;

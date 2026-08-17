@@ -7712,15 +7712,19 @@ function reportStatusBadge(text: string, key: string): HTMLSpanElement {
   return badge;
 }
 
-function patientReportStatus(patient: PatientSummary): { text: string; key: string } {
+export function patientReportStatus(patient: PatientSummary): { text: string; key: string } {
   if (patient.locked_studies > 0) return { text: '已锁定', key: 'locked' };
   if (patient.writing_studies > 0) return { text: '书写中', key: 'writing' };
   if (patient.pending_studies > 0) return { text: `${patient.pending_studies} 个检查待书写`, key: 'pending' };
+  if (patient.submitted_studies > 0) return { text: '待审核', key: 'submitted' };
+  if (patient.under_review_studies > 0) return { text: '审核中', key: 'under_review' };
   return { text: '已签发', key: 'signed' };
 }
 
-function studyReportStatusText(status: string): string {
+export function studyReportStatusText(status: string): string {
   if (status === 'signed') return '已签发';
+  if (status === 'submitted') return '待审核';
+  if (status === 'under_review') return '审核中';
   if (status === 'writing') return '书写中';
   return '待书写';
 }
