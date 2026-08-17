@@ -71,6 +71,14 @@ pub struct DiagnosticReport {
     pub access_incomplete: bool,
     pub is_positive: bool,
     pub template_payload: Option<serde_json::Value>,
+    /// 提交审核时间（draft → submitted）。
+    pub submitted_at: Option<String>,
+    /// 最近一次审核人 id（start_review 落定；approve/reject 后保留留痕）。
+    pub reviewer_id: Option<i64>,
+    /// 审核完成时间（approve 落定）。
+    pub reviewed_at: Option<String>,
+    /// 最近一次退回意见（reject 写入；重新 submit 清空）。
+    pub review_comment: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -89,6 +97,65 @@ pub struct ReportVersion {
     pub amendment_reason: Option<String>,
     pub signed_by: i64,
     pub signed_at: String,
+    /// 审核人（approve 与版本快照同事务写入；直签为 NULL）。
+    pub reviewed_by: Option<i64>,
+    /// 审核完成时间（approve 落定；直签为 NULL）。
+    pub reviewed_at: Option<String>,
+}
+
+/// 待审队列条目（审核人视图）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewQueueEntry {
+    pub report_id: String,
+    pub study_uid: String,
+    pub patient_id: String,
+    pub patient_name: Option<String>,
+    pub status: String,
+    pub author_id: i64,
+    pub author_name: Option<String>,
+    pub reviewer_id: Option<i64>,
+    pub submitted_at: Option<String>,
+    pub review_comment: Option<String>,
+}
+
+/// 单条审计日志（对应 `GET /admin/audit` 的一行）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditLogEntry {
+    pub id: i64,
+    pub occurred_at: String,
+    pub username: Option<String>,
+    pub action: String,
+    pub outcome: String,
+    pub patient_id: Option<String>,
+    pub study_instance_uid: Option<String>,
+    pub series_instance_uid: Option<String>,
+    pub sop_instance_uid: Option<String>,
+    pub client_ip: Option<String>,
+    pub detail: Option<serde_json::Value>,
+    pub institution_id: i64,
+}
+
+/// 审计日志一页：条目 + 同一筛选下的总数（分页条用）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditLogPage {
+    pub items: Vec<AuditLogEntry>,
+    pub total: i64,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+/// `GET /admin/audit` 的筛选参数。全部可选。
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AuditLogFilters {
+    pub action: Option<String>,
+    pub user: Option<i64>,
+    pub institution: Option<i64>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub patient: Option<String>,
+    pub study: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -464,6 +531,61 @@ impl RemoteState {
         Ok(())
     }
 
+    /// 作者提交审核：draft/amending → submitted。
+    pub async fn submit_report(
+        &self,
+        report_id: &str,
+        revision: i32,
+    ) -> Result<DiagnosticReport, RemoteError> {
+        let url = self
+            .session_url(&format!("api/v1/reports/{report_id}/submit"))
+            .await?;
+        self.authorized_json(
+            Method::POST,
+            url,
+            Some(serde_json::json!({ "revision": revision })),
+        )
+        .await
+    }
+
+    /// 审核人认领审核：submitted → under_review。后端此端点不收 body。
+    pub async fn start_report_review(
+        &self,
+        report_id: &str,
+    ) -> Result<DiagnosticReport, RemoteError> {
+        let url = self
+            .session_url(&format!("api/v1/reports/{report_id}/review/start"))
+            .await?;
+        self.authorized_json(Method::POST, url, None).await
+    }
+
+    /// 审核动作：approve（通过）或 reject（退回，需意见）。
+    pub async fn review_report(
+        &self,
+        report_id: &str,
+        action: &str,
+        comment: Option<&str>,
+    ) -> Result<DiagnosticReport, RemoteError> {
+        let url = self
+            .session_url(&format!("api/v1/reports/{report_id}/review"))
+            .await?;
+        self.authorized_json(
+            Method::POST,
+            url,
+            Some(serde_json::json!({
+                "action": action,
+                "comment": comment,
+            })),
+        )
+        .await
+    }
+
+    /// 待审队列（submitted/under_review 报告）。
+    pub async fn list_review_queue(&self) -> Result<Vec<ReviewQueueEntry>, RemoteError> {
+        let url = self.session_url("api/v1/reports/review-queue").await?;
+        self.get_json(url).await
+    }
+
     pub async fn begin_report_amendment(
         &self,
         report_id: &str,
@@ -664,6 +786,43 @@ impl RemoteState {
         self.get_json(url).await
     }
 
+    /// `GET /admin/audit`：分页列出审计日志，筛选参数全部可选。
+    pub async fn audit_log_get(
+        &self,
+        filters: &AuditLogFilters,
+    ) -> Result<AuditLogPage, RemoteError> {
+        let mut url = self.session_url("api/v1/admin/audit").await?;
+        if let Some(action) = filters.action.as_deref().filter(|value| !value.is_empty()) {
+            url.query_pairs_mut().append_pair("action", action);
+        }
+        if let Some(user) = filters.user {
+            url.query_pairs_mut().append_pair("user", &user.to_string());
+        }
+        if let Some(institution) = filters.institution {
+            url.query_pairs_mut()
+                .append_pair("institution", &institution.to_string());
+        }
+        if let Some(from) = filters.from.as_deref().filter(|value| !value.is_empty()) {
+            url.query_pairs_mut().append_pair("from", from);
+        }
+        if let Some(to) = filters.to.as_deref().filter(|value| !value.is_empty()) {
+            url.query_pairs_mut().append_pair("to", to);
+        }
+        if let Some(patient) = filters.patient.as_deref().filter(|value| !value.is_empty()) {
+            url.query_pairs_mut().append_pair("patient", patient);
+        }
+        if let Some(study) = filters.study.as_deref().filter(|value| !value.is_empty()) {
+            url.query_pairs_mut().append_pair("study", study);
+        }
+        if let Some(limit) = filters.limit {
+            url.query_pairs_mut().append_pair("limit", &limit.to_string());
+        }
+        if let Some(offset) = filters.offset {
+            url.query_pairs_mut().append_pair("offset", &offset.to_string());
+        }
+        self.get_json(url).await
+    }
+
     pub async fn list_user_device_grants(&self, user_id: i64) -> Result<Vec<String>, RemoteError> {
         let url = self
             .session_url(&format!("api/v1/users/{user_id}/device-grants"))
@@ -685,6 +844,40 @@ impl RemoteState {
             Some(serde_json::json!({ "device_ids": device_ids })),
         )
         .await
+    }
+
+    /// 查询用户被授予的权限位列表（如 `["review_report"]`）。
+    ///
+    /// 后端路由实际是 `GET /admin/users/{user_id}/permission-grants/{permission}`
+    /// （按单个权限位查询），当前可授予的权限位只有 `review_report`，因此此处
+    /// 固定查该权限位；响应为 `["review_report"]` 或 `[]`。
+    pub async fn list_user_permission_grants(
+        &self,
+        user_id: i64,
+    ) -> Result<Vec<String>, RemoteError> {
+        let url = self
+            .session_url(&format!(
+                "api/v1/admin/users/{user_id}/permission-grants/review_report"
+            ))
+            .await?;
+        self.get_json(url).await
+    }
+
+    /// 授予/撤销用户级权限位：`granted=true` → POST（授予），`false` → DELETE（撤销）。
+    pub async fn set_user_permission_grant(
+        &self,
+        user_id: i64,
+        permission: &str,
+        granted: bool,
+    ) -> Result<(), RemoteError> {
+        let url = self
+            .session_url(&format!(
+                "api/v1/admin/users/{user_id}/permission-grants/{permission}"
+            ))
+            .await?;
+        let method = if granted { Method::POST } else { Method::DELETE };
+        self.authorized_request(method, url, None).await?;
+        Ok(())
     }
 
     pub async fn list_patients(

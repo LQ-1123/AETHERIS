@@ -3,9 +3,10 @@
 use crate::ai::AiState;
 use crate::mpr::{MprMetadata, MprRenderOptions, PixelStatistics, Plane, ProjectionMode, RoiShape};
 use crate::remote::{
-    AdminUser, ClinicalWorkItem, DiagnosticReport, DicomDevice, DownloadProgress,
-    PatientFilterOptions, PatientListResponse, RemoteState, RemoteUser, ReportTemplate,
-    ReportVersion, SeriesSourceEntry, SeriesSummary, StudySummary, UserWindowPreset,
+    AdminUser, AuditLogFilters, AuditLogPage, ClinicalWorkItem, DiagnosticReport, DicomDevice,
+    DownloadProgress, PatientFilterOptions, PatientListResponse, RemoteState, RemoteUser,
+    ReportTemplate, ReportVersion, ReviewQueueEntry, SeriesSourceEntry, SeriesSummary, StudySummary,
+    UserWindowPreset,
 };
 use crate::state::{SeriesMetadata, ViewerState};
 use pacs_ai::{SegmentationEngine, SegmentationRequest, SegmentationResult};
@@ -497,6 +498,52 @@ pub async fn list_report_versions(
 }
 
 #[tauri::command]
+pub async fn submit_report(
+    report_id: String,
+    revision: i32,
+    state: State<'_, RemoteState>,
+) -> Result<DiagnosticReport, String> {
+    state
+        .submit_report(&report_id, revision)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn start_report_review(
+    report_id: String,
+    state: State<'_, RemoteState>,
+) -> Result<DiagnosticReport, String> {
+    state
+        .start_report_review(&report_id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn review_report(
+    report_id: String,
+    action: String,
+    comment: Option<String>,
+    state: State<'_, RemoteState>,
+) -> Result<DiagnosticReport, String> {
+    state
+        .review_report(&report_id, &action, comment.as_deref())
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn list_review_queue(
+    state: State<'_, RemoteState>,
+) -> Result<Vec<ReviewQueueEntry>, String> {
+    state
+        .list_review_queue()
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 pub async fn list_worklist(
     status: Option<String>,
     state: State<'_, RemoteState>,
@@ -659,6 +706,17 @@ pub async fn list_users(state: State<'_, RemoteState>) -> Result<Vec<AdminUser>,
 }
 
 #[tauri::command]
+pub async fn audit_log_get(
+    filters: AuditLogFilters,
+    state: State<'_, RemoteState>,
+) -> Result<AuditLogPage, String> {
+    state
+        .audit_log_get(&filters)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 pub async fn list_user_device_grants(
     user_id: i64,
     state: State<'_, RemoteState>,
@@ -677,6 +735,30 @@ pub async fn replace_user_device_grants(
 ) -> Result<Vec<String>, String> {
     state
         .replace_user_device_grants(user_id, device_ids)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn list_user_permission_grants(
+    user_id: i64,
+    state: State<'_, RemoteState>,
+) -> Result<Vec<String>, String> {
+    state
+        .list_user_permission_grants(user_id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn set_user_permission_grant(
+    user_id: i64,
+    permission: String,
+    granted: bool,
+    state: State<'_, RemoteState>,
+) -> Result<(), String> {
+    state
+        .set_user_permission_grant(user_id, &permission, granted)
         .await
         .map_err(|error| error.to_string())
 }
