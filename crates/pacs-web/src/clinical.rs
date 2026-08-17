@@ -45,6 +45,12 @@ pub fn routes(state: WebState, auth: Arc<AuthService>) -> Router {
             state.clone(),
             Arc::clone(&auth),
         ))
+        // 工作量统计端点(模块 C):路由注册在 routes::workload_routes,
+        // 权限 ManageUsers(admin),与 audit 同挂载模式
+        .merge(crate::routes::workload_routes(
+            state.clone(),
+            Arc::clone(&auth),
+        ))
         .layer(axum::middleware::from_fn(move |request, next| {
             let auth = Arc::clone(&admin_auth);
             async move { pacs_auth::require(auth, Permission::ManageUsers, request, next).await }

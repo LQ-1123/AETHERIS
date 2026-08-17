@@ -381,6 +381,21 @@ pub fn audit_routes(state: WebState, auth: Arc<AuthService>) -> Router {
         }))
 }
 
+/// 管理端工作量统计路由。整棵子树要求 `ManageUsers` 权限(默认仅 admin 持有)。
+///
+/// 挂载方式与 `audit_routes` 一致(独立 Router + 自带权限层,merge 进 admin 子树):
+/// 绩效数据属个人信息,设计 §7.2 明确 v0.3 仅 admin 可见。
+pub fn workload_routes(state: WebState, auth: Arc<AuthService>) -> Router {
+    let workload_auth = Arc::clone(&auth);
+    Router::new()
+        .route("/admin/workload", get(workload))
+        .with_state(state)
+        .layer(axum::middleware::from_fn(move |request, next| {
+            let auth = Arc::clone(&workload_auth);
+            async move { pacs_auth::require(auth, Permission::ManageUsers, request, next).await }
+        }))
+}
+
 /// `GET /admin/audit` 的筛选参数。全部可选;机构固定为调用方机构。
 #[derive(Debug, Deserialize)]
 struct AuditLogParams {
@@ -462,6 +477,72 @@ async fn audit_log(
     })))
 }
 
+/// `GET /admin/workload` 的查询参数。
+///
+/// `from`/`to` 缺省近 30 天(含今天);`group_by` 缺省 `doctor`。
+#[derive(Debug, Deserialize)]
+struct WorkloadParams {
+    from: Option<String>,
+    to: Option<String>,
+    /// 分组维度:doctor | institution | day。
+    group_by: Option<String>,
+    /// 只看某位用户(书写按作者、签发按签发人、审核按审核人)。
+    user_id: Option<i64>,
+    /// 额外限定机构。与调用方机构不同时返回空结果(同 `audit_log` 口径)。
+    institution_id: Option<i64>,
+}
+
+/// `GET /admin/workload`:按医生/机构/日期聚合工作量指标。
+///
+/// 租户边界与审计查询一致:数据硬性限定在调用方机构内(绩效数据属个人信息,
+/// 设计 §7.2 明确 v0.3 仅 admin 可见)。
+async fn workload(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+    UrlQuery(params): UrlQuery<WorkloadParams>,
+) -> Result<Json<pacs_db::WorkloadSummary>, ApiError> {
+    let group_by = match params.group_by.as_deref().unwrap_or("doctor") {
+        "doctor" => pacs_db::WorkloadGroupBy::Doctor,
+        "institution" => pacs_db::WorkloadGroupBy::Institution,
+        "day" => pacs_db::WorkloadGroupBy::Day,
+        other => {
+            return Err(ApiError::InvalidGroupBy {
+                raw: other.to_owned(),
+            });
+        }
+    };
+    // from 含、to 不含(与 audit 的 parse_time_bound 语义一致);缺省近 30 天。
+    let to = match params.to.as_deref() {
+        Some(raw) => parse_time_bound(raw, true)?,
+        None => {
+            let today = Utc::now().date_naive();
+            (today + chrono::Duration::days(1))
+                .and_hms_opt(0, 0, 0)
+                .ok_or(ApiError::Internal)?
+                .and_utc()
+        }
+    };
+    let from = match params.from.as_deref() {
+        Some(raw) => parse_time_bound(raw, false)?,
+        None => to - chrono::Duration::days(30),
+    };
+    let filter = pacs_db::WorkloadFilter {
+        institution_id: identity.institution_id,
+        institution: params.institution_id,
+        user_id: params.user_id,
+        from,
+        to,
+        group_by,
+    };
+    let summary = pacs_db::workload(&state.pool, &filter)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "查询工作量统计失败");
+            ApiError::Internal
+        })?;
+    Ok(Json(summary))
+}
+
 /// 时间边界解析:`YYYY-MM-DD` 或 RFC3339。
 ///
 /// `end_of_day=false`(from):日期按当天零点(含);`end_of_day=true`(to):
@@ -498,6 +579,8 @@ enum ApiError {
     TooManyResults { limit: usize },
     #[error("时间筛选 {raw:?} 无法解析,请用 YYYY-MM-DD 或 RFC3339")]
     InvalidDate { raw: String },
+    #[error("group_by 只支持 doctor|institution|day,收到 {raw:?}")]
+    InvalidGroupBy { raw: String },
     #[error("内部错误")]
     Internal,
 }
@@ -512,7 +595,9 @@ impl IntoResponse for ApiError {
                 StatusCode::PAYLOAD_TOO_LARGE,
                 format!("结果超过 {limit} 条,请用 limit 分页或收窄查询条件"),
             ),
-            Self::InvalidDate { .. } => (StatusCode::BAD_REQUEST, self.to_string()),
+            Self::InvalidDate { .. } | Self::InvalidGroupBy { .. } => {
+                (StatusCode::BAD_REQUEST, self.to_string())
+            }
             // 内部错误不回细节 —— 数据库结构、SQL 片段都可能藏在错误里。
             // 完整信息已在上游记进日志。
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "内部错误".to_owned()),

@@ -584,6 +584,60 @@ export async function listAuditLog(filters: AuditLogFilters): Promise<AuditLogPa
   return invoke<AuditLogPage>('audit_log_get', { filters });
 }
 
+/** 工作量统计分组维度（对应后端 group_by=doctor|institution|day）。 */
+export type WorkloadGroupBy = 'doctor' | 'institution' | 'day';
+
+/** 工作量筛选（from/to 缺省近 30 天；group_by 缺省 doctor）。 */
+export interface WorkloadFilters {
+  from?: string;
+  to?: string;
+  group_by?: WorkloadGroupBy;
+  user_id?: number;
+  institution_id?: number;
+}
+
+/** 单个分组的工作量指标（对应后端 GET /admin/workload 的 groups 项）。 */
+export interface WorkloadGroup {
+  group: string;
+  group_id: string | null;
+  written: number;
+  signed: number;
+  reviewed: number;
+  rejected: number;
+  /** 退回率 0..1；无审核决策时为 null。 */
+  reject_rate: number | null;
+  /** 平均书写耗时（小时）；无可计算行时为 null。 */
+  avg_hours: number | null;
+}
+
+/** 合计指标（跨分组汇总）。 */
+export interface WorkloadTotals {
+  written: number;
+  signed: number;
+  reviewed: number;
+  rejected: number;
+  reject_rate: number | null;
+  avg_hours: number | null;
+}
+
+/** 工作量统计结果：分组列表 + 合计。 */
+export interface WorkloadSummary {
+  groups: WorkloadGroup[];
+  total: WorkloadTotals;
+}
+
+/**
+ * 查询工作量统计。
+ *
+ * 需要 Tauri 命令 `workload_get`（src-tauri 侧，随管理端后续接线补齐，
+ * 与 `audit_log_get` 同模式）：
+ * `GET /api/v1/admin/workload`，带与 {@link WorkloadFilters} 对应的查询参数。
+ */
+export async function listWorkload(filters: WorkloadFilters): Promise<WorkloadSummary> {
+  const invoke = await getInvoke();
+  return invoke<WorkloadSummary>('workload_get', { filters });
+}
+
 export async function listUserDeviceGrants(userId: number): Promise<string[]> {
   const invoke = await getInvoke();
   return invoke<string[]>('list_user_device_grants', { userId });

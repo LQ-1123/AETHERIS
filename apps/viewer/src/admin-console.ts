@@ -6,13 +6,14 @@ import {
   listUserDeviceGrants,
   listUserPermissionGrants,
   listUsers,
+  listWorkload,
   registerDevice,
   replaceUserDeviceGrants,
   resolveSeriesSource,
   setDeviceStatus,
   setUserPermissionGrant,
 } from './api';
-import type { AuditLogEntry, AuditLogFilters } from './api';
+import type { AuditLogEntry, AuditLogFilters, WorkloadFilters, WorkloadSummary } from './api';
 import type { AdminUser, DicomDevice, SeriesSourceEntry } from './types';
 
 function element<T extends HTMLElement = HTMLElement>(id: string): T {
@@ -21,7 +22,7 @@ function element<T extends HTMLElement = HTMLElement>(id: string): T {
   return found as T;
 }
 
-type AdminTab = 'devices' | 'sources' | 'grants' | 'audit';
+type AdminTab = 'devices' | 'sources' | 'grants' | 'audit' | 'workload';
 
 /** 审计动作 → 中文标签（与后端 Action::as_str 对应；未列出的原样显示）。 */
 const AUDIT_ACTION_LABELS: Record<string, string> = {
@@ -80,6 +81,8 @@ export class AdminConsole {
   private auditOffset = 0;
   private auditTotal = 0;
   private auditFilters: AuditLogFilters = {};
+  /** 工作量筛选状态（tab 内持久，切换 tab 保留）。 */
+  private workloadFilters: WorkloadFilters = {};
   /** 渲染代际：每次渲染自增；过期渲染不得写 DOM（防快速点击时的交错渲染）。 */
   private renderGeneration = 0;
 
@@ -91,6 +94,7 @@ export class AdminConsole {
       this.wireTabButton(button);
     }
     this.ensureAuditTab();
+    this.ensureWorkloadTab();
   }
 
   /** tab 按钮点击：切换高亮 + 刷新当前视图。 */
@@ -115,6 +119,21 @@ export class AdminConsole {
     button.type = 'button';
     button.dataset.adminTab = 'audit';
     button.textContent = '审计日志';
+    nav.append(button);
+    this.wireTabButton(button);
+  }
+
+  /**
+   * 「工作量」tab 按钮由本类补挂（与审计日志同模式：不改 index.html 静态标记，
+   * 避免与并行任务冲突）。
+   */
+  private ensureWorkloadTab(): void {
+    const nav = document.querySelector<HTMLElement>('.admin-console-tabs');
+    if (!nav || nav.querySelector('[data-admin-tab="workload"]')) return;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.dataset.adminTab = 'workload';
+    button.textContent = '工作量';
     nav.append(button);
     this.wireTabButton(button);
   }
@@ -156,6 +175,7 @@ export class AdminConsole {
       if (this.tab === 'devices') await this.renderDevices();
       else if (this.tab === 'sources') await this.renderSources();
       else if (this.tab === 'audit') await this.renderAudit();
+      else if (this.tab === 'workload') await this.renderWorkload();
       else await this.renderGrants();
     } catch (error) {
       this.showError(errorMessage(error));
@@ -730,6 +750,143 @@ export class AdminConsole {
     info.append(title, meta);
     row.append(info);
     return row;
+  }
+
+  /** 工作量视图：筛选条 + 分组指标表格 + 合计行。 */
+  private async renderWorkload(): Promise<void> {
+    const generation = ++this.renderGeneration;
+    const fragment = document.createDocumentFragment();
+
+    fragment.append(this.workloadFilterBar());
+
+    let summary: WorkloadSummary;
+    try {
+      summary = await listWorkload(this.workloadFilters);
+    } catch (error) {
+      this.showError(errorMessage(error));
+      return;
+    }
+
+    const table = document.createElement('table');
+    table.style.width = '100%';
+    table.style.borderCollapse = 'collapse';
+    table.style.fontSize = '12px';
+    const thead = document.createElement('thead');
+    const headRow = document.createElement('tr');
+    const headers = ['分组', '书写', '签发', '审核', '退回', '退回率', '平均耗时'];
+    for (const text of headers) {
+      const th = document.createElement('th');
+      th.textContent = text;
+      th.style.textAlign = 'left';
+      th.style.padding = '6px 10px';
+      th.style.borderBottom = '1px solid #2c4550';
+      th.style.color = '#8fb3bd';
+      headRow.append(th);
+    }
+    thead.append(headRow);
+    table.append(thead);
+
+    const body = document.createElement('tbody');
+    if (summary.groups.length === 0) {
+      const empty = document.createElement('tr');
+      const cell = document.createElement('td');
+      cell.colSpan = headers.length;
+      cell.textContent = '该时间范围内没有工作量数据。';
+      cell.style.padding = '12px';
+      cell.style.color = '#8fb3bd';
+      empty.append(cell);
+      body.append(empty);
+    }
+    for (const group of summary.groups) {
+      body.append(this.workloadRow(group.group, group, false));
+    }
+    body.append(this.workloadRow('合计', summary.total, true));
+    table.append(body);
+    fragment.append(table);
+
+    if (generation !== this.renderGeneration) return;
+    this.body.replaceChildren(fragment);
+  }
+
+  /** 单行指标单元格（分组名 + 各指标；合计行加粗）。 */
+  private workloadRow(
+    label: string,
+    metrics: { written: number; signed: number; reviewed: number; rejected: number; reject_rate: number | null; avg_hours: number | null },
+    total: boolean,
+  ): HTMLTableRowElement {
+    const tr = document.createElement('tr');
+    const cells = [
+      label,
+      String(metrics.written),
+      String(metrics.signed),
+      String(metrics.reviewed),
+      String(metrics.rejected),
+      metrics.reject_rate === null ? '—' : `${(metrics.reject_rate * 100).toFixed(1)}%`,
+      metrics.avg_hours === null ? '—' : `${metrics.avg_hours.toFixed(1)}h`,
+    ];
+    for (const text of cells) {
+      const td = document.createElement('td');
+      td.textContent = text;
+      td.style.padding = '6px 10px';
+      td.style.borderBottom = '1px solid #22333c';
+      if (total) td.style.fontWeight = '600';
+      tr.append(td);
+    }
+    return tr;
+  }
+
+  private workloadFilterBar(): HTMLElement {
+    const bar = document.createElement('div');
+    bar.className = 'admin-bulk';
+
+    const from = document.createElement('input');
+    from.type = 'date';
+    from.value = this.workloadFilters.from ?? '';
+    from.title = '起始日期（含）';
+    const to = document.createElement('input');
+    to.type = 'date';
+    to.value = this.workloadFilters.to ?? '';
+    to.title = '截止日期（含）';
+
+    const groupBy = document.createElement('select');
+    const options: Array<[NonNullable<WorkloadFilters['group_by']>, string]> = [
+      ['doctor', '按医生'],
+      ['institution', '按机构'],
+      ['day', '按日期'],
+    ];
+    for (const [value, label] of options) {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = label;
+      option.selected = (this.workloadFilters.group_by ?? 'doctor') === value;
+      groupBy.append(option);
+    }
+
+    const query = document.createElement('button');
+    query.type = 'button';
+    query.className = 'command-button';
+    query.textContent = '查询';
+    query.addEventListener('click', () => {
+      this.workloadFilters = {
+        from: from.value || undefined,
+        to: to.value || undefined,
+        group_by: groupBy.value as WorkloadFilters['group_by'],
+      };
+      void this.renderWorkload();
+    });
+    const reset = document.createElement('button');
+    reset.type = 'button';
+    reset.className = 'command-button';
+    reset.textContent = '重置';
+    reset.addEventListener('click', () => {
+      this.workloadFilters = {};
+      void this.renderWorkload();
+    });
+
+    for (const child of [from, to, groupBy, query, reset] as HTMLElement[]) {
+      bar.append(child);
+    }
+    return bar;
   }
 }
 

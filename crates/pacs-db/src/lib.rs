@@ -26,6 +26,7 @@ mod transfers;
 mod transformations;
 mod window_presets;
 pub mod worklist;
+pub mod workload;
 
 use std::time::Duration;
 
@@ -162,4 +163,7 @@ pub use clinical::{
     release_study, release_work_item, replace_user_device_grants, resolve_series_source,
     set_device_status, sign_report, start_report_review, study_work_items, submit_report,
     update_report_draft, user_device_grants, work_item_for_series,
+};
+pub use workload::{
+    WorkloadFilter, WorkloadGroup, WorkloadGroupBy, WorkloadSummary, WorkloadTotals, workload,
 };
