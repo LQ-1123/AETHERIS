@@ -19,6 +19,7 @@ use crate::routes::WebState;
 const DEFAULT_PAGE_SIZE: u32 = 50;
 const MAX_PAGE_SIZE: u32 = 100;
 const MAX_QUERY_CHARS: usize = 128;
+const MAX_BODY_PART_CHARS: usize = 100;
 
 pub fn worklist_routes(state: WebState, auth: Arc<AuthService>) -> Router {
     Router::new()
@@ -44,6 +45,7 @@ struct PatientParams {
     device_id: Option<String>,
     modality: Option<String>,
     report_status: Option<String>,
+    body_part: Option<String>,
     cursor: Option<String>,
 }
 
@@ -58,6 +60,7 @@ struct PatientListResponse {
 struct PatientFilterOptionsResponse {
     devices: Vec<pacs_db::FilterDevice>,
     modalities: Vec<String>,
+    body_parts: Vec<String>,
 }
 
 async fn patients(
@@ -86,6 +89,7 @@ async fn patients(
     let device_id = optional_device(params.device_id.as_deref())?;
     let modality = optional_modality(params.modality.as_deref())?;
     let report_status = optional_report_status(params.report_status.as_deref())?;
+    let body_part = optional_body_part(params.body_part.as_deref())?;
     let (cursor_date, cursor_id) = match params.cursor.as_deref() {
         None | Some("") => (None, 0),
         Some(raw) => decode_cursor(raw)?,
@@ -101,6 +105,7 @@ async fn patients(
         device_id,
         modality.as_deref(),
         report_status.as_deref(),
+        body_part.as_deref(),
         cursor_date,
         cursor_id,
         i64::from(limit),
@@ -147,6 +152,7 @@ async fn patient_filter_options(
     Ok(Json(PatientFilterOptionsResponse {
         devices: options.devices,
         modalities: options.modalities,
+        body_parts: options.body_parts,
     }))
 }
 
@@ -222,6 +228,26 @@ fn optional_report_status(raw: Option<&str>) -> Result<Option<String>, WorklistE
                 "报告状态无效: {value}（应为 pending/submitted/signed/positive）"
             ))),
         },
+    }
+}
+
+/// 解析可选部位筛选值：trim 后非空即视为合法（后端做 ILIKE %值% 包含匹配），
+/// 仅做长度上限防滥用。
+fn optional_body_part(raw: Option<&str>) -> Result<Option<String>, WorklistError> {
+    match raw {
+        None | Some("") => Ok(None),
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if trimmed.chars().count() > MAX_BODY_PART_CHARS {
+                return Err(WorklistError::BadRequest(format!(
+                    "部位筛选不能超过 {MAX_BODY_PART_CHARS} 个字符"
+                )));
+            }
+            Ok(Some(trimmed.to_owned()))
+        }
     }
 }
 
@@ -361,6 +387,7 @@ mod tests {
             device_id: None,
             modality: None,
             report_status: None,
+            body_part: None,
             cursor: None,
         };
         assert!(optional_date(params.from_date.as_deref()).is_ok());
@@ -398,6 +425,27 @@ mod tests {
         );
         assert_eq!(optional_report_status(None).unwrap(), None);
         assert!(optional_report_status(Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn body_part_validation_rejects_oversized_values() {
+        assert_eq!(optional_body_part(None).unwrap(), None);
+        assert_eq!(optional_body_part(Some("")).unwrap(), None);
+        assert_eq!(optional_body_part(Some("   ")).unwrap(), None);
+        assert_eq!(
+            optional_body_part(Some("胸部")).unwrap(),
+            Some("胸部".to_owned())
+        );
+        assert_eq!(
+            optional_body_part(Some(" 胸部 ")).unwrap(),
+            Some("胸部".to_owned())
+        );
+        // 超长 400：长度上限（100 字符）校验生效。
+        let oversized = "x".repeat(400);
+        assert!(optional_body_part(Some(&oversized)).is_err());
+        // 恰好上限长度合法。
+        let at_limit = "x".repeat(MAX_BODY_PART_CHARS);
+        assert!(optional_body_part(Some(&at_limit)).is_ok());
     }
 
     #[test]

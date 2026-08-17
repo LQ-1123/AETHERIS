@@ -154,6 +154,16 @@ fn date(y: i32, m: u32, d: u32) -> chrono::NaiveDate {
     chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap()
 }
 
+/// 给检查的序列写 body_part_examined（智能搜索部位筛选/候选的数据源）。
+async fn set_series_body_part(pool: &PgPool, study_id: i64, body_part: &str) {
+    sqlx::query("UPDATE series SET body_part_examined = $1 WHERE study_fk = $2")
+        .bind(body_part)
+        .bind(study_id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
 /// 日期范围/设备/模态/报告状态各自生效 + 组合 + 姓名/PatientID 模糊匹配保留。
 #[tokio::test]
 async fn combined_filters_each_apply_and_compose() {
@@ -232,7 +242,7 @@ async fn combined_filters_each_apply_and_compose() {
 
     // 无筛选：全部 5 个病人。
     let page = pacs_db::list_patients(
-        &pool, inst, admin, true, "", None, None, None, None, None, None, 0, 100,
+        &pool, inst, admin, true, "", None, None, None, None, None, None, None, 0, 100,
     )
     .await
     .unwrap();
@@ -262,6 +272,7 @@ async fn combined_filters_each_apply_and_compose() {
         None,
         None,
         None,
+        None,
         0,
         100,
     )
@@ -278,6 +289,7 @@ async fn combined_filters_each_apply_and_compose() {
         true,
         "",
         Some(date(2024, 4, 1)),
+        None,
         None,
         None,
         None,
@@ -305,6 +317,7 @@ async fn combined_filters_each_apply_and_compose() {
         None,
         None,
         None,
+        None,
         0,
         100,
     )
@@ -324,6 +337,7 @@ async fn combined_filters_each_apply_and_compose() {
         Some(date(2024, 1, 1)),
         Some(date(2024, 1, 31)),
         Some(dev_mr),
+        None,
         None,
         None,
         None,
@@ -347,6 +361,7 @@ async fn combined_filters_each_apply_and_compose() {
         Some("MR"),
         None,
         None,
+        None,
         0,
         100,
     )
@@ -366,6 +381,7 @@ async fn combined_filters_each_apply_and_compose() {
         None,
         None,
         Some("CT"),
+        None,
         None,
         None,
         0,
@@ -390,6 +406,7 @@ async fn combined_filters_each_apply_and_compose() {
         None,
         Some(pacs_db::REPORT_STATUS_PENDING),
         None,
+        None,
         0,
         100,
     )
@@ -409,6 +426,7 @@ async fn combined_filters_each_apply_and_compose() {
         None,
         None,
         Some(pacs_db::REPORT_STATUS_SUBMITTED),
+        None,
         None,
         0,
         100,
@@ -431,6 +449,7 @@ async fn combined_filters_each_apply_and_compose() {
         None,
         Some(pacs_db::REPORT_STATUS_SIGNED),
         None,
+        None,
         0,
         100,
     )
@@ -450,6 +469,7 @@ async fn combined_filters_each_apply_and_compose() {
         None,
         None,
         Some(pacs_db::REPORT_STATUS_POSITIVE),
+        None,
         None,
         0,
         100,
@@ -474,6 +494,7 @@ async fn combined_filters_each_apply_and_compose() {
         Some("CT"),
         Some(pacs_db::REPORT_STATUS_SIGNED),
         None,
+        None,
         0,
         100,
     )
@@ -497,6 +518,7 @@ async fn combined_filters_each_apply_and_compose() {
         None,
         None,
         None,
+        None,
         0,
         100,
     )
@@ -508,7 +530,7 @@ async fn combined_filters_each_apply_and_compose() {
     );
     // PatientID 模糊匹配保留：query 匹配 PA- 前缀的病人（A）。
     let page = pacs_db::list_patients(
-        &pool, inst, admin, true, "PA-", None, None, None, None, None, None, 0, 100,
+        &pool, inst, admin, true, "PA-", None, None, None, None, None, None, None, 0, 100,
     )
     .await
     .unwrap();
@@ -577,7 +599,7 @@ async fn keyset_pagination_walks_all_pages_without_duplicates() {
     let mut seen = Vec::new();
     let mut cursor = (None, 0);
     let mut page = pacs_db::list_patients(
-        &pool, inst, admin, true, "", None, None, None, None, None, cursor.0, cursor.1, 3,
+        &pool, inst, admin, true, "", None, None, None, None, None, None, cursor.0, cursor.1, 3,
     )
     .await
     .unwrap();
@@ -595,7 +617,7 @@ async fn keyset_pagination_walks_all_pages_without_duplicates() {
         let last = page.patients.last().unwrap();
         cursor = (last.latest_study_date, last.id);
         page = pacs_db::list_patients(
-            &pool, inst, admin, true, "", None, None, None, None, None, cursor.0, cursor.1, 3,
+            &pool, inst, admin, true, "", None, None, None, None, None, None, cursor.0, cursor.1, 3,
         )
         .await
         .unwrap();
@@ -606,7 +628,7 @@ async fn keyset_pagination_walks_all_pages_without_duplicates() {
 
     // 无 cursor（第一页）等价于直接取前 limit 行。
     let first = pacs_db::list_patients(
-        &pool, inst, admin, true, "", None, None, None, None, None, None, 0, 3,
+        &pool, inst, admin, true, "", None, None, None, None, None, None, None, 0, 3,
     )
     .await
     .unwrap();
@@ -627,6 +649,7 @@ async fn keyset_pagination_walks_all_pages_without_duplicates() {
         "",
         Some(date(2024, 6, 1)),
         Some(date(2024, 6, 30)),
+        None,
         None,
         None,
         None,
@@ -656,6 +679,7 @@ async fn keyset_pagination_walks_all_pages_without_duplicates() {
             "",
             Some(date(2024, 6, 1)),
             Some(date(2024, 6, 30)),
+            None,
             None,
             None,
             None,
@@ -706,7 +730,7 @@ async fn review_states_are_counted_and_surfaced() {
     .await;
 
     let page = pacs_db::list_patients(
-        &pool, inst, admin, true, "", None, None, None, None, None, None, 0, 100,
+        &pool, inst, admin, true, "", None, None, None, None, None, None, None, 0, 100,
     )
     .await
     .unwrap();
@@ -844,4 +868,174 @@ async fn filter_options_respect_device_visibility_for_non_admin() {
         vec!["Granted-Scanner"]
     );
     assert_eq!(options.modalities, vec!["CT".to_owned()]);
+}
+
+/// 智能搜索 v2：body_part 筛选（ILIKE %值% 包含匹配）+ 组合筛选 + 部位候选可见性。
+#[tokio::test]
+async fn body_part_filter_applies_and_candidates_respect_visibility() {
+    let Some(pool) = pool().await else { return };
+    let inst = seed_institution(&pool).await;
+    let admin = seed_user(&pool, inst, "admin").await;
+    let dev_ct = seed_device(&pool, inst, "CT-Scanner-A").await;
+    let dev_mr = seed_device(&pool, inst, "MR-Scanner-B").await;
+
+    // 病人 A：CT 胸部；病人 B：CT 头部；病人 C：MR 腹部（MR 设备未授权）；病人 D：CT 无部位。
+    let (p_chest_ct, s_chest_ct) = seed_study(
+        &pool,
+        inst,
+        "BP1",
+        "张三",
+        Some(date(2024, 1, 10)),
+        &["CT"],
+        dev_ct,
+        None,
+        admin,
+    )
+    .await;
+    set_series_body_part(&pool, s_chest_ct, "胸部").await;
+    let (_p_head_ct, s_head_ct) = seed_study(
+        &pool,
+        inst,
+        "BP2",
+        "李四",
+        Some(date(2024, 1, 11)),
+        &["CT"],
+        dev_ct,
+        None,
+        admin,
+    )
+    .await;
+    set_series_body_part(&pool, s_head_ct, "头部").await;
+    let (_p_abdomen_mr, s_abdomen_mr) = seed_study(
+        &pool,
+        inst,
+        "BP3",
+        "王五",
+        Some(date(2024, 1, 12)),
+        &["MR"],
+        dev_mr,
+        None,
+        admin,
+    )
+    .await;
+    set_series_body_part(&pool, s_abdomen_mr, "腹部").await;
+    let (p_no_part, _) = seed_study(
+        &pool,
+        inst,
+        "BP4",
+        "赵六",
+        Some(date(2024, 1, 13)),
+        &["CT"],
+        dev_ct,
+        None,
+        admin,
+    )
+    .await;
+
+    // body_part 单独筛选：胸 → A（ILIKE %胸% 包含匹配）。
+    let page = pacs_db::list_patients(
+        &pool,
+        inst,
+        admin,
+        true,
+        "",
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some("胸"),
+        None,
+        0,
+        100,
+    )
+    .await
+    .unwrap();
+    let ids: Vec<i64> = page.patients.iter().map(|p| p.id).collect();
+    assert_eq!(ids, vec![p_chest_ct]);
+
+    // body_part + 模态组合：胸 + CT → A。
+    let page = pacs_db::list_patients(
+        &pool,
+        inst,
+        admin,
+        true,
+        "",
+        None,
+        None,
+        None,
+        Some("CT"),
+        None,
+        Some("胸"),
+        None,
+        0,
+        100,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        page.patients.iter().map(|p| p.id).collect::<Vec<_>>(),
+        vec![p_chest_ct]
+    );
+
+    // body_part + 姓名组合：胸 + 张 → A。
+    let page = pacs_db::list_patients(
+        &pool,
+        inst,
+        admin,
+        true,
+        "张",
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some("胸"),
+        None,
+        0,
+        100,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        page.patients.iter().map(|p| p.id).collect::<Vec<_>>(),
+        vec![p_chest_ct]
+    );
+
+    // 不筛选部位：无部位病人 D 也出现。
+    let page = pacs_db::list_patients(
+        &pool, inst, admin, true, "", None, None, None, None, None, None, None, 0, 100,
+    )
+    .await
+    .unwrap();
+    assert!(page.patients.iter().any(|p| p.id == p_no_part));
+
+    // 候选值：管理员看到全部（去重、非空；排序按库内 collation，测试侧排序后比对）。
+    let options = pacs_db::list_patient_filter_options(&pool, inst, admin, true)
+        .await
+        .unwrap();
+    let mut admin_parts = options.body_parts.clone();
+    admin_parts.sort_unstable();
+    assert_eq!(
+        admin_parts,
+        vec!["头部".to_owned(), "胸部".to_owned(), "腹部".to_owned()]
+    );
+
+    // 非管理员：仅可见已授权设备上的部位（MR-Scanner-B 未授权 → 「腹部」被过滤，
+    // 只留 CT 设备的「头部」「胸部」）。
+    let doctor = seed_user(&pool, inst, "radiologist").await;
+    sqlx::query(
+        "INSERT INTO user_device_grants(user_fk, device_fk, granted_by) VALUES ($1, $2, $1)",
+    )
+    .bind(doctor)
+    .bind(dev_ct)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let options = pacs_db::list_patient_filter_options(&pool, inst, doctor, false)
+        .await
+        .unwrap();
+    let mut doctor_parts = options.body_parts.clone();
+    doctor_parts.sort_unstable();
+    assert_eq!(doctor_parts, vec!["头部".to_owned(), "胸部".to_owned()]);
 }

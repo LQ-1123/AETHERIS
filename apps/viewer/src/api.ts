@@ -703,14 +703,14 @@ export async function listPatients(
     limit,
     fromDate: filters.fromDate || null,
     toDate: filters.toDate || null,
-    deviceId: filters.deviceId || null,
     modality: filters.modality || null,
     reportStatus: filters.reportStatus || null,
+    bodyPart: filters.bodyPart || null,
     cursor,
   });
 }
 
-/** 病人列表筛选条的候选值（设备下拉 + 模态下拉）。 */
+/** 病人列表筛选条的候选值（设备下拉 + 模态下拉 + 部位候选）。 */
 export async function listPatientFilterOptions(): Promise<PatientFilterOptions> {
   const invoke = await getInvoke();
   return invoke<PatientFilterOptions>('list_patient_filter_options');

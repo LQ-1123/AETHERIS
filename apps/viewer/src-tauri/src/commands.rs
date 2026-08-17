@@ -783,6 +783,7 @@ pub async fn list_patients(
     device_id: Option<String>,
     modality: Option<String>,
     report_status: Option<String>,
+    body_part: Option<String>,
     cursor: Option<String>,
     state: State<'_, RemoteState>,
 ) -> Result<PatientListResponse, String> {
@@ -795,6 +796,7 @@ pub async fn list_patients(
             device_id.as_deref(),
             modality.as_deref(),
             report_status.as_deref(),
+            body_part.as_deref(),
             cursor.as_deref(),
         )
         .await

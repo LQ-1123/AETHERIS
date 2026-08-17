@@ -113,11 +113,13 @@ pub struct FilterDevice {
     pub name: String,
 }
 
-/// 病人列表筛选条的候选值（设备下拉 + 模态下拉）。
+/// 病人列表筛选条的候选值（设备下拉 + 模态下拉 + 部位候选）。
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct PatientFilterOptions {
     pub devices: Vec<FilterDevice>,
     pub modalities: Vec<String>,
+    /// 机构内 DISTINCT body_part_examined（非空、去重、按设备授权可见性过滤），按名称排序。
+    pub body_parts: Vec<String>,
 }
 
 /// 报告状态筛选：`pending`（无报告或 draft）/ `submitted`（待审）/ `signed`（已签发）/
@@ -131,8 +133,9 @@ pub const REPORT_STATUS_POSITIVE: &str = "positive";
 ///
 /// 组合筛选（全部可选）：`from_date`/`to_date` 限定 study_date 范围；`device_id` 经
 /// `series.source_device_fk` EXISTS 过滤；`modality` 匹配 `studies.modalities`；
-/// `report_status` 按 [`REPORT_STATUS_*`] 常量过滤。分页为 keyset 游标
-/// `(MAX(study_date), patient.id)`：`cursor_id == 0` 表示第一页；否则从
+/// `body_part` 经 `series.body_part_examined` ILIKE %值% EXISTS 过滤（包含匹配，
+/// 大小写不敏感）；`report_status` 按 [`REPORT_STATUS_*`] 常量过滤。分页为 keyset
+/// 游标 `(MAX(study_date), patient.id)`：`cursor_id == 0` 表示第一页；否则从
 /// `(cursor_date, cursor_id)` 之后继续（日期 NULL 排在最后，按 id 递增）。
 /// 内部取 `limit + 1` 行以判定 `has_more`。
 ///
@@ -153,6 +156,7 @@ pub async fn list_patients(
     device_id: Option<Uuid>,
     modality: Option<&str>,
     report_status: Option<&str>,
+    body_part: Option<&str>,
     cursor_date: Option<NaiveDate>,
     cursor_id: i64,
     limit: i64,
@@ -160,6 +164,8 @@ pub async fn list_patients(
     let normalized = pacs_core::normalize_person_name(query);
     let id_pattern = contains_pattern(query);
     let name_pattern = contains_pattern(&normalized);
+    // body_part 空值由 $12 的 `IS NULL OR = ''` 短路，pattern 仅在非空时被求值。
+    let body_part_pattern = body_part.map(contains_pattern);
     let rows: Vec<PatientRow> = sqlx::query_as(
         "WITH study_filter AS (
              SELECT st.id, st.patient_fk, st.study_date
@@ -178,6 +184,9 @@ pub async fn list_patients(
                     OR ($11 = 'submitted' AND r.status = 'submitted')
                     OR ($11 = 'signed' AND r.status = 'signed')
                     OR ($11 = 'positive' AND r.is_positive))
+               AND ($12::text IS NULL OR $12::text = '' OR EXISTS (
+                    SELECT 1 FROM series s_bp
+                    WHERE s_bp.study_fk = st.id AND s_bp.body_part_examined ILIKE $13))
          )
          SELECT p.id, p.patient_id, p.issuer_of_patient_id, p.name, p.birth_date, p.sex,
                 COUNT(DISTINCT st.id)::BIGINT,
@@ -202,13 +211,13 @@ pub async fn list_patients(
            AND ($4 = '' OR p.patient_id ILIKE $5 ESCAPE '\\'
                 OR p.name_normalized LIKE $6 ESCAPE '\\')
          GROUP BY p.id
-         HAVING $13 = 0
-             OR ($12 IS NULL AND MAX(st.study_date) IS NULL AND p.id > $13)
-             OR ($12 IS NOT NULL AND (MAX(st.study_date) IS NULL
-                  OR MAX(st.study_date) < $12
-                  OR (MAX(st.study_date) = $12 AND p.id > $13)))
+         HAVING $15 = 0
+             OR ($14 IS NULL AND MAX(st.study_date) IS NULL AND p.id > $15)
+             OR ($14 IS NOT NULL AND (MAX(st.study_date) IS NULL
+                  OR MAX(st.study_date) < $14
+                  OR (MAX(st.study_date) = $14 AND p.id > $15)))
          ORDER BY MAX(st.study_date) DESC NULLS LAST, p.id
-         LIMIT $14",
+         LIMIT $16",
     )
     .bind(institution_id)
     .bind(user_id)
@@ -221,6 +230,8 @@ pub async fn list_patients(
     .bind(device_id)
     .bind(modality)
     .bind(report_status)
+    .bind(body_part)
+    .bind(body_part_pattern)
     .bind(cursor_date)
     .bind(cursor_id)
     .bind(limit + 1)
@@ -314,6 +325,27 @@ pub async fn list_patient_filter_options(
     .bind(user_id)
     .fetch_all(pool)
     .await?;
+    // 部位候选：机构内 DISTINCT body_part_examined（非空、去重），可见性口径与
+    // modalities 一致（非管理员仅可见 trusted 序列 + active 已授权设备的部位）。
+    let body_parts: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT se.body_part_examined AS body_part
+         FROM series se
+         JOIN studies st ON se.study_fk = st.id
+         WHERE st.institution_id = $1
+           AND st.storage_tier <> 'quarantine'
+           AND se.body_part_examined IS NOT NULL
+           AND btrim(se.body_part_examined) <> ''
+           AND ($2 OR (se.source_status='trusted' AND EXISTS(
+                SELECT 1 FROM dicom_devices d
+                JOIN user_device_grants g ON g.device_fk = d.id AND g.user_fk = $3
+                WHERE d.id = se.source_device_fk AND d.status = 'active')))
+         ORDER BY body_part",
+    )
+    .bind(institution_id)
+    .bind(is_admin)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
 
     Ok(PatientFilterOptions {
         devices: devices
@@ -321,6 +353,7 @@ pub async fn list_patient_filter_options(
             .map(|(id, name)| FilterDevice { id, name })
             .collect(),
         modalities,
+        body_parts,
     })
 }
 

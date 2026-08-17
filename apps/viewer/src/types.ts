@@ -639,10 +639,12 @@ export interface PatientFilterDevice {
   name: string;
 }
 
-/** `/patients/filter-options` 响应：筛选条设备下拉 + 模态下拉候选值。 */
+/** `/patients/filter-options` 响应：筛选条设备下拉 + 模态下拉 + 部位候选。 */
 export interface PatientFilterOptions {
   devices: PatientFilterDevice[];
   modalities: string[];
+  /** 机构内 DISTINCT body_part_examined（非空、去重、按设备授权可见性过滤），按名称排序。 */
+  body_parts: string[];
 }
 
 /** 病人列表组合筛选条件（全部可选）。 */
@@ -652,6 +654,9 @@ export interface PatientListFilters {
   deviceId?: string;
   modality?: string;
   reportStatus?: '' | 'pending' | 'submitted' | 'signed' | 'positive';
+  bodyPart?: string;
+  /** 智能搜索框原始文本（localStorage 预设持久化用，解析出 modality/reportStatus/bodyPart）。 */
+  smartQuery?: string;
 }
 
 export interface StudySummary {

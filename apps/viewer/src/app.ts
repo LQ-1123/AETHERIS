@@ -181,6 +181,8 @@ import type {
   ViewState,
   WindowPreset,
 } from './types';
+import { STATUS_LABELS, parseSmartQuery } from './smart-query';
+import type { SmartQueryOptions } from './smart-query';
 
 type DragState =
   | {
@@ -480,7 +482,7 @@ export class App {
   private nextPatientCursor: string | null = null;
   /** 病人列表组合筛选（视图预设，持久化到 localStorage）。 */
   private worklistFilters: PatientListFilters = {};
-  private filterOptions: PatientFilterOptions = { devices: [], modalities: [] };
+  private filterOptions: PatientFilterOptions = { devices: [], modalities: [], body_parts: [] };
   private expandedPatientId: number | null = null;
   private expandedStudyUid: string | null = null;
   private studies = new Map<number, StudySummary[]>();
@@ -4121,6 +4123,8 @@ export class App {
     requiredElement<HTMLFormElement>('patient-search').addEventListener('submit', (event) => {
       event.preventDefault();
       if (this.worklistBusy) return;
+      this.applyFilterInputs();
+      this.saveWorklistFilterPreset();
       this.resetToFirstPage();
       void this.loadPatients();
     });
@@ -4523,9 +4527,13 @@ export class App {
     this.nextPatientCursor = null;
   }
 
-  /** 构建病人列表筛选条（日期范围 + 设备/模态/报告状态下拉 + 查询/重置）。 */
+  /** 构建病人列表筛选条（日期范围 + 智能搜索解析 chips + 查询/重置）。 */
   private buildWorklistFilterBar(): void {
     const search = requiredElement<HTMLFormElement>('patient-search');
+    // 智能搜索框复用顶部 patient-query（唯一文本入口）：占位符指向语义解析示例。
+    const smartInput = requiredElement<HTMLInputElement>('patient-query');
+    smartInput.placeholder = '姓名 部位 模态 状态，如：张 胸部 CT 未书写';
+    smartInput.setAttribute('aria-label', '智能搜索：姓名 部位 模态 状态');
     const bar = document.createElement('div');
     bar.className = 'worklist-filters';
     bar.innerHTML = `
@@ -4534,19 +4542,7 @@ export class App {
         <span class="worklist-filters-sep">至</span>
         <input id="filter-to-date" type="date" aria-label="结束日期" title="结束日期" />
       </div>
-      <select id="filter-device" aria-label="设备" title="设备">
-        <option value="">全部设备</option>
-      </select>
-      <select id="filter-modality" aria-label="模态" title="模态">
-        <option value="">全部模态</option>
-      </select>
-      <select id="filter-report-status" aria-label="报告状态" title="报告状态">
-        <option value="">全部状态</option>
-        <option value="pending">待书写</option>
-        <option value="submitted">待审</option>
-        <option value="signed">已签发</option>
-        <option value="positive">阳性</option>
-      </select>
+      <div id="filter-chips" class="worklist-filter-chips" aria-live="polite"></div>
       <div class="worklist-filters-actions">
         <button id="filter-apply" class="worklist-filter-btn" type="button">查询</button>
         <button id="filter-reset" class="worklist-filter-btn" type="button">重置</button>
@@ -4561,16 +4557,12 @@ export class App {
       if (!raw) return;
       const saved = JSON.parse(raw) as PatientListFilters;
       if (typeof saved !== 'object' || saved === null) return;
+      // 兼容清理：deviceId/modality/reportStatus 是已删除下拉的字段，加载时自动清除
+      // （保留日期字段与智能搜索文本，模态/状态/部位由解析器从文本重新推导）。
       this.worklistFilters = {
         fromDate: typeof saved.fromDate === 'string' ? saved.fromDate : undefined,
         toDate: typeof saved.toDate === 'string' ? saved.toDate : undefined,
-        deviceId: typeof saved.deviceId === 'string' ? saved.deviceId : undefined,
-        modality: typeof saved.modality === 'string' ? saved.modality : undefined,
-        reportStatus:
-          saved.reportStatus === 'pending' || saved.reportStatus === 'submitted' ||
-          saved.reportStatus === 'signed' || saved.reportStatus === 'positive'
-            ? saved.reportStatus
-            : undefined,
+        smartQuery: typeof saved.smartQuery === 'string' ? saved.smartQuery : undefined,
       };
       this.applyFiltersToInputs();
     } catch {
@@ -4586,62 +4578,115 @@ export class App {
     }
   }
 
-  /** 读取筛选条输入框当前值到 `worklistFilters`。 */
+  /** 读取筛选条输入框当前值到 `worklistFilters`（日期 + 智能搜索文本）。 */
   private applyFilterInputs(): void {
     const value = (id: string): string => (document.getElementById(id) as HTMLInputElement | null)?.value ?? '';
-    const reportStatus = value('filter-report-status');
     this.worklistFilters = {
       fromDate: value('filter-from-date') || undefined,
       toDate: value('filter-to-date') || undefined,
-      deviceId: value('filter-device') || undefined,
-      modality: value('filter-modality') || undefined,
-      reportStatus:
-        reportStatus === 'pending' || reportStatus === 'submitted' ||
-        reportStatus === 'signed' || reportStatus === 'positive'
-          ? reportStatus
-          : undefined,
+      smartQuery: requiredElement<HTMLInputElement>('patient-query').value.trim() || undefined,
     };
+    this.renderFilterChips();
   }
 
-  /** 把 `worklistFilters` 写回输入框（设备/模态选项尚未加载时保留为空）。 */
+  /** 把 `worklistFilters` 写回输入框（日期 + 智能搜索文本）。 */
   private applyFiltersToInputs(): void {
     const set = (id: string, val: string | undefined): void => {
-      const element = document.getElementById(id) as HTMLInputElement | HTMLSelectElement | null;
+      const element = document.getElementById(id) as HTMLInputElement | null;
       if (element) element.value = val ?? '';
     };
     set('filter-from-date', this.worklistFilters.fromDate);
     set('filter-to-date', this.worklistFilters.toDate);
-    set('filter-device', this.worklistFilters.deviceId);
-    set('filter-modality', this.worklistFilters.modality);
-    set('filter-report-status', this.worklistFilters.reportStatus);
+    requiredElement<HTMLInputElement>('patient-query').value = this.worklistFilters.smartQuery ?? '';
+    this.renderFilterChips();
   }
 
   private resetFilterInputs(): void {
-    for (const id of ['filter-from-date', 'filter-to-date', 'filter-device', 'filter-modality', 'filter-report-status']) {
-      const element = document.getElementById(id) as HTMLInputElement | HTMLSelectElement | null;
+    for (const id of ['filter-from-date', 'filter-to-date']) {
+      const element = document.getElementById(id) as HTMLInputElement | null;
       if (element) element.value = '';
+    }
+    requiredElement<HTMLInputElement>('patient-query').value = '';
+    this.renderFilterChips();
+  }
+
+  /** 解析器候选词表（模态 + 部位，均来自 filter-options 动态数据）。 */
+  private smartQueryOptions(): SmartQueryOptions {
+    return {
+      modalities: this.filterOptions.modalities,
+      bodyParts: this.filterOptions.body_parts,
+    };
+  }
+
+  /** 渲染智能搜索解析出的 模态/状态/部位 chips（× 移除对应词后重新查询）。 */
+  private renderFilterChips(): void {
+    const container = document.getElementById('filter-chips');
+    if (!container) return;
+    const text = requiredElement<HTMLInputElement>('patient-query').value;
+    const parsed = parseSmartQuery(text, this.smartQueryOptions());
+    const chips: Array<{ kind: 'modality' | 'reportStatus' | 'bodyPart'; label: string; value: string }> = [];
+    if (parsed.modality) {
+      chips.push({ kind: 'modality', label: `模态: ${parsed.modality}`, value: parsed.modality });
+    }
+    if (parsed.reportStatus) {
+      chips.push({
+        kind: 'reportStatus',
+        label: `状态: ${STATUS_LABELS[parsed.reportStatus] ?? parsed.reportStatus}`,
+        value: parsed.reportStatus,
+      });
+    }
+    if (parsed.bodyPart) {
+      chips.push({ kind: 'bodyPart', label: `部位: ${parsed.bodyPart}`, value: parsed.bodyPart });
+    }
+    container.replaceChildren();
+    for (const chip of chips) {
+      const el = document.createElement('span');
+      el.className = 'worklist-filter-chip';
+      const label = document.createElement('span');
+      label.textContent = chip.label;
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'worklist-filter-chip-remove';
+      remove.setAttribute('aria-label', `移除${chip.label}`);
+      remove.textContent = '×';
+      remove.addEventListener('click', () => this.removeSmartTerm(chip.kind, chip.value));
+      el.append(label, remove);
+      container.append(el);
     }
   }
 
-  /** 加载筛选条候选值（设备/模态下拉），并校验视图预设中的选项仍存在。 */
+  /** 从智能搜索文本中删掉第一个解析为该类别的词，重新解析并刷新列表。 */
+  private removeSmartTerm(kind: 'modality' | 'reportStatus' | 'bodyPart', value: string): void {
+    const input = requiredElement<HTMLInputElement>('patient-query');
+    const tokens = input.value.trim().split(/\s+/).filter(Boolean);
+    const options = this.smartQueryOptions();
+    let removed = false;
+    const rest = tokens.filter((token) => {
+      if (removed) return true;
+      const single = parseSmartQuery(token, options);
+      const hit =
+        kind === 'modality' ? single.modality === value
+        : kind === 'reportStatus' ? single.reportStatus === value
+        : single.bodyPart === value;
+      if (hit) {
+        removed = true;
+        return false;
+      }
+      return true;
+    });
+    input.value = rest.join(' ');
+    this.applyFilterInputs();
+    this.saveWorklistFilterPreset();
+    this.resetToFirstPage();
+    void this.loadPatients();
+  }
+
+  /** 加载筛选条候选值（模态/部位，供智能搜索解析器使用）。 */
   private async loadFilterOptions(): Promise<void> {
     if (!this.remoteUser) return;
     try {
       this.filterOptions = await listPatientFilterOptions();
-      const devices = requiredElement<HTMLSelectElement>('filter-device');
-      const modalities = requiredElement<HTMLSelectElement>('filter-modality');
-      devices.replaceChildren(new Option('全部设备', ''));
-      for (const device of this.filterOptions.devices) devices.add(new Option(device.name, device.id));
-      modalities.replaceChildren(new Option('全部模态', ''));
-      for (const modality of this.filterOptions.modalities) modalities.add(new Option(modality, modality));
-      // 预设值已不在候选内时清掉，避免选到无效选项。
-      if (this.worklistFilters.deviceId && !this.filterOptions.devices.some((d) => d.id === this.worklistFilters.deviceId)) {
-        this.worklistFilters.deviceId = undefined;
-      }
-      if (this.worklistFilters.modality && !this.filterOptions.modalities.includes(this.worklistFilters.modality)) {
-        this.worklistFilters.modality = undefined;
-      }
-      this.applyFiltersToInputs();
+      this.renderFilterChips();
     } catch (error) {
       this.showError(errorMessage(error));
     }
@@ -4651,9 +4696,17 @@ export class App {
     if (!this.remoteUser || this.worklistBusy) return;
     this.setWorklistBusy(true, '正在加载病人...');
     try {
-      const query = requiredElement<HTMLInputElement>('patient-query').value.trim();
+      const smartText = requiredElement<HTMLInputElement>('patient-query').value;
+      const parsed = parseSmartQuery(smartText, this.smartQueryOptions());
+      this.renderFilterChips();
       const cursor = this.patientCursors[this.patientCursors.length - 1] ?? null;
-      const response = await listPatients(query, PATIENT_PAGE_SIZE, this.worklistFilters, cursor);
+      const response = await listPatients(parsed.query, PATIENT_PAGE_SIZE, {
+        fromDate: this.worklistFilters.fromDate,
+        toDate: this.worklistFilters.toDate,
+        modality: parsed.modality ?? undefined,
+        reportStatus: parsed.reportStatus ?? undefined,
+        bodyPart: parsed.bodyPart ?? undefined,
+      }, cursor);
       this.patients = response.patients;
       this.nextPatientCursor = response.next_cursor;
       this.studies.clear();

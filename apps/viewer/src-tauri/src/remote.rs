@@ -285,11 +285,14 @@ pub struct FilterDevice {
     pub name: String,
 }
 
-/// `/patients/filter-options` 响应：筛选条设备下拉 + 模态下拉候选值。
+/// `/patients/filter-options` 响应：筛选条设备下拉 + 模态下拉 + 部位候选。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PatientFilterOptions {
     pub devices: Vec<FilterDevice>,
     pub modalities: Vec<String>,
+    /// 旧服务端无此字段时缺省为空（滚动升级兼容）。
+    #[serde(default)]
+    pub body_parts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -965,6 +968,7 @@ impl RemoteState {
         device_id: Option<&str>,
         modality: Option<&str>,
         report_status: Option<&str>,
+        body_part: Option<&str>,
         cursor: Option<&str>,
     ) -> Result<PatientListResponse, RemoteError> {
         let mut url = self.session_url("api/patients").await?;
@@ -977,6 +981,7 @@ impl RemoteState {
             ("device_id", device_id),
             ("modality", modality),
             ("report_status", report_status),
+            ("body_part", body_part),
             ("cursor", cursor),
         ] {
             if let Some(value) = value.filter(|v| !v.is_empty()) {

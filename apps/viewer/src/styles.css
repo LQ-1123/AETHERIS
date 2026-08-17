@@ -1467,6 +1467,47 @@ button svg {
   background: #15181a;
 }
 
+.worklist-filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-height: 0;
+}
+
+.worklist-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 4px 0 8px;
+  border: 1px solid #3d5a80;
+  border-radius: 12px;
+  background: #1d2833;
+  color: #9fc2e8;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.worklist-filter-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: #9fc2e8;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.worklist-filter-chip-remove:hover {
+  background: #33475f;
+  color: #eef0f1;
+}
+
 .worklist-filters-actions {
   display: flex;
   gap: 6px;
