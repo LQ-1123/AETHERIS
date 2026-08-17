@@ -13,6 +13,7 @@
 //! 跑在真实数据库上的集成测试来保证。
 
 mod annotations;
+pub mod audit;
 mod clinical;
 pub mod find;
 pub mod ingest;
@@ -145,6 +146,7 @@ pub use annotations::{
     AnnotationRecord, AnnotationUpdate, NewAnnotation, create_annotation, list_annotations,
     update_annotation,
 };
+pub use audit::{AuditLogEntry, AuditLogFilter, AuditLogPage, list_audit_log};
 pub use clinical::{
     ApproveDevice, ClinicalWorkItem, DiagnosticReport, DicomDevice, ReportTemplate, ReportVersion,
     SeriesSourceEntry, approve_device, assign_work_item, begin_report_amendment, can_access_series,
