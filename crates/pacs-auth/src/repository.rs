@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use thiserror::Error;
 
-use crate::model::{Role, User};
+use crate::model::{Permission, Role, User};
 
 #[derive(Debug, Error)]
 pub enum RepoError {
@@ -398,6 +398,70 @@ pub async fn purge_expired_tokens(pool: &PgPool) -> Result<u64, RepoError> {
         .execute(pool)
         .await?;
     Ok(affected.rows_affected())
+}
+
+// ---- 用户级权限授予（设计文档模块 B）----
+//
+// 生效规则：effective(user, p) = role.can(p) OR EXISTS(user_permission_grants)。
+// 仅正向授予，不引入「撤销角色自带权限」的负向逻辑（避免越权面扩大，矩阵保持可审计）。
+
+/// 查询某用户的全部权限授予（返回白名单内的权限位字符串）。
+pub async fn list_permission_grants(pool: &PgPool, user_id: i64) -> Result<Vec<String>, RepoError> {
+    Ok(sqlx::query_scalar(
+        "SELECT permission FROM user_permission_grants WHERE user_fk=$1 ORDER BY permission",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// 正向授予一项权限。已存在则幂等（ON CONFLICT DO NOTHING）。
+pub async fn grant_permission(
+    pool: &PgPool,
+    user_id: i64,
+    permission: Permission,
+    granted_by: i64,
+) -> Result<(), RepoError> {
+    sqlx::query(
+        "INSERT INTO user_permission_grants (user_fk, permission, granted_by)
+         VALUES ($1, $2, $3) ON CONFLICT (user_fk, permission) DO NOTHING",
+    )
+    .bind(user_id)
+    .bind(permission.as_str())
+    .bind(granted_by)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// 撤销一项权限授予。
+pub async fn revoke_permission(
+    pool: &PgPool,
+    user_id: i64,
+    permission: Permission,
+) -> Result<(), RepoError> {
+    sqlx::query("DELETE FROM user_permission_grants WHERE user_fk=$1 AND permission=$2")
+        .bind(user_id)
+        .bind(permission.as_str())
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// `effective(user, p)` 的 grant 半边：用户是否被显式授予该项权限。
+/// 调用方（handler）负责与 `role.can(p)` 取或。
+pub async fn has_permission_grant(
+    pool: &PgPool,
+    user_id: i64,
+    permission: Permission,
+) -> Result<bool, RepoError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM user_permission_grants WHERE user_fk=$1 AND permission=$2)",
+    )
+    .bind(user_id)
+    .bind(permission.as_str())
+    .fetch_one(pool)
+    .await?)
 }
 
 fn is_unique_violation(error: &sqlx::Error) -> bool {

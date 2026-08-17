@@ -24,6 +24,12 @@ pub fn routes(state: WebState, auth: Arc<AuthService>) -> Router {
             "/users/{user_id}/device-grants",
             get(user_grants).put(replace_user_grants),
         )
+        .route(
+            "/users/{user_id}/permission-grants/{permission}",
+            get(list_user_permission_grants)
+                .post(grant_user_permission)
+                .delete(revoke_user_permission),
+        )
         .route("/users/{user_id}/reset-password", post(reset_password))
         .route("/users/{user_id}/revoke-sessions", post(revoke_sessions))
         .route("/devices", get(devices).post(register_device))
@@ -54,6 +60,10 @@ pub fn routes(state: WebState, auth: Arc<AuthService>) -> Router {
         .route("/reports", get(list_reports).post(create_report))
         .route("/reports/{report_id}/draft", put(update_draft))
         .route("/reports/{report_id}/sign", post(sign_report))
+        .route("/reports/{report_id}/submit", post(submit_report))
+        .route("/reports/{report_id}/review/start", post(start_review))
+        .route("/reports/{report_id}/review", post(review_report))
+        .route("/reports/review-queue", get(review_queue))
         .route("/reports/{report_id}/amendments", post(begin_amendment))
         .route("/reports/{report_id}/versions", get(report_versions))
         .route("/report-templates", get(report_templates))
@@ -81,6 +91,8 @@ async fn roles() -> Json<Vec<RoleInfo>> {
         (Permission::DeleteImages, "delete_images"),
         (Permission::EditDicomTags, "edit_dicom_tags"),
         (Permission::ViewDicomRevisions, "view_dicom_revisions"),
+        // 默认矩阵不授给任何角色；admin 经 Admin=>true 天然拥有。展示用。
+        (Permission::ReviewReport, "review_report"),
     ];
     Json(
         Role::ALL
@@ -273,6 +285,98 @@ async fn replace_user_grants(
     )
     .await;
     Ok(Json(grants))
+}
+
+/// 权限位白名单：当前可被 admin 配置的只有 review_report（设计文档模块 B）。
+/// 与 `user_permission_grants` 表 CHECK、`Permission::as_str` 三方一致。
+fn grantable_permissions() -> &'static [&'static str] {
+    // 与 Permission::ReviewReport.as_str() 一致（parse_grantable_permission 对照校验）。
+    const GRANTABLE: &[&str] = &["review_report"];
+    GRANTABLE
+}
+
+/// 校验权限位字符串可授予，返回对应 Permission。
+fn parse_grantable_permission(raw: &str) -> Result<Permission, ApiError> {
+    if !grantable_permissions().contains(&raw) {
+        return Err(ApiError::bad(
+            "unknown_permission",
+            format!("不可配置的权限位：{raw}"),
+        ));
+    }
+    match raw {
+        p if p == Permission::ReviewReport.as_str() => Ok(Permission::ReviewReport),
+        _ => unreachable!("grantable_permissions 与 parse 分支必须同步"),
+    }
+}
+
+/// 目标用户必须属于当前机构（跨机构用户不可见、不可配置）。
+async fn owned_user(
+    state: &WebState,
+    identity: &Identity,
+    user_id: i64,
+) -> Result<pacs_auth::User, ApiError> {
+    pacs_auth::repository::find_by_id(&state.pool, user_id)
+        .await
+        .map_err(ApiError::auth_repo)?
+        .filter(|user| user.institution_id == identity.institution_id)
+        .ok_or_else(ApiError::not_found)
+}
+
+async fn list_user_permission_grants(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+    Path((user_id, permission)): Path<(i64, String)>,
+) -> Result<Json<Vec<String>>, ApiError> {
+    owned_user(&state, &identity, user_id).await?;
+    let permission = parse_grantable_permission(&permission)?;
+    let granted = pacs_auth::repository::has_permission_grant(&state.pool, user_id, permission)
+        .await
+        .map_err(ApiError::auth_repo)?;
+    Ok(Json(if granted {
+        vec![permission.as_str().to_owned()]
+    } else {
+        vec![]
+    }))
+}
+
+async fn grant_user_permission(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+    Path((user_id, permission)): Path<(i64, String)>,
+) -> Result<StatusCode, ApiError> {
+    owned_user(&state, &identity, user_id).await?;
+    let permission = parse_grantable_permission(&permission)?;
+    pacs_auth::repository::grant_permission(&state.pool, user_id, permission, identity.user_id)
+        .await
+        .map_err(ApiError::auth_repo)?;
+    audit(
+        &state,
+        &identity,
+        pacs_auth::audit::Action::PermissionGrantChanged,
+        serde_json::json!({"user_id":user_id,"permission":permission.as_str(),"granted":true}),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn revoke_user_permission(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+    Path((user_id, permission)): Path<(i64, String)>,
+) -> Result<StatusCode, ApiError> {
+    owned_user(&state, &identity, user_id).await?;
+    let permission = parse_grantable_permission(&permission)?;
+    pacs_auth::repository::revoke_permission(&state.pool, user_id, permission)
+        .await
+        .map_err(ApiError::auth_repo)?;
+    audit(
+        &state,
+        &identity,
+        pacs_auth::audit::Action::PermissionGrantChanged,
+        serde_json::json!({"user_id":user_id,"permission":permission.as_str(),"granted":false}),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -962,6 +1066,59 @@ async fn sign_report(
     if identity.role != Role::Radiologist {
         return Err(ApiError::forbidden("radiologist_required"));
     }
+    // 机构级审核开关：开启时报告须走 submit → review，直签（含修订后直签）整体拒绝。
+    // 关闭时现有 draft → signed 直签流程原样保留。
+    let review_required =
+        pacs_db::institution_review_required(&state.pool, identity.institution_id)
+            .await
+            .map_err(ApiError::db)?;
+    if review_required {
+        let status: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM diagnostic_reports WHERE id=$1 AND institution_id=$2",
+        )
+        .bind(report_id)
+        .bind(identity.institution_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "查询报告状态失败");
+            ApiError::internal()
+        })?;
+        return match status.as_deref() {
+            // 开关开启：签发按钮的语义变成「提交审核」（draft/amending → submitted，
+            // 与 /submit 同路径，保证修订后重新走审核）。
+            Some("draft") | Some("amending") => {
+                pacs_db::submit_report(
+                    &state.pool,
+                    identity.institution_id,
+                    report_id,
+                    identity.user_id,
+                    req.revision,
+                )
+                .await
+                .map_err(ApiError::db)?;
+                audit(
+                    &state,
+                    &identity,
+                    pacs_auth::audit::Action::ReportSubmitted,
+                    serde_json::json!({"report_id":report_id,"via":"sign"}),
+                )
+                .await;
+                Ok(StatusCode::NO_CONTENT)
+            }
+            Some("submitted") | Some("under_review") => Err(ApiError {
+                status: StatusCode::CONFLICT,
+                code: "review_required",
+                message: "机构已启用审核流程：报告已提交审核，等待审核结果".to_owned(),
+            }),
+            Some("signed") => Err(ApiError {
+                status: StatusCode::CONFLICT,
+                code: "review_required",
+                message: "报告已签发，如需修改请发起修订".to_owned(),
+            }),
+            _ => Err(ApiError::not_found()),
+        };
+    }
     pacs_db::sign_report(
         &state.pool,
         identity.institution_id,
@@ -972,6 +1129,199 @@ async fn sign_report(
     .await
     .map_err(ApiError::db)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- 报告审核（设计文档模块 A）----
+
+/// 审核权生效规则：`role.can(ReviewReport) OR user_permission_grants` 正向授予。
+/// 默认矩阵不授给任何角色；admin 经 Admin=>true 天然拥有。
+async fn effective_can_review(pool: &sqlx::PgPool, identity: &Identity) -> Result<bool, ApiError> {
+    if identity.role.can(Permission::ReviewReport) {
+        return Ok(true);
+    }
+    pacs_auth::repository::has_permission_grant(pool, identity.user_id, Permission::ReviewReport)
+        .await
+        .map_err(ApiError::auth_repo)
+}
+
+/// 报告作者（本机构内）。用于「审核人≠作者」的先行 403 语义错误；
+/// DB 层仍保留同规则兜底（并发/绕过场景）。
+async fn report_author(
+    pool: &sqlx::PgPool,
+    institution_id: i64,
+    report_id: Uuid,
+) -> Result<i64, ApiError> {
+    sqlx::query_scalar("SELECT author_fk FROM diagnostic_reports WHERE id=$1 AND institution_id=$2")
+        .bind(report_id)
+        .bind(institution_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "查询报告作者失败");
+            ApiError::internal()
+        })?
+        .ok_or_else(ApiError::not_found)
+}
+
+async fn submit_report(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+    Path(report_id): Path<Uuid>,
+    Json(req): Json<RevisionRequest>,
+) -> Result<Json<pacs_db::DiagnosticReport>, ApiError> {
+    // 与 create/draft/sign 一致：临床签发身份限定为医师（admin 的 WriteReport 被硬校验拒绝）。
+    if identity.role != Role::Radiologist {
+        return Err(ApiError::forbidden("radiologist_required"));
+    }
+    // 机构级审核开关门禁：关闭时提交审核会被卡死（submitted 后 sign/amend/重提全拒），
+    // 违反设计 §4.1「单医生环境不卡死」——提示走直签（DB 层同样有兜底校验）。
+    if !pacs_db::institution_review_required(&state.pool, identity.institution_id)
+        .await
+        .map_err(ApiError::db)?
+    {
+        return Err(ApiError {
+            status: StatusCode::CONFLICT,
+            code: "review_not_required",
+            message: "机构未启用审核流程，请直接签发".to_owned(),
+        });
+    }
+    let report = pacs_db::submit_report(
+        &state.pool,
+        identity.institution_id,
+        report_id,
+        identity.user_id,
+        req.revision,
+    )
+    .await
+    .map_err(ApiError::db)?;
+    audit(
+        &state,
+        &identity,
+        pacs_auth::audit::Action::ReportSubmitted,
+        serde_json::json!({"report_id":report_id}),
+    )
+    .await;
+    Ok(Json(report))
+}
+
+async fn start_review(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+    Path(report_id): Path<Uuid>,
+) -> Result<Json<pacs_db::DiagnosticReport>, ApiError> {
+    if !effective_can_review(&state.pool, &identity).await? {
+        return Err(ApiError::forbidden("review_permission_required"));
+    }
+    if report_author(&state.pool, identity.institution_id, report_id).await? == identity.user_id {
+        return Err(self_review_error());
+    }
+    let report = pacs_db::start_report_review(
+        &state.pool,
+        identity.institution_id,
+        report_id,
+        identity.user_id,
+    )
+    .await
+    .map_err(ApiError::db)?;
+    audit(
+        &state,
+        &identity,
+        pacs_auth::audit::Action::ReportReviewStarted,
+        serde_json::json!({"report_id":report_id}),
+    )
+    .await;
+    Ok(Json(report))
+}
+
+#[derive(Deserialize)]
+struct ReviewRequest {
+    action: String,
+    comment: Option<String>,
+}
+
+async fn review_report(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+    Path(report_id): Path<Uuid>,
+    Json(req): Json<ReviewRequest>,
+) -> Result<Json<pacs_db::DiagnosticReport>, ApiError> {
+    if !effective_can_review(&state.pool, &identity).await? {
+        return Err(ApiError::forbidden("review_permission_required"));
+    }
+    if report_author(&state.pool, identity.institution_id, report_id).await? == identity.user_id {
+        return Err(self_review_error());
+    }
+    match req.action.as_str() {
+        "approve" => {
+            let report = pacs_db::approve_report(
+                &state.pool,
+                identity.institution_id,
+                report_id,
+                identity.user_id,
+                req.comment.as_deref(),
+            )
+            .await
+            .map_err(ApiError::db)?;
+            audit(
+                &state,
+                &identity,
+                pacs_auth::audit::Action::ReportApproved,
+                serde_json::json!({"report_id":report_id,"comment":req.comment}),
+            )
+            .await;
+            Ok(Json(report))
+        }
+        "reject" => {
+            let report = pacs_db::reject_report(
+                &state.pool,
+                identity.institution_id,
+                report_id,
+                identity.user_id,
+                req.comment.as_deref().unwrap_or(""),
+            )
+            .await
+            .map_err(ApiError::db)?;
+            audit(
+                &state,
+                &identity,
+                pacs_auth::audit::Action::ReportRejected,
+                serde_json::json!({"report_id":report_id,"comment":req.comment}),
+            )
+            .await;
+            Ok(Json(report))
+        }
+        other => Err(ApiError::bad(
+            "invalid_review_action",
+            format!("action 必须是 approve 或 reject，实际 {other}"),
+        )),
+    }
+}
+
+fn self_review_error() -> ApiError {
+    ApiError {
+        status: StatusCode::FORBIDDEN,
+        code: "self_review",
+        message: "审核人不能是报告作者".to_owned(),
+    }
+}
+
+async fn review_queue(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+) -> Result<Json<Vec<pacs_db::ReviewQueueEntry>>, ApiError> {
+    if !effective_can_review(&state.pool, &identity).await? {
+        return Err(ApiError::forbidden("review_permission_required"));
+    }
+    Ok(Json(
+        pacs_db::list_review_queue(
+            &state.pool,
+            identity.institution_id,
+            identity.user_id,
+            identity.role == Role::Admin,
+        )
+        .await
+        .map_err(ApiError::db)?,
+    ))
 }
 
 async fn audit(
@@ -1044,6 +1394,11 @@ impl ApiError {
             pacs_db::DbError::Conflict(message) => Self {
                 status: StatusCode::CONFLICT,
                 code: "state_conflict",
+                message,
+            },
+            pacs_db::DbError::ReviewNotRequired(message) => Self {
+                status: StatusCode::CONFLICT,
+                code: "review_not_required",
                 message,
             },
             pacs_db::DbError::Invalid(message) => Self {

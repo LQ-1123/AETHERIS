@@ -17,6 +17,7 @@ import type {
   MprProjectionMode,
   ReportTemplate,
   ReportVersion,
+  ReviewQueueEntry,
   RoiStatistics,
   RemoteSeriesSummary,
   RemoteUser,
@@ -359,6 +360,57 @@ export async function beginReportAmendment(
 export async function listReportVersions(reportId: string): Promise<ReportVersion[]> {
   const invoke = await getInvoke();
   return invoke<ReportVersion[]>('list_report_versions', { reportId });
+}
+
+// ---- 报告审核（v0.3 模块 A）----
+
+/** 作者提交审核：draft/amending → submitted。 */
+export async function submitReport(
+  reportId: string,
+  revision: number,
+): Promise<DiagnosticReport> {
+  const invoke = await getInvoke();
+  return invoke<DiagnosticReport>('submit_report', { reportId, revision });
+}
+
+/** 审核人认领审核：submitted → under_review。 */
+export async function startReportReview(reportId: string): Promise<DiagnosticReport> {
+  const invoke = await getInvoke();
+  return invoke<DiagnosticReport>('start_report_review', { reportId });
+}
+
+/** 审核动作：approve（通过）或 reject（退回，需意见）。 */
+export async function reviewReport(
+  reportId: string,
+  action: 'approve' | 'reject',
+  comment: string | null,
+): Promise<DiagnosticReport> {
+  const invoke = await getInvoke();
+  return invoke<DiagnosticReport>('review_report', { reportId, action, comment });
+}
+
+/** 待审队列（submitted/under_review 报告）。 */
+export async function listReviewQueue(): Promise<ReviewQueueEntry[]> {
+  const invoke = await getInvoke();
+  return invoke<ReviewQueueEntry[]>('list_review_queue');
+}
+
+// ---- 用户级权限授予（v0.3 模块 B）----
+
+/** 查询用户被授予的权限位列表（如 ['review_report']）。 */
+export async function listUserPermissionGrants(userId: number): Promise<string[]> {
+  const invoke = await getInvoke();
+  return invoke<string[]>('list_user_permission_grants', { userId });
+}
+
+/** 授予/撤销某项用户级权限（如 review_report）。 */
+export async function setUserPermissionGrant(
+  userId: number,
+  permission: string,
+  granted: boolean,
+): Promise<void> {
+  const invoke = await getInvoke();
+  await invoke('set_user_permission_grant', { userId, permission, granted });
 }
 
 export async function listWorklist(status?: string): Promise<ClinicalWorkItem[]> {
