@@ -626,6 +626,32 @@ export interface PatientSummary {
   signed_studies: number;
 }
 
+/** `/patients` keyset 分页响应：`next_cursor` 为下一页游标，无更多页时为 null。 */
+export interface PatientListResponse {
+  patients: PatientSummary[];
+  next_cursor: string | null;
+}
+
+export interface PatientFilterDevice {
+  id: string;
+  name: string;
+}
+
+/** `/patients/filter-options` 响应：筛选条设备下拉 + 模态下拉候选值。 */
+export interface PatientFilterOptions {
+  devices: PatientFilterDevice[];
+  modalities: string[];
+}
+
+/** 病人列表组合筛选条件（全部可选）。 */
+export interface PatientListFilters {
+  fromDate?: string;
+  toDate?: string;
+  deviceId?: string;
+  modality?: string;
+  reportStatus?: '' | 'pending' | 'submitted' | 'signed' | 'positive';
+}
+
 export interface StudySummary {
   study_uid: string;
   study_date: string | null;

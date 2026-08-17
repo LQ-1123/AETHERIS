@@ -25,6 +25,7 @@ import {
   getTransformSchema,
   listInstanceRevisionsBySop,
   listAiCatalog,
+  listPatientFilterOptions,
   listAiPluginConfigurations,
   listPatientStudies,
   listPatients,
@@ -155,6 +156,8 @@ import type {
   MprProjectionMode,
   MprViewportState,
   MaskTool,
+  PatientFilterOptions,
+  PatientListFilters,
   PatientSummary,
   PatientPoint3D,
   Point,
@@ -360,6 +363,7 @@ interface SeriesPointerDrag {
 const SERIES_DRAG_MIME = 'application/x-aetheris-series';
 const SERIES_POINTER_DRAG_THRESHOLD = 6;
 const WORKLIST_WIDTH_STORAGE_KEY = 'remote-pacs.worklist-width';
+const WORKLIST_FILTERS_STORAGE_KEY = 'remote-pacs.worklist-filters';
 const WORKLIST_MIN_WIDTH = 280;
 const WORKLIST_MAX_WIDTH = 520;
 const DETAILS_WIDTH_STORAGE_KEY = 'remote-pacs.details-width';
@@ -471,8 +475,12 @@ export class App {
   private windowPresetEditingId: number | null = null;
   private windowPresetBusy = false;
   private patients: PatientSummary[] = [];
-  private patientPage = 0;
-  private hasNextPatientPage = false;
+  /** keyset 分页：`patientCursors[i]` 是取第 i+1 页使用的游标（第一页为 null）。 */
+  private patientCursors: (string | null)[] = [null];
+  private nextPatientCursor: string | null = null;
+  /** 病人列表组合筛选（视图预设，持久化到 localStorage）。 */
+  private worklistFilters: PatientListFilters = {};
+  private filterOptions: PatientFilterOptions = { devices: [], modalities: [] };
   private expandedPatientId: number | null = null;
   private expandedStudyUid: string | null = null;
   private studies = new Map<number, StudySummary[]>();
@@ -659,6 +667,7 @@ export class App {
         document.createElement('canvas'),
       ),
     };
+    this.buildWorklistFilterBar();
     this.setupEventListeners();
     this.setupWorklistResizer();
     this.setupDetailsResizer();
@@ -3939,6 +3948,7 @@ export class App {
     });
     requiredElement<HTMLButtonElement>('refresh-worklist').addEventListener('click', () => {
       void this.loadPatients();
+      void this.loadFilterOptions();
     });
     const importMenu = requiredElement<HTMLElement>('import-menu');
     const importMenuButton = requiredElement<HTMLButtonElement>('import-menu-button');
@@ -4110,17 +4120,33 @@ export class App {
     });
     requiredElement<HTMLFormElement>('patient-search').addEventListener('submit', (event) => {
       event.preventDefault();
-      this.patientPage = 0;
+      if (this.worklistBusy) return;
+      this.resetToFirstPage();
       void this.loadPatients();
     });
     requiredElement<HTMLButtonElement>('patients-previous').addEventListener('click', () => {
-      if (this.patientPage === 0) return;
-      this.patientPage -= 1;
+      if (this.worklistBusy || this.patientCursors.length <= 1) return;
+      this.patientCursors.pop();
       void this.loadPatients();
     });
     requiredElement<HTMLButtonElement>('patients-next').addEventListener('click', () => {
-      if (!this.hasNextPatientPage) return;
-      this.patientPage += 1;
+      if (this.worklistBusy || this.nextPatientCursor === null) return;
+      this.patientCursors.push(this.nextPatientCursor);
+      void this.loadPatients();
+    });
+    requiredElement<HTMLButtonElement>('filter-apply').addEventListener('click', () => {
+      if (this.worklistBusy) return;
+      this.applyFilterInputs();
+      this.saveWorklistFilterPreset();
+      this.resetToFirstPage();
+      void this.loadPatients();
+    });
+    requiredElement<HTMLButtonElement>('filter-reset').addEventListener('click', () => {
+      if (this.worklistBusy) return;
+      this.resetFilterInputs();
+      this.worklistFilters = {};
+      localStorage.removeItem(WORKLIST_FILTERS_STORAGE_KEY);
+      this.resetToFirstPage();
       void this.loadPatients();
     });
     requiredElement<HTMLFormElement>('tag-editor-form').addEventListener('submit', (event) => {
@@ -4332,6 +4358,7 @@ export class App {
       await this.loadUserWindowPresets();
       await this.initializeTransformTools();
       this.resizeViewport();
+      await this.loadFilterOptions();
       await this.loadPatients();
     } catch (error) {
       loginError.textContent = errorMessage(error);
@@ -4476,6 +4503,7 @@ export class App {
       const conflict = importConflictMessage(response);
       if (conflict) this.showError(conflict);
       this.setWorklistBusy(false);
+      await this.loadFilterOptions();
       await this.loadPatients();
       setText('worklist-status', summary);
     } catch (error) { this.showError(errorMessage(error)); setText('worklist-status', errorMessage(error)); }
@@ -4490,15 +4518,144 @@ export class App {
     finally { this.transferActive = false; this.transferKind = null; this.setWorklistBusy(false); }
   }
 
+  private resetToFirstPage(): void {
+    this.patientCursors = [null];
+    this.nextPatientCursor = null;
+  }
+
+  /** 构建病人列表筛选条（日期范围 + 设备/模态/报告状态下拉 + 查询/重置）。 */
+  private buildWorklistFilterBar(): void {
+    const search = requiredElement<HTMLFormElement>('patient-search');
+    const bar = document.createElement('div');
+    bar.className = 'worklist-filters';
+    bar.innerHTML = `
+      <div class="worklist-filters-row">
+        <input id="filter-from-date" type="date" aria-label="起始日期" title="起始日期" />
+        <span class="worklist-filters-sep">至</span>
+        <input id="filter-to-date" type="date" aria-label="结束日期" title="结束日期" />
+      </div>
+      <select id="filter-device" aria-label="设备" title="设备">
+        <option value="">全部设备</option>
+      </select>
+      <select id="filter-modality" aria-label="模态" title="模态">
+        <option value="">全部模态</option>
+      </select>
+      <select id="filter-report-status" aria-label="报告状态" title="报告状态">
+        <option value="">全部状态</option>
+        <option value="pending">待书写</option>
+        <option value="submitted">待审</option>
+        <option value="signed">已签发</option>
+        <option value="positive">阳性</option>
+      </select>
+      <div class="worklist-filters-actions">
+        <button id="filter-apply" class="worklist-filter-btn" type="button">查询</button>
+        <button id="filter-reset" class="worklist-filter-btn" type="button">重置</button>
+      </div>`;
+    search.insertAdjacentElement('afterend', bar);
+    this.restoreWorklistFilterPreset();
+  }
+
+  private restoreWorklistFilterPreset(): void {
+    try {
+      const raw = localStorage.getItem(WORKLIST_FILTERS_STORAGE_KEY);
+      if (!raw) return;
+      const saved = JSON.parse(raw) as PatientListFilters;
+      if (typeof saved !== 'object' || saved === null) return;
+      this.worklistFilters = {
+        fromDate: typeof saved.fromDate === 'string' ? saved.fromDate : undefined,
+        toDate: typeof saved.toDate === 'string' ? saved.toDate : undefined,
+        deviceId: typeof saved.deviceId === 'string' ? saved.deviceId : undefined,
+        modality: typeof saved.modality === 'string' ? saved.modality : undefined,
+        reportStatus:
+          saved.reportStatus === 'pending' || saved.reportStatus === 'submitted' ||
+          saved.reportStatus === 'signed' || saved.reportStatus === 'positive'
+            ? saved.reportStatus
+            : undefined,
+      };
+      this.applyFiltersToInputs();
+    } catch {
+      this.worklistFilters = {};
+    }
+  }
+
+  private saveWorklistFilterPreset(): void {
+    try {
+      localStorage.setItem(WORKLIST_FILTERS_STORAGE_KEY, JSON.stringify(this.worklistFilters));
+    } catch {
+      // localStorage 不可用时忽略（只影响视图预设持久化）。
+    }
+  }
+
+  /** 读取筛选条输入框当前值到 `worklistFilters`。 */
+  private applyFilterInputs(): void {
+    const value = (id: string): string => (document.getElementById(id) as HTMLInputElement | null)?.value ?? '';
+    const reportStatus = value('filter-report-status');
+    this.worklistFilters = {
+      fromDate: value('filter-from-date') || undefined,
+      toDate: value('filter-to-date') || undefined,
+      deviceId: value('filter-device') || undefined,
+      modality: value('filter-modality') || undefined,
+      reportStatus:
+        reportStatus === 'pending' || reportStatus === 'submitted' ||
+        reportStatus === 'signed' || reportStatus === 'positive'
+          ? reportStatus
+          : undefined,
+    };
+  }
+
+  /** 把 `worklistFilters` 写回输入框（设备/模态选项尚未加载时保留为空）。 */
+  private applyFiltersToInputs(): void {
+    const set = (id: string, val: string | undefined): void => {
+      const element = document.getElementById(id) as HTMLInputElement | HTMLSelectElement | null;
+      if (element) element.value = val ?? '';
+    };
+    set('filter-from-date', this.worklistFilters.fromDate);
+    set('filter-to-date', this.worklistFilters.toDate);
+    set('filter-device', this.worklistFilters.deviceId);
+    set('filter-modality', this.worklistFilters.modality);
+    set('filter-report-status', this.worklistFilters.reportStatus);
+  }
+
+  private resetFilterInputs(): void {
+    for (const id of ['filter-from-date', 'filter-to-date', 'filter-device', 'filter-modality', 'filter-report-status']) {
+      const element = document.getElementById(id) as HTMLInputElement | HTMLSelectElement | null;
+      if (element) element.value = '';
+    }
+  }
+
+  /** 加载筛选条候选值（设备/模态下拉），并校验视图预设中的选项仍存在。 */
+  private async loadFilterOptions(): Promise<void> {
+    if (!this.remoteUser) return;
+    try {
+      this.filterOptions = await listPatientFilterOptions();
+      const devices = requiredElement<HTMLSelectElement>('filter-device');
+      const modalities = requiredElement<HTMLSelectElement>('filter-modality');
+      devices.replaceChildren(new Option('全部设备', ''));
+      for (const device of this.filterOptions.devices) devices.add(new Option(device.name, device.id));
+      modalities.replaceChildren(new Option('全部模态', ''));
+      for (const modality of this.filterOptions.modalities) modalities.add(new Option(modality, modality));
+      // 预设值已不在候选内时清掉，避免选到无效选项。
+      if (this.worklistFilters.deviceId && !this.filterOptions.devices.some((d) => d.id === this.worklistFilters.deviceId)) {
+        this.worklistFilters.deviceId = undefined;
+      }
+      if (this.worklistFilters.modality && !this.filterOptions.modalities.includes(this.worklistFilters.modality)) {
+        this.worklistFilters.modality = undefined;
+      }
+      this.applyFiltersToInputs();
+    } catch (error) {
+      this.showError(errorMessage(error));
+    }
+  }
+
   private async loadPatients(): Promise<void> {
     if (!this.remoteUser || this.worklistBusy) return;
     this.setWorklistBusy(true, '正在加载病人...');
     try {
       const query = requiredElement<HTMLInputElement>('patient-query').value.trim();
-      const offset = this.patientPage * PATIENT_PAGE_SIZE;
-      const rows = await listPatients(query, PATIENT_PAGE_SIZE + 1, offset);
-      this.hasNextPatientPage = rows.length > PATIENT_PAGE_SIZE;
-      this.patients = rows.slice(0, PATIENT_PAGE_SIZE);
+      const cursor = this.patientCursors[this.patientCursors.length - 1] ?? null;
+      const response = await listPatients(query, PATIENT_PAGE_SIZE, this.worklistFilters, cursor);
+      this.patients = response.patients;
+      this.nextPatientCursor = response.next_cursor;
       this.studies.clear();
       this.series.clear();
       this.expandedPatientId = null;
@@ -5171,9 +5328,9 @@ export class App {
       container.append(emptyWorklistMessage('没有匹配的病人'));
     }
     setText('worklist-count', `本页 ${this.patients.length} 位`);
-    setText('patient-page', `第 ${this.patientPage + 1} 页`);
-    requiredElement<HTMLButtonElement>('patients-previous').disabled = this.patientPage === 0;
-    requiredElement<HTMLButtonElement>('patients-next').disabled = !this.hasNextPatientPage;
+    setText('patient-page', `第 ${this.patientCursors.length} 页`);
+    requiredElement<HTMLButtonElement>('patients-previous').disabled = this.patientCursors.length <= 1;
+    requiredElement<HTMLButtonElement>('patients-next').disabled = this.nextPatientCursor === null;
     createIcons({ icons: { Download, Edit3, Share2 } });
   }
 

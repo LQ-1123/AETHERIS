@@ -159,6 +159,26 @@ pub struct PatientSummary {
     pub signed_studies: i64,
 }
 
+/// `/patients` keyset 分页响应：`next_cursor` 为下一页游标，无更多页时为 null。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PatientListResponse {
+    pub patients: Vec<PatientSummary>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FilterDevice {
+    pub id: String,
+    pub name: String,
+}
+
+/// `/patients/filter-options` 响应：筛选条设备下拉 + 模态下拉候选值。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PatientFilterOptions {
+    pub devices: Vec<FilterDevice>,
+    pub modalities: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StudySummary {
     pub study_uid: String,
@@ -671,13 +691,34 @@ impl RemoteState {
         &self,
         query: &str,
         limit: u32,
-        offset: u64,
-    ) -> Result<Vec<PatientSummary>, RemoteError> {
+        from_date: Option<&str>,
+        to_date: Option<&str>,
+        device_id: Option<&str>,
+        modality: Option<&str>,
+        report_status: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<PatientListResponse, RemoteError> {
         let mut url = self.session_url("api/patients").await?;
         url.query_pairs_mut()
             .append_pair("query", query)
-            .append_pair("limit", &limit.to_string())
-            .append_pair("offset", &offset.to_string());
+            .append_pair("limit", &limit.to_string());
+        for (key, value) in [
+            ("from_date", from_date),
+            ("to_date", to_date),
+            ("device_id", device_id),
+            ("modality", modality),
+            ("report_status", report_status),
+            ("cursor", cursor),
+        ] {
+            if let Some(value) = value.filter(|v| !v.is_empty()) {
+                url.query_pairs_mut().append_pair(key, value);
+            }
+        }
+        self.get_json(url).await
+    }
+
+    pub async fn list_patient_filter_options(&self) -> Result<PatientFilterOptions, RemoteError> {
+        let url = self.session_url("api/patients/filter-options").await?;
         self.get_json(url).await
     }
 
