@@ -977,6 +977,40 @@ pub async fn update_report_draft(
     .ok_or_else(|| DbError::Conflict("报告版本已变化或不可编辑".to_owned()))
 }
 
+/// 来源可信门禁（sign 与 approve 共用，避免复制同一 NOT EXISTS 逻辑）。
+///
+/// 与既有 sign_report 的硬校验完全等价：报告覆盖的每个序列必须
+/// 来源可信（source_status='trusted'）+ 设备已批准（active）+ 工作项归属作者 +
+/// 作者持有该设备授权。任一违反即拒绝签发/审核通过——**审核不放松既有签发控制**
+/// （设计 §4.3 只说复用版本快照逻辑，未放宽来源控制，安全属性不得静默变更）。
+async fn ensure_trusted_origin(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    report_id: Uuid,
+    institution_id: i64,
+    author_id: i64,
+) -> Result<(), DbError> {
+    let violates: bool = sqlx::query_scalar(
+        r#"SELECT EXISTS(
+             SELECT 1 FROM diagnostic_report_series rs JOIN series se ON se.id=rs.series_fk
+             JOIN dicom_devices d ON d.id=se.source_device_fk
+             JOIN diagnostic_work_items w ON w.series_fk=se.id AND w.institution_id=$2
+             WHERE rs.report_fk=$1 AND (se.source_status<>'trusted' OR d.status<>'active'
+               OR w.assignee_fk<>$3 OR NOT EXISTS(
+                 SELECT 1 FROM user_device_grants g WHERE g.user_fk=$3 AND g.device_fk=d.id)))"#,
+    )
+    .bind(report_id)
+    .bind(institution_id)
+    .bind(author_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if violates {
+        return Err(DbError::Conflict(
+            "报告来源不可信或工作项未归属作者，不能签发/审核通过".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 pub async fn sign_report(
     pool: &PgPool,
     institution_id: i64,
@@ -992,16 +1026,17 @@ pub async fn sign_report(
            FROM diagnostic_reports r LEFT JOIN diagnostic_report_versions v ON v.report_fk=r.id
            WHERE r.id=$1 AND r.institution_id=$2 AND r.author_fk=$3 AND r.revision=$4
              AND r.status IN ('draft','amending')
-             AND NOT EXISTS(
-               SELECT 1 FROM diagnostic_report_series rs JOIN series se ON se.id=rs.series_fk
-               JOIN dicom_devices d ON d.id=se.source_device_fk
-               JOIN diagnostic_work_items w ON w.series_fk=se.id AND w.institution_id=r.institution_id
-               WHERE rs.report_fk=r.id AND (se.source_status<>'trusted' OR d.status<>'active'
-                 OR w.assignee_fk<>$3 OR NOT EXISTS(
-                   SELECT 1 FROM user_device_grants g WHERE g.user_fk=$3 AND g.device_fk=d.id)))
            GROUP BY r.id"#,
-    ).bind(report_id).bind(institution_id).bind(author_id).bind(revision)
-      .fetch_optional(&mut *tx).await?.ok_or_else(|| DbError::Conflict("报告版本已变化或不可签发".to_owned()))?;
+    )
+    .bind(report_id)
+    .bind(institution_id)
+    .bind(author_id)
+    .bind(revision)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| DbError::Conflict("报告版本已变化或不可签发".to_owned()))?;
+    // 来源可信门禁（与 approve 共用同一硬校验，防不可信来源直达 signed）
+    ensure_trusted_origin(&mut tx, report_id, institution_id, author_id).await?;
     let findings: String = row.try_get("findings")?;
     let impression: String = row.try_get("impression")?;
     if findings.trim().is_empty() || impression.trim().is_empty() {
@@ -1081,6 +1116,7 @@ pub async fn institution_review_required(
 
 /// 作者提交审核：draft/amending → submitted。
 ///
+/// - 机构级审核开关必须开启（关闭时拒绝，防止单医生环境提交后卡死——设计 §4.1）；
 /// - 仅作者本人（author_fk + revision 乐观锁）；
 /// - 正文非空校验与 sign 同口径（避免把空报告送审）；
 /// - 写 submitted 事件；清空上次退回意见（新一轮审核周期从干净状态开始，
@@ -1093,6 +1129,17 @@ pub async fn submit_report(
     revision: i32,
 ) -> Result<DiagnosticReport, DbError> {
     let mut tx = pool.begin().await?;
+    // 开关门禁（DB 层兜底；web 层 /submit 也先行校验，错误码一致）
+    let review_required: bool =
+        sqlx::query_scalar("SELECT review_required FROM institutions WHERE id=$1")
+            .bind(institution_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if !review_required {
+        return Err(DbError::ReviewNotRequired(
+            "机构未启用审核流程，请直接签发".to_owned(),
+        ));
+    }
     let (findings, impression): (String, String) = sqlx::query_as(
         "SELECT findings,impression FROM diagnostic_reports
          WHERE id=$1 AND institution_id=$2",
@@ -1214,6 +1261,8 @@ pub async fn approve_report(
     if author_id == reviewer_id {
         return Err(DbError::Invalid("审核人不能是报告作者".to_owned()));
     }
+    // 来源可信门禁：与 sign_report 等价，审核不放松既有签发控制。
+    ensure_trusted_origin(&mut tx, report_id, institution_id, author_id).await?;
     let findings: String = row.try_get("findings")?;
     let impression: String = row.try_get("impression")?;
     if findings.trim().is_empty() || impression.trim().is_empty() {

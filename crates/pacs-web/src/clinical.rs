@@ -1173,6 +1173,18 @@ async fn submit_report(
     if identity.role != Role::Radiologist {
         return Err(ApiError::forbidden("radiologist_required"));
     }
+    // 机构级审核开关门禁：关闭时提交审核会被卡死（submitted 后 sign/amend/重提全拒），
+    // 违反设计 §4.1「单医生环境不卡死」——提示走直签（DB 层同样有兜底校验）。
+    if !pacs_db::institution_review_required(&state.pool, identity.institution_id)
+        .await
+        .map_err(ApiError::db)?
+    {
+        return Err(ApiError {
+            status: StatusCode::CONFLICT,
+            code: "review_not_required",
+            message: "机构未启用审核流程，请直接签发".to_owned(),
+        });
+    }
     let report = pacs_db::submit_report(
         &state.pool,
         identity.institution_id,
@@ -1382,6 +1394,11 @@ impl ApiError {
             pacs_db::DbError::Conflict(message) => Self {
                 status: StatusCode::CONFLICT,
                 code: "state_conflict",
+                message,
+            },
+            pacs_db::DbError::ReviewNotRequired(message) => Self {
+                status: StatusCode::CONFLICT,
+                code: "review_not_required",
                 message,
             },
             pacs_db::DbError::Invalid(message) => Self {

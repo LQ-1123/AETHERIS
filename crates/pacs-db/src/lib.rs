@@ -122,6 +122,9 @@ pub enum DbError {
     Conflict(String),
     #[error("数据无效: {0}")]
     Invalid(String),
+    /// 机构未启用审核流程时提交审核（应走直签）。
+    #[error("机构未启用审核流程: {0}")]
+    ReviewNotRequired(String),
 }
 
 /// 连接数据库并建立连接池。
