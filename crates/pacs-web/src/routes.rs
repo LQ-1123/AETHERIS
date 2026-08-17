@@ -8,12 +8,14 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use chrono::{DateTime, NaiveDate, Utc};
 use dicom::core::{DataElement, PrimitiveValue, VR};
 use dicom::dictionary_std::tags;
 use dicom::object::InMemDicomObject;
 use pacs_auth::{AuthService, Identity, Permission};
 use pacs_core::Uid;
 use pacs_core::query::QueryLevel;
+use serde::Deserialize;
 use sqlx::PgPool;
 
 use crate::qido::{self, QidoError};
@@ -253,11 +255,28 @@ async fn execute(
             visible.push(object);
         }
     }
+    // 匹配总数（访问控制过滤后、分页前）入审计；调用方实际看到的页大小
+    // 可能因 limit 截断小于它。
+    let result_count = visible.len();
     let page: Vec<&InMemDicomObject> = visible
         .into_iter()
         .skip(request.offset)
         .take(effective_limit)
         .collect();
+
+    // 查询影像入审计（Phase 0 审计补链）：detail 带条件摘要、结果条数与
+    // 通配查询标记 —— 合规审计要能回答「谁用通配符一次捞走了哪些病人」。
+    audit(
+        state,
+        identity,
+        pacs_auth::audit::Action::QueryImages,
+        serde_json::json!({
+            "match": qido::query_summary(&query),
+            "result_count": result_count,
+            "wildcard": qido::has_wildcard_key(&query),
+        }),
+    )
+    .await;
 
     // 空结果回 204:调用方不必解析响应体就知道没有命中(PS3.18 §6.7.1.2)
     if page.is_empty() {
@@ -331,6 +350,140 @@ fn empty_element(tag: dicom::core::Tag, vr: VR) -> DataElement<InMemDicomObject>
     DataElement::new(tag, vr, PrimitiveValue::Empty)
 }
 
+/// 审计写入助手(Phase 0 从 `clinical.rs` 提取复用)。
+///
+/// 沿用既有约定:`record` 写库失败不阻断业务,只 `tracing::error!` 显式记录。
+pub(crate) async fn audit(
+    state: &WebState,
+    identity: &Identity,
+    action: pacs_auth::audit::Action,
+    detail: serde_json::Value,
+) {
+    pacs_auth::audit::record(
+        &state.pool,
+        action,
+        pacs_auth::audit::Outcome::Success,
+        pacs_auth::audit::Entry::for_user(identity.user_id, &identity.username, identity.role)
+            .with_detail(detail),
+    )
+    .await;
+}
+
+/// 管理端审计查询路由。整棵子树要求 `ViewAuditLog` 权限(默认仅 admin 持有)。
+pub fn audit_routes(state: WebState, auth: Arc<AuthService>) -> Router {
+    let audit_auth = Arc::clone(&auth);
+    Router::new()
+        .route("/admin/audit", get(audit_log))
+        .with_state(state)
+        .layer(axum::middleware::from_fn(move |request, next| {
+            let auth = Arc::clone(&audit_auth);
+            async move { pacs_auth::require(auth, Permission::ViewAuditLog, request, next).await }
+        }))
+}
+
+/// `GET /admin/audit` 的筛选参数。全部可选;机构固定为调用方机构。
+#[derive(Debug, Deserialize)]
+struct AuditLogParams {
+    action: Option<String>,
+    user: Option<i64>,
+    institution: Option<i64>,
+    from: Option<String>,
+    to: Option<String>,
+    patient: Option<String>,
+    study: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+const AUDIT_DEFAULT_PAGE_SIZE: i64 = 50;
+const AUDIT_MAX_PAGE_SIZE: i64 = 200;
+
+/// `GET /admin/audit`:分页列出审计日志。
+///
+/// 查看审计日志这个动作本身也要入审计 —— 审计的可追溯性不能留死角
+/// (谁查过审计、查了什么条件,本身就是要被审计的)。
+async fn audit_log(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+    UrlQuery(params): UrlQuery<AuditLogParams>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let from = params
+        .from
+        .as_deref()
+        .map(|raw| parse_time_bound(raw, false))
+        .transpose()?;
+    let to = params
+        .to
+        .as_deref()
+        .map(|raw| parse_time_bound(raw, true))
+        .transpose()?;
+    let limit = params.limit.unwrap_or(AUDIT_DEFAULT_PAGE_SIZE);
+    let offset = params.offset.unwrap_or(0);
+    let filter = pacs_db::AuditLogFilter {
+        institution_id: identity.institution_id,
+        action: params.action.as_deref(),
+        user_id: params.user,
+        institution: params.institution,
+        from,
+        to,
+        patient: params.patient.as_deref(),
+        study: params.study.as_deref(),
+        limit,
+        offset,
+    };
+    let page = pacs_db::list_audit_log(&state.pool, &filter)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "查询审计日志失败");
+            ApiError::Internal
+        })?;
+    audit(
+        &state,
+        &identity,
+        pacs_auth::audit::Action::ViewAuditLog,
+        serde_json::json!({
+            "action": params.action,
+            "user": params.user,
+            "institution": params.institution,
+            "from": params.from,
+            "to": params.to,
+            "patient": params.patient,
+            "study": params.study,
+            "limit": limit,
+            "offset": offset,
+        }),
+    )
+    .await;
+    Ok(Json(serde_json::json!({
+        "items": page.items,
+        "total": page.total,
+        "limit": limit.clamp(1, AUDIT_MAX_PAGE_SIZE),
+        "offset": offset.max(0),
+    })))
+}
+
+/// 时间边界解析:`YYYY-MM-DD` 或 RFC3339。
+///
+/// `end_of_day=false`(from):日期按当天零点(含);`end_of_day=true`(to):
+/// 日期按次日零点(不含) —— 让 `to=2026-08-17` 直觉上包含 17 号整天。
+/// RFC3339 传原值:from 含、to 不含。
+fn parse_time_bound(raw: &str, end_of_day: bool) -> Result<DateTime<Utc>, ApiError> {
+    if let Ok(naive) = NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
+        let base = naive.and_hms_opt(0, 0, 0).ok_or(ApiError::Internal)?;
+        let shifted = if end_of_day {
+            base + chrono::Duration::days(1)
+        } else {
+            base
+        };
+        return Ok(shifted.and_utc());
+    }
+    DateTime::parse_from_rfc3339(raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|_| ApiError::InvalidDate {
+            raw: raw.to_owned(),
+        })
+}
+
 #[derive(Debug, thiserror::Error)]
 enum ApiError {
     #[error("{field} 不是合法 UID:{source}")]
@@ -343,6 +496,8 @@ enum ApiError {
     Qido(#[from] QidoError),
     #[error("结果超过 {limit} 条")]
     TooManyResults { limit: usize },
+    #[error("时间筛选 {raw:?} 无法解析,请用 YYYY-MM-DD 或 RFC3339")]
+    InvalidDate { raw: String },
     #[error("内部错误")]
     Internal,
 }
@@ -357,6 +512,7 @@ impl IntoResponse for ApiError {
                 StatusCode::PAYLOAD_TOO_LARGE,
                 format!("结果超过 {limit} 条,请用 limit 分页或收窄查询条件"),
             ),
+            Self::InvalidDate { .. } => (StatusCode::BAD_REQUEST, self.to_string()),
             // 内部错误不回细节 —— 数据库结构、SQL 片段都可能藏在错误里。
             // 完整信息已在上游记进日志。
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "内部错误".to_owned()),

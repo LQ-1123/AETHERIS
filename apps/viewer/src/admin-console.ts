@@ -1,5 +1,6 @@
 import {
   approveDevice,
+  listAuditLog,
   listDevices,
   listSeriesSources,
   listUserDeviceGrants,
@@ -11,6 +12,7 @@ import {
   setDeviceStatus,
   setUserPermissionGrant,
 } from './api';
+import type { AuditLogEntry, AuditLogFilters } from './api';
 import type { AdminUser, DicomDevice, SeriesSourceEntry } from './types';
 
 function element<T extends HTMLElement = HTMLElement>(id: string): T {
@@ -19,7 +21,40 @@ function element<T extends HTMLElement = HTMLElement>(id: string): T {
   return found as T;
 }
 
-type AdminTab = 'devices' | 'sources' | 'grants';
+type AdminTab = 'devices' | 'sources' | 'grants' | 'audit';
+
+/** 审计动作 → 中文标签（与后端 Action::as_str 对应；未列出的原样显示）。 */
+const AUDIT_ACTION_LABELS: Record<string, string> = {
+  login: '登录',
+  logout: '登出',
+  token_refresh: '令牌刷新',
+  password_change: '修改密码',
+  user_created: '创建账号',
+  user_modified: '修改账号',
+  user_deactivated: '停用账号',
+  query_images: '查询影像',
+  retrieve_images: '取回影像',
+  export_images: '导出影像',
+  store_images: '上传影像',
+  delete_images: '删除影像',
+  view_audit_log: '查看审计',
+  device_approved: '设备批准',
+  device_registered: '设备注册',
+  device_grant_changed: '设备授权变更',
+  work_item_claimed: '领取工作项',
+  work_item_assigned: '分配工作项',
+  report_drafted: '报告起草',
+  report_signed: '报告签发',
+  report_amendment_started: '报告修订',
+  segmentation_created: '创建分割',
+  segmentation_deleted: '删除分割',
+};
+
+const AUDIT_OUTCOME_LABELS: Record<string, string> = {
+  success: '成功',
+  failure: '失败',
+  denied: '拒绝',
+};
 
 const SOURCE_STATUS_LABELS: Record<string, string> = {
   legacy_unattributed: '历史未归属',
@@ -41,6 +76,10 @@ export class AdminConsole {
   private users: AdminUser[] = [];
   private busy = false;
   private sourcesOffset = 0;
+  /** 审计日志分页与筛选状态（tab 内持久，切换 tab 保留）。 */
+  private auditOffset = 0;
+  private auditTotal = 0;
+  private auditFilters: AuditLogFilters = {};
   /** 渲染代际：每次渲染自增；过期渲染不得写 DOM（防快速点击时的交错渲染）。 */
   private renderGeneration = 0;
 
@@ -49,14 +88,35 @@ export class AdminConsole {
     element<HTMLButtonElement>('admin-console-close').addEventListener('click', () => this.dialog.close());
     element<HTMLButtonElement>('admin-console-refresh').addEventListener('click', () => void this.refresh());
     for (const button of document.querySelectorAll<HTMLButtonElement>('[data-admin-tab]')) {
-      button.addEventListener('click', () => {
-        this.tab = button.dataset.adminTab as AdminTab;
-        for (const candidate of document.querySelectorAll<HTMLButtonElement>('[data-admin-tab]')) {
-          candidate.classList.toggle('active', candidate === button);
-        }
-        void this.refresh();
-      });
+      this.wireTabButton(button);
     }
+    this.ensureAuditTab();
+  }
+
+  /** tab 按钮点击：切换高亮 + 刷新当前视图。 */
+  private wireTabButton(button: HTMLButtonElement): void {
+    button.addEventListener('click', () => {
+      this.tab = button.dataset.adminTab as AdminTab;
+      for (const candidate of document.querySelectorAll<HTMLButtonElement>('[data-admin-tab]')) {
+        candidate.classList.toggle('active', candidate === button);
+      }
+      void this.refresh();
+    });
+  }
+
+  /**
+   * 「审计日志」tab 按钮由本类补挂（index.html 的 tab 按钮由管理端其它
+   * 并行任务维护，不在此改静态标记 —— 避免与并行任务冲突）。
+   */
+  private ensureAuditTab(): void {
+    const nav = document.querySelector<HTMLElement>('.admin-console-tabs');
+    if (!nav || nav.querySelector('[data-admin-tab="audit"]')) return;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.dataset.adminTab = 'audit';
+    button.textContent = '审计日志';
+    nav.append(button);
+    this.wireTabButton(button);
   }
 
   async open(): Promise<void> {
@@ -95,6 +155,7 @@ export class AdminConsole {
       this.users = users;
       if (this.tab === 'devices') await this.renderDevices();
       else if (this.tab === 'sources') await this.renderSources();
+      else if (this.tab === 'audit') await this.renderAudit();
       else await this.renderGrants();
     } catch (error) {
       this.showError(errorMessage(error));
@@ -508,6 +569,167 @@ export class AdminConsole {
     } finally {
       toggle.disabled = false;
     }
+  }
+
+  /** 审计日志：筛选条 + 列表 + 分页。 */
+  private async renderAudit(): Promise<void> {
+    const generation = ++this.renderGeneration;
+    const fragment = document.createDocumentFragment();
+
+    const filterBar = this.auditFilterBar();
+    fragment.append(filterBar);
+
+    const list = document.createElement('div');
+    list.className = 'admin-list';
+    let page;
+    try {
+      page = await listAuditLog({ ...this.auditFilters, limit: 50, offset: this.auditOffset });
+    } catch (error) {
+      this.showError(errorMessage(error));
+      return;
+    }
+    this.auditTotal = page.total;
+    if (page.items.length === 0 && this.auditOffset === 0) {
+      const empty = document.createElement('p');
+      empty.className = 'admin-empty';
+      empty.textContent = '没有匹配的审计记录。';
+      list.append(empty);
+    }
+    for (const entry of page.items) {
+      list.append(this.auditRow(entry));
+    }
+    fragment.append(list);
+
+    const pager = document.createElement('div');
+    pager.className = 'admin-pager';
+    const previous = document.createElement('button');
+    previous.type = 'button';
+    previous.className = 'command-button';
+    previous.textContent = '上一页';
+    previous.disabled = this.auditOffset === 0;
+    previous.addEventListener('click', () => {
+      this.auditOffset = Math.max(0, this.auditOffset - 50);
+      void this.renderAudit();
+    });
+    const next = document.createElement('button');
+    next.type = 'button';
+    next.className = 'command-button';
+    next.textContent = '下一页';
+    next.disabled = this.auditOffset + 50 >= this.auditTotal;
+    next.addEventListener('click', () => {
+      this.auditOffset += 50;
+      void this.renderAudit();
+    });
+    const summary = document.createElement('span');
+    summary.textContent = `共 ${this.auditTotal} 条`;
+    pager.append(previous, summary, next);
+    fragment.append(pager);
+
+    if (generation !== this.renderGeneration) return;
+    this.body.replaceChildren(fragment);
+  }
+
+  private auditFilterBar(): HTMLElement {
+    const bar = document.createElement('div');
+    bar.className = 'admin-bulk';
+
+    const action = document.createElement('select');
+    const actionNone = document.createElement('option');
+    actionNone.value = '';
+    actionNone.textContent = '全部动作';
+    action.append(actionNone);
+    for (const [value, label] of Object.entries(AUDIT_ACTION_LABELS)) {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = label;
+      option.selected = this.auditFilters.action === value;
+      action.append(option);
+    }
+
+    const user = document.createElement('select');
+    const userNone = document.createElement('option');
+    userNone.value = '';
+    userNone.textContent = '全部用户';
+    user.append(userNone);
+    for (const u of this.users) {
+      const option = document.createElement('option');
+      option.value = String(u.id);
+      option.textContent = u.display_name || u.username;
+      option.selected = this.auditFilters.user === u.id;
+      user.append(option);
+    }
+
+    const from = document.createElement('input');
+    from.type = 'date';
+    from.value = this.auditFilters.from ?? '';
+    const to = document.createElement('input');
+    to.type = 'date';
+    to.value = this.auditFilters.to ?? '';
+
+    const patient = document.createElement('input');
+    patient.type = 'text';
+    patient.placeholder = '病人号';
+    patient.value = this.auditFilters.patient ?? '';
+    const study = document.createElement('input');
+    study.type = 'text';
+    study.placeholder = 'StudyInstanceUID';
+    study.value = this.auditFilters.study ?? '';
+
+    const query = document.createElement('button');
+    query.type = 'button';
+    query.className = 'command-button';
+    query.textContent = '查询';
+    query.addEventListener('click', () => {
+      this.auditFilters = {
+        action: action.value || undefined,
+        user: user.value ? Number(user.value) : undefined,
+        from: from.value || undefined,
+        to: to.value || undefined,
+        patient: patient.value.trim() || undefined,
+        study: study.value.trim() || undefined,
+      };
+      this.auditOffset = 0;
+      void this.renderAudit();
+    });
+    const reset = document.createElement('button');
+    reset.type = 'button';
+    reset.className = 'command-button';
+    reset.textContent = '重置';
+    reset.addEventListener('click', () => {
+      this.auditFilters = {};
+      this.auditOffset = 0;
+      void this.renderAudit();
+    });
+
+    for (const child of [action, user, from, to, patient, study, query, reset] as HTMLElement[]) {
+      bar.append(child);
+    }
+    return bar;
+  }
+
+  private auditRow(entry: AuditLogEntry): HTMLElement {
+    const row = document.createElement('div');
+    row.className = 'admin-row';
+    const info = document.createElement('div');
+    info.className = 'admin-row-info';
+    const title = document.createElement('strong');
+    const actionLabel = AUDIT_ACTION_LABELS[entry.action] ?? entry.action;
+    const outcome = AUDIT_OUTCOME_LABELS[entry.outcome] ?? entry.outcome;
+    const time = new Date(entry.occurred_at).toLocaleString();
+    title.textContent = `${actionLabel} · ${entry.username ?? '(未知用户)'} · ${time}`;
+    const meta = document.createElement('span');
+    meta.textContent = [
+      `结果：${outcome}`,
+      entry.study_instance_uid ? `Study ${entry.study_instance_uid}` : '',
+      entry.patient_id ? `病人 ${entry.patient_id}` : '',
+      entry.client_ip ? `IP ${entry.client_ip}` : '',
+      entry.detail ? `详情 ${JSON.stringify(entry.detail).slice(0, 120)}` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    info.append(title, meta);
+    row.append(info);
+    return row;
   }
 }
 

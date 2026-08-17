@@ -60,6 +60,7 @@ pub async fn retrieve_instance(
         .await
         .map_err(|error| classify_store_error(error, &instance.storage_path))?;
     record_access(&state, identity.institution_id, study.as_str()).await;
+    audit_retrieve(&state, &identity, &study, &series, &sop, 1).await;
 
     Ok((
         StatusCode::OK,
@@ -96,6 +97,7 @@ pub async fn retrieve_metadata(
         .await
         .map_err(|error| classify_store_error(error, &instance.storage_path))?;
     record_access(&state, identity.institution_id, study.as_str()).await;
+    audit_retrieve(&state, &identity, &study, &series, &sop, 1).await;
 
     // 解析 DICOM 是 CPU 活,挪出 async executor
     let json = tokio::task::spawn_blocking(move || -> Result<String, WadoError> {
@@ -158,6 +160,7 @@ pub async fn retrieve_frames(
         .await
         .map_err(|error| classify_store_error(error, &instance.storage_path))?;
     record_access(&state, identity.institution_id, study.as_str()).await;
+    audit_retrieve(&state, &identity, &study, &series, &sop, requested.len()).await;
 
     // 解码整个实例一次,多帧共用 —— 每帧重新解码的代价是帧数的倍数
     let parts = tokio::task::spawn_blocking(move || -> Result<Vec<Vec<u8>>, WadoError> {
@@ -349,6 +352,30 @@ async fn record_access(state: &WebState, institution_id: i64, study_uid: &str) {
     if let Err(error) = pacs_db::record_study_access(&state.pool, institution_id, study_uid).await {
         tracing::warn!(%error, study_uid, "记录 Study 最后访问时间失败");
     }
+}
+
+/// 取回影像入审计（Phase 0 审计补链）：detail 带 study/series 层级与对象计数。
+/// 审计写入失败不阻断业务（`routes::audit` 内部只记 error 日志）。
+async fn audit_retrieve(
+    state: &WebState,
+    identity: &Identity,
+    study: &Uid,
+    series: &Uid,
+    sop: &Uid,
+    count: usize,
+) {
+    crate::routes::audit(
+        state,
+        identity,
+        pacs_auth::audit::Action::RetrieveImages,
+        serde_json::json!({
+            "study_instance_uid": study.as_str(),
+            "series_instance_uid": series.as_str(),
+            "sop_instance_uid": sop.as_str(),
+            "count": count,
+        }),
+    )
+    .await;
 }
 
 /// 让 Store 能作为可选依赖注入 —— 见 [`WebState::store`]。

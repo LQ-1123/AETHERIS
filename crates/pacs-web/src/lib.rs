@@ -32,7 +32,7 @@ pub use api_checker::routes as api_checker_routes;
 pub use clinical::routes as clinical_routes;
 pub use lifecycle::{routes as lifecycle_routes, start_lifecycle_worker};
 pub use router::{routes as router_routes, start_worker as start_router_worker};
-pub use routes::{WebState, dicomweb_routes};
+pub use routes::{WebState, audit_routes, dicomweb_routes};
 pub use segmentations::segmentation_routes;
 pub use transfers::{start_transfer_worker, transfer_routes};
 pub use transformations::{dicom_transformation_routes, start_transform_worker};

@@ -24,7 +24,7 @@ use dicom::core::dictionary::{DataDictionary, DataDictionaryEntry};
 use dicom::core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom::dictionary_std::StandardDataDictionary;
 use dicom::object::InMemDicomObject;
-use pacs_core::query::{Query, QueryError, QueryLevel};
+use pacs_core::query::{MatchKey, Query, QueryError, QueryLevel};
 
 /// 分页与返回控制参数。这些不是匹配键,不能拿去过滤。
 ///
@@ -49,6 +49,67 @@ pub struct QidoRequest {
     /// 不静默接受:调用方以为模糊匹配生效了、结果却是精确匹配,
     /// 它无从察觉。响应里用 `Warning` 头告知。
     pub unsupported_params: Vec<String>,
+}
+
+impl QidoRequest {
+    /// 审计用的条件摘要:`PatientName=ZHANG*,StudyDate=2024-01-01-2024-01-31` 形式。
+    ///
+    /// 属性名能查字典就用人名(可读),查不到(私有标签)退回标签十六进制。
+    /// 值部分按 [`MatchKey`] 分类还原成查询原文,方便合规审计核对「查了什么」。
+    pub fn match_summary(&self) -> String {
+        query_summary(&self.query)
+    }
+
+    /// 本次查询是否含通配匹配(`PatientName=ZHANG*` 之类)。
+    ///
+    /// 通配查询比精确匹配敏感(一次可能捞走一大批病人),
+    /// 审计 detail 里要显式标记。
+    pub fn has_wildcard(&self) -> bool {
+        self.query
+            .keys
+            .values()
+            .any(|key| matches!(key, MatchKey::Wildcard(_)))
+    }
+}
+
+/// 把查询键拼成审计摘要。路径约束并入后的 [`pacs_core::query::Query`] 也可以直接用。
+pub fn query_summary(query: &Query) -> String {
+    use dicom::dictionary_std::StandardDataDictionary;
+    query
+        .keys
+        .iter()
+        .map(|(tag, key)| {
+            let name = StandardDataDictionary
+                .by_tag(*tag)
+                .map(|entry| entry.alias().to_owned())
+                .unwrap_or_else(|| format!("{:04X},{:04X}", tag.0, tag.1));
+            let value = match key {
+                MatchKey::Universal => "*".to_owned(),
+                MatchKey::Single(raw) | MatchKey::Wildcard(raw) => raw.clone(),
+                MatchKey::UidList(uids) => uids.join("\\"),
+                MatchKey::DateRange { from, to } => format!(
+                    "{}-{}",
+                    from.map(|d| d.to_string()).unwrap_or_default(),
+                    to.map(|d| d.to_string()).unwrap_or_default()
+                ),
+                MatchKey::TimeRange { from, to } => format!(
+                    "{}-{}",
+                    from.map(|t| t.to_string()).unwrap_or_default(),
+                    to.map(|t| t.to_string()).unwrap_or_default()
+                ),
+            };
+            format!("{name}={value}")
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// 是否存在通配匹配键。
+pub fn has_wildcard_key(query: &Query) -> bool {
+    query
+        .keys
+        .values()
+        .any(|key| matches!(key, MatchKey::Wildcard(_)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -374,5 +435,41 @@ mod tests {
     fn parameter_names_are_case_insensitive_for_reserved_words() {
         let request = parse(QueryLevel::Study, &params(&[("LIMIT", "10")])).unwrap();
         assert_eq!(request.limit, Some(10));
+    }
+
+    /// 审计摘要应还原查询条件：属性名可读、值按匹配类型还原。
+    #[test]
+    fn match_summary_is_human_readable() {
+        let request = parse(
+            QueryLevel::Study,
+            &params(&[
+                ("PatientName", "ZHANG*"),
+                ("StudyDate", "20240101-20240131"),
+            ]),
+        )
+        .unwrap();
+        let summary = request.match_summary();
+        assert!(summary.contains("PatientName=ZHANG*"), "{summary}");
+        // 日期范围按 ISO 展开（审计可读性优先于 DICOM 紧凑写法）
+        assert!(
+            summary.contains("StudyDate=2024-01-01-2024-01-31"),
+            "{summary}"
+        );
+    }
+
+    /// 通配查询必须被标记出来 —— 合规审计要能区分「精确查」和「一次捞一批」。
+    #[test]
+    fn wildcard_flag_detects_wildcard_matches() {
+        let wildcard = parse(QueryLevel::Study, &params(&[("PatientName", "ZHANG*")])).unwrap();
+        assert!(wildcard.has_wildcard());
+        let exact = parse(QueryLevel::Study, &params(&[("PatientID", "P12345")])).unwrap();
+        assert!(!exact.has_wildcard());
+        // includefield 的零长值只是要求返回该属性,不是匹配
+        let universal = parse(
+            QueryLevel::Study,
+            &params(&[("includefield", "StudyDescription")]),
+        )
+        .unwrap();
+        assert!(!universal.has_wildcard());
     }
 }

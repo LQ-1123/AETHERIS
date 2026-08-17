@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Patient List Status Layout Prototype</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #101416;
+      color: #e7ecee;
+      --panel: #1a1f22;
+      --panel-2: #202629;
+      --line: #30383b;
+      --muted: #899397;
+      --text: #e7ecee;
+      --accent: #79d3dc;
+      --warning: #ffd58a;
+      --warning-bg: #3a2e15;
+      --info: #89d7ff;
+      --info-bg: #15364a;
+      --ok: #87e2ac;
+      --ok-bg: #17382b;
+    }
+
+    * { box-sizing: border-box; }
+    body { margin: 0; min-width: 920px; background: #101416; }
+    .shell { min-height: 100vh; display: grid; grid-template-rows: 54px auto 1fr; }
+    .topbar {
+      display: flex; align-items: center; gap: 12px;
+      padding: 0 24px; border-bottom: 1px solid var(--line); background: #202629;
+    }
+    .brand-mark {
+      display: grid; place-items: center; width: 28px; height: 28px;
+      border: 1px solid var(--accent); color: var(--accent); font-size: 10px; font-weight: 800;
+    }
+    .brand-name { font-size: 13px; font-weight: 700; letter-spacing: .02em; }
+    .crumb { color: var(--muted); font-size: 11px; }
+    .guide {
+      display: flex; align-items: center; justify-content: space-between; gap: 18px;
+      padding: 18px 24px; border-bottom: 1px solid var(--line); background: #151a1d;
+    }
+    .guide h1 { margin: 0 0 4px; font-size: 16px; line-height: 1.2; }
+    .guide p { margin: 0; color: var(--muted); font-size: 11px; }
+    .rule {
+      flex: 0 0 auto; padding: 7px 10px; border: 1px solid #3d6b70; border-radius: 4px;
+      color: #b8edf0; background: #183236; font-size: 10px; white-space: nowrap;
+    }
+    .workspace { display: grid; grid-template-columns: minmax(0, 1fr) 300px; min-height: 0; }
+    .worklist { min-width: 0; border-right: 1px solid var(--line); background: var(--panel); }
+    .list-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      min-height: 56px; padding: 0 18px; border-bottom: 1px solid var(--line);
+    }
+    .list-head strong { font-size: 13px; }
+    .list-head span { color: var(--muted); font-size: 10px; }
+    .column-guide,
+    .patient-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 148px 104px;
+      column-gap: 14px;
+      align-items: center;
+    }
+    .column-guide {
+      padding: 8px 18px; color: #697478; border-bottom: 1px solid #293134;
+      font-size: 9px; text-transform: uppercase; letter-spacing: .08em;
+    }
+    .column-guide span:nth-child(2), .column-guide span:nth-child(3) { text-align: left; }
+    .patient-row {
+      min-height: 78px; padding: 12px 18px; border-bottom: 1px solid #2c3437;
+    }
+    .patient-row:hover { background: #202629; }
+    .patient-info { min-width: 0; display: grid; gap: 4px; }
+    .title-line { min-width: 0; display: flex; align-items: baseline; gap: 8px; }
+    .disclosure { flex: 0 0 auto; color: #9aa4a8; font-size: 11px; }
+    .title {
+      min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      color: var(--text); font-size: 12px; font-weight: 650;
+    }
+    .patient-id { color: #aab4b7; font-size: 10px; white-space: nowrap; }
+    .meta { display: flex; flex-wrap: wrap; gap: 6px 12px; color: var(--muted); font-size: 10px; }
+    .meta span { white-space: nowrap; }
+    .status-cell { min-width: 0; display: flex; align-items: center; }
+    .status-badge {
+      display: inline-flex; align-items: center; min-height: 24px; max-width: 100%;
+      padding: 3px 8px; border-radius: 4px; font-size: 10px; line-height: 1.35;
+      white-space: normal; overflow-wrap: anywhere;
+    }
+    .status-badge.writing { color: var(--info); background: var(--info-bg); }
+    .status-badge.pending { color: var(--warning); background: var(--warning-bg); }
+    .status-badge.signed { color: var(--ok); background: var(--ok-bg); }
+    .action-cell { display: flex; justify-content: flex-start; }
+    button {
+      height: 28px; padding: 0 9px; border: 1px solid #4b6468; border-radius: 4px;
+      color: #c6eef0; background: #1d3438; font: inherit; font-size: 10px; cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); background: #24474c; }
+    .details { padding: 18px; background: #151a1d; }
+    .details h2 { margin: 0 0 14px; font-size: 12px; }
+    .details p { margin: 0 0 14px; color: var(--muted); font-size: 11px; line-height: 1.6; }
+    .details ul { margin: 0; padding-left: 18px; color: #aeb8bb; font-size: 10px; line-height: 1.8; }
+    .legend { display: grid; gap: 8px; margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--line); }
+    .legend div { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 10px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; }
+    .dot.info { background: var(--info); }
+    .dot.warn { background: var(--warning); }
+    .dot.ok { background: var(--ok); }
+
+    @media (max-width: 1080px) {
+      .workspace { grid-template-columns: minmax(0, 1fr) 250px; }
+      .column-guide, .patient-row { grid-template-columns: minmax(0, 1fr) 132px 94px; column-gap: 10px; }
+    }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <span class="brand-mark">AE</span>
+      <span class="brand-name">AETHERIS / DICOM WORKSPACE</span>
+      <span class="crumb">视觉验收原型 · 状态列不遮挡方案</span>
+    </header>
+    <section class="guide">
+      <div>
+        <h1>患者列表状态布局</h1>
+        <p>状态徽标和操作按钮都参与正常文档流，标题只在内容列内部省略。</p>
+      </div>
+      <span class="rule">验收规则：无覆盖 · 无浮层 · 列对齐</span>
+    </section>
+    <section class="workspace">
+      <section class="worklist" aria-label="患者列表">
+        <div class="list-head"><strong>病人列表</strong><span>本页 6 位</span></div>
+        <div class="column-guide"><span>患者 / 检查信息</span><span>报告状态</span><span>操作</span></div>
+
+        <article class="patient-row">
+          <div class="patient-info">
+            <div class="title-line"><span class="disclosure">⌄</span><span class="title">头颅CT</span><span class="patient-id">00001</span></div>
+            <div class="meta"><span>2026-08-08 · 1 检查</span><span>310 实例</span></div>
+          </div>
+          <div class="status-cell"><span class="status-badge writing">书写中</span></div>
+          <div class="action-cell"><button type="button">导出检查</button></div>
+        </article>
+
+        <article class="patient-row">
+          <div class="patient-info">
+            <div class="title-line"><span class="disclosure">›</span><span class="title">头颅螺旋增强CT平扫及三维重建</span><span class="patient-id">00002</span></div>
+            <div class="meta"><span>2026-08-08 · 1 检查</span><span>1,139 实例</span></div>
+          </div>
+          <div class="status-cell"><span class="status-badge writing">书写中</span></div>
+          <div class="action-cell"><button type="button">导出检查</button></div>
+        </article>
+
+        <article class="patient-row">
+          <div class="patient-info">
+            <div class="title-line"><span class="disclosure">›</span><span class="title">腰椎CT</span><span class="patient-id">00003</span></div>
+            <div class="meta"><span>2026-08-08 · 1 检查</span><span>420 实例</span></div>
+          </div>
+          <div class="status-cell"><span class="status-badge pending">1 个检查待书写</span></div>
+          <div class="action-cell"><button type="button">导出检查</button></div>
+        </article>
+
+        <article class="patient-row">
+          <div class="patient-info">
+            <div class="title-line"><span class="disclosure">›</span><span class="title">胸部CT</span><span class="patient-id">00004</span></div>
+            <div class="meta"><span>2026-08-07 · 2 检查</span><span>782 实例</span></div>
+          </div>
+          <div class="status-cell"><span class="status-badge pending">2 个检查待书写</span></div>
+          <div class="action-cell"><button type="button">导出检查</button></div>
+        </article>
+
+        <article class="patient-row">
+          <div class="patient-info">
+            <div class="title-line"><span class="disclosure">›</span><span class="title">上腹部核磁共振检查</span><span class="patient-id">00005</span></div>
+            <div class="meta"><span>2026-08-07 · 1 检查</span><span>296 实例</span></div>
+          </div>
+          <div class="status-cell"><span class="status-badge signed">已签发</span></div>
+          <div class="action-cell"><button type="button">导出检查</button></div>
+        </article>
+
+        <article class="patient-row">
+          <div class="patient-info">
+            <div class="title-line"><span class="disclosure">›</span><span class="title">膝关节核磁共振检查</span><span class="patient-id">00006</span></div>
+            <div class="meta"><span>2026-08-06 · 1 检查</span><span>188 实例</span></div>
+          </div>
+          <div class="status-cell"><span class="status-badge pending">1 个检查待书写</span></div>
+          <div class="action-cell"><button type="button">导出检查</button></div>
+        </article>
+      </section>
+      <aside class="details">
+        <h2>方案说明</h2>
+        <p>状态列有独立网格轨道，徽标宽度变化不会改变内容列的绘制边界。</p>
+        <ul>
+          <li>长标题只在标题列内显示省略号</li>
+          <li>状态徽标不会覆盖任何文字</li>
+          <li>操作按钮拥有固定列宽</li>
+          <li>所有行共享同一列起始线</li>
+        </ul>
+        <div class="legend">
+          <div><span class="dot info"></span>书写中</div>
+          <div><span class="dot warn"></span>待书写</div>
+          <div><span class="dot ok"></span>已签发</div>
+        </div>
+      </aside>
+    </section>
+  </main>
+</body>
+</html>

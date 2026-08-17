@@ -538,6 +538,52 @@ export async function listUsers(): Promise<AdminUser[]> {
   return invoke<AdminUser[]>('list_users');
 }
 
+/** 审计日志条目（对应后端 GET /admin/audit 的单行）。 */
+export interface AuditLogEntry {
+  id: number;
+  occurred_at: string;
+  username: string | null;
+  action: string;
+  outcome: string;
+  patient_id: string | null;
+  study_instance_uid: string | null;
+  series_instance_uid: string | null;
+  sop_instance_uid: string | null;
+  client_ip: string | null;
+  detail: Record<string, unknown> | null;
+  institution_id: number;
+}
+
+/** 审计日志一页：条目 + 同一筛选下的总数（分页条用）。 */
+export interface AuditLogPage {
+  items: AuditLogEntry[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface AuditLogFilters {
+  action?: string;
+  user?: number;
+  from?: string;
+  to?: string;
+  patient?: string;
+  study?: string;
+  limit?: number;
+  offset?: number;
+}
+
+/**
+ * 查询审计日志。
+ *
+ * 需要 Tauri 命令 `audit_log_get`（src-tauri 侧，随管理端后续接线补齐）：
+ * `GET /api/v1/admin/audit`，带与 {@link AuditLogFilters} 对应的查询参数。
+ */
+export async function listAuditLog(filters: AuditLogFilters): Promise<AuditLogPage> {
+  const invoke = await getInvoke();
+  return invoke<AuditLogPage>('audit_log_get', { filters });
+}
+
 export async function listUserDeviceGrants(userId: number): Promise<string[]> {
   const invoke = await getInvoke();
   return invoke<string[]>('list_user_device_grants', { userId });

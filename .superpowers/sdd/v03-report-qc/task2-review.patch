@@ -1,0 +1,2783 @@
+diff --git a/apps/viewer/src/admin-console.ts b/apps/viewer/src/admin-console.ts
+index 03a9ade..45d4eaa 100644
+--- a/apps/viewer/src/admin-console.ts
++++ b/apps/viewer/src/admin-console.ts
+@@ -3,11 +3,13 @@ import {
+   listDevices,
+   listSeriesSources,
+   listUserDeviceGrants,
++  listUserPermissionGrants,
+   listUsers,
+   registerDevice,
+   replaceUserDeviceGrants,
+   resolveSeriesSource,
+   setDeviceStatus,
++  setUserPermissionGrant,
+ } from './api';
+ import type { AdminUser, DicomDevice, SeriesSourceEntry } from './types';
+ 
+@@ -405,6 +407,28 @@ export class AdminConsole {
+       info.append(title, meta);
+       row.append(info);
+ 
++      // 审核权限开关（模块 B：admin 显式授予 review_report；默认不给任何角色）
++      const permBox = document.createElement('div');
++      permBox.className = 'admin-grant-box';
++      const permLabel = document.createElement('label');
++      permLabel.title = '授予后该用户可审核提交的报告（审核人≠作者）';
++      const permToggle = document.createElement('input');
++      permToggle.type = 'checkbox';
++      permToggle.disabled = true; // 查询到当前状态前先禁用
++      try {
++        const grants = await listUserPermissionGrants(user.id);
++        permToggle.checked = grants.includes('review_report');
++      } catch (error) {
++        this.showError(errorMessage(error));
++      }
++      permToggle.disabled = false;
++      permToggle.addEventListener('change', () => {
++        void this.toggleReviewPermission(user, permToggle);
++      });
++      permLabel.append(permToggle, document.createTextNode('审核权限'));
++      permBox.append(permLabel);
++      row.append(permBox);
++
+       const grantBox = document.createElement('div');
+       grantBox.className = 'admin-grant-box';
+       if (activeDevices.length === 0) {
+@@ -465,6 +489,26 @@ export class AdminConsole {
+       this.showError(errorMessage(error));
+     }
+   }
++
++  /** 审核权限开关：授予/撤销 review_report（授予动作由后端写审计）。 */
++  private async toggleReviewPermission(user: AdminUser, toggle: HTMLInputElement): Promise<void> {
++    this.clearError();
++    const label = user.display_name || user.username;
++    const next = toggle.checked;
++    // 先回滚视觉状态，失败时恢复
++    toggle.disabled = true;
++    try {
++      await setUserPermissionGrant(user.id, 'review_report', next);
++      this.showSuccess(next
++        ? `已授予「${label}」审核权限。`
++        : `已撤销「${label}」的审核权限。`);
++    } catch (error) {
++      toggle.checked = !next;
++      this.showError(errorMessage(error));
++    } finally {
++      toggle.disabled = false;
++    }
++  }
+ }
+ 
+ function errorMessage(error: unknown): string {
+diff --git a/apps/viewer/src/api.ts b/apps/viewer/src/api.ts
+index 367e323..852c39e 100644
+--- a/apps/viewer/src/api.ts
++++ b/apps/viewer/src/api.ts
+@@ -15,6 +15,7 @@ import type {
+   MprProjectionMode,
+   ReportTemplate,
+   ReportVersion,
++  ReviewQueueEntry,
+   RoiStatistics,
+   RemoteSeriesSummary,
+   RemoteUser,
+@@ -359,6 +360,57 @@ export async function listReportVersions(reportId: string): Promise<ReportVersio
+   return invoke<ReportVersion[]>('list_report_versions', { reportId });
+ }
+ 
++// ---- 报告审核（v0.3 模块 A）----
++
++/** 作者提交审核：draft/amending → submitted。 */
++export async function submitReport(
++  reportId: string,
++  revision: number,
++): Promise<DiagnosticReport> {
++  const invoke = await getInvoke();
++  return invoke<DiagnosticReport>('submit_report', { reportId, revision });
++}
++
++/** 审核人认领审核：submitted → under_review。 */
++export async function startReportReview(reportId: string): Promise<DiagnosticReport> {
++  const invoke = await getInvoke();
++  return invoke<DiagnosticReport>('start_report_review', { reportId });
++}
++
++/** 审核动作：approve（通过）或 reject（退回，需意见）。 */
++export async function reviewReport(
++  reportId: string,
++  action: 'approve' | 'reject',
++  comment: string | null,
++): Promise<DiagnosticReport> {
++  const invoke = await getInvoke();
++  return invoke<DiagnosticReport>('review_report', { reportId, action, comment });
++}
++
++/** 待审队列（submitted/under_review 报告）。 */
++export async function listReviewQueue(): Promise<ReviewQueueEntry[]> {
++  const invoke = await getInvoke();
++  return invoke<ReviewQueueEntry[]>('list_review_queue');
++}
++
++// ---- 用户级权限授予（v0.3 模块 B）----
++
++/** 查询用户被授予的权限位列表（如 ['review_report']）。 */
++export async function listUserPermissionGrants(userId: number): Promise<string[]> {
++  const invoke = await getInvoke();
++  return invoke<string[]>('list_user_permission_grants', { userId });
++}
++
++/** 授予/撤销某项用户级权限（如 review_report）。 */
++export async function setUserPermissionGrant(
++  userId: number,
++  permission: string,
++  granted: boolean,
++): Promise<void> {
++  const invoke = await getInvoke();
++  await invoke('set_user_permission_grant', { userId, permission, granted });
++}
++
+ export async function listWorklist(status?: string): Promise<ClinicalWorkItem[]> {
+   const invoke = await getInvoke();
+   return invoke<ClinicalWorkItem[]>('list_worklist', { status: status ?? null });
+diff --git a/apps/viewer/src/report-window.ts b/apps/viewer/src/report-window.ts
+index 1623bd7..4b7444b 100644
+--- a/apps/viewer/src/report-window.ts
++++ b/apps/viewer/src/report-window.ts
+@@ -6,13 +6,17 @@ import {
+   listReportTemplates,
+   listReports,
+   listReportVersions,
++  listReviewQueue,
+   listStudySeries,
++  reviewReport,
+   signReport,
++  startReportReview,
++  submitReport,
+   updateReportDraft,
+   type ReportWindowContext,
+ } from './api';
+ import { htmlToText, plainToHtml, sanitizeReportHtml } from './rich-text';
+-import type { DiagnosticReport, ReportTemplate, ReportVersion } from './types';
++import type { DiagnosticReport, ReportTemplate, ReportVersion, ReviewQueueEntry } from './types';
+ 
+ function el<T extends HTMLElement = HTMLElement>(id: string): T {
+   const found = document.getElementById(id);
+@@ -24,6 +28,8 @@ const STATUS_LABEL: Record<string, { text: string; status: string }> = {
+   pending: { text: '待书写', status: 'pending' },
+   writing: { text: '书写中', status: 'writing' },
+   locked: { text: '已锁定', status: 'locked' },
++  submitted: { text: '待审核', status: 'submitted' },
++  under_review: { text: '审核中', status: 'under_review' },
+   signed: { text: '已签发', status: 'signed' },
+ };
+ 
+@@ -41,6 +47,15 @@ export class ReportWindow {
+   private readonly positive = el<HTMLInputElement>('rw-positive');
+   private readonly drawer = el<HTMLElement>('rw-drawer');
+ 
++  // ---- 审核条（动态创建：index.html 不在本任务改动域内）----
++  private readonly reviewBar: HTMLElement;
++  private readonly reviewHint: HTMLElement;
++  private readonly reviewComment: HTMLTextAreaElement;
++  private readonly reviewSubmitBtn: HTMLButtonElement;
++  private readonly reviewStartBtn: HTMLButtonElement;
++  private readonly reviewApproveBtn: HTMLButtonElement;
++  private readonly reviewRejectBtn: HTMLButtonElement;
++
+   constructor() {
+     el<HTMLButtonElement>('rw-image').addEventListener('click', async () => {
+       // 聚焦主窗（切回影像）
+@@ -57,6 +72,14 @@ export class ReportWindow {
+     el<HTMLButtonElement>('rw-drawer-close').addEventListener('click', () => { this.drawer.hidden = true; });
+     this.positive.addEventListener('change', () => el<HTMLButtonElement>('rw-save').disabled = false);
+ 
++    this.reviewBar = this.buildReviewBar();
++    this.reviewHint = this.reviewBar.querySelector<HTMLElement>('.rw-review-hint')!;
++    this.reviewComment = this.reviewBar.querySelector<HTMLTextAreaElement>('.rw-review-comment')!;
++    this.reviewSubmitBtn = this.reviewBar.querySelector<HTMLButtonElement>('#rw-submit')!;
++    this.reviewStartBtn = this.reviewBar.querySelector<HTMLButtonElement>('#rw-review-start')!;
++    this.reviewApproveBtn = this.reviewBar.querySelector<HTMLButtonElement>('#rw-review-approve')!;
++    this.reviewRejectBtn = this.reviewBar.querySelector<HTMLButtonElement>('#rw-review-reject')!;
++
+     for (const editor of [this.findings, this.impression]) {
+       editor.addEventListener('focus', () => {
+         this.lastEditor = editor.dataset.editor as 'findings' | 'impression';
+@@ -73,6 +96,52 @@ export class ReportWindow {
+     document.addEventListener('keydown', (event) => this.onKeydown(event));
+   }
+ 
++  /** 审核条 UI：提交审核（作者）/ 开始审核 · 通过 · 退回 + 意见输入（审核人）。 */
++  private buildReviewBar(): HTMLElement {
++    const bar = document.createElement('div');
++    bar.className = 'rw-review-bar';
++    bar.hidden = true;
++    bar.style.cssText = 'display:flex;flex-direction:column;gap:6px;padding:8px 10px;border-top:1px solid #2a3a44;';
++
++    const hint = document.createElement('div');
++    hint.className = 'rw-review-hint';
++    hint.style.cssText = 'font-size:11px;color:#c6d4d9;';
++
++    const comment = document.createElement('textarea');
++    comment.className = 'rw-review-comment';
++    comment.rows = 2;
++    comment.placeholder = '审核意见（退回时必填）';
++    comment.style.cssText = 'width:100%;box-sizing:border-box;background:#101c22;color:#dce8ec;border:1px solid #2a3a44;border-radius:6px;padding:6px;font-size:12px;resize:vertical;';
++
++    const actions = document.createElement('div');
++    actions.className = 'rw-review-actions';
++    actions.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;';
++
++    const submit = this.reviewButton('rw-submit', '提交审核', () => void this.submitForReview());
++    const start = this.reviewButton('rw-review-start', '开始审核', () => void this.startReview());
++    const approve = this.reviewButton('rw-review-approve', '审核通过', () => void this.doReview('approve'));
++    const reject = this.reviewButton('rw-review-reject', '退回修改', () => void this.doReview('reject'));
++    const queue = this.reviewButton('rw-review-queue-btn', '待审队列', () => void this.openReviewQueue());
++    queue.hidden = false;
++    actions.append(submit, start, approve, reject, queue);
++    bar.append(hint, comment, actions);
++
++    const footer = document.querySelector<HTMLElement>('#report-window-root .rw-actions');
++    (footer ?? this.drawer.parentElement)?.after(bar);
++    return bar;
++  }
++
++  private reviewButton(id: string, label: string, onClick: () => void): HTMLButtonElement {
++    const button = document.createElement('button');
++    button.type = 'button';
++    button.id = id;
++    button.className = 'command-button';
++    button.textContent = label;
++    button.hidden = true;
++    button.addEventListener('click', onClick);
++    return button;
++  }
++
+   async init(): Promise<void> {
+     try {
+       await listenReportContext((context) => void this.applyContext(context));
+@@ -153,6 +222,7 @@ export class ReportWindow {
+     }
+     this.renderDocument(report);
+     this.renderSignature(report);
++    this.renderReview(report);
+   }
+ 
+   private renderStatus(): void {
+@@ -160,6 +230,8 @@ export class ReportWindow {
+     let key = 'pending';
+     if (report) {
+       if (report.status === 'signed') key = 'signed';
++      else if (report.status === 'submitted') key = 'submitted';
++      else if (report.status === 'under_review') key = 'under_review';
+       else if (report.author_id === this.context?.user.id) key = 'writing';
+       else key = 'locked';
+     }
+@@ -167,6 +239,11 @@ export class ReportWindow {
+     const badge = el('rw-status');
+     badge.textContent = mapping.text;
+     badge.dataset.status = mapping.status;
++    // 新状态（待审核/审核中）没有 CSS 类，内联配色（沿用徽标体系色系）
++    badge.style.background = mapping.status === 'submitted'
++      ? '#3a2f14' : mapping.status === 'under_review' ? '#38294d' : '';
++    badge.style.color = mapping.status === 'submitted'
++      ? '#ffd98a' : mapping.status === 'under_review' ? '#d4b3ff' : '';
+     // 新建按钮：待书写且可写时显示
+     const showCreate = key === 'pending' && this.writable();
+     el<HTMLButtonElement>('rw-create').hidden = !showCreate;
+@@ -179,6 +256,146 @@ export class ReportWindow {
+     }
+   }
+ 
++  /** 审核条渲染：作者视图（提交审核/退回意见）与审核人视图（开始/通过/退回）。 */
++  private renderReview(report: DiagnosticReport): void {
++    const user = this.context?.user;
++    const isAuthor = user?.id != null && report.author_id === user.id;
++    const editableByAuthor =
++      (report.status === 'draft' || report.status === 'amending') && isAuthor;
++
++    // 作者：draft/amending 可提交审核；被退回时展示意见
++    this.reviewSubmitBtn.hidden = !editableByAuthor;
++    this.reviewStartBtn.hidden = true;
++    this.reviewApproveBtn.hidden = true;
++    this.reviewRejectBtn.hidden = true;
++    this.reviewComment.hidden = true;
++    this.reviewComment.value = '';
++
++    if (report.status === 'submitted' || report.status === 'under_review') {
++      // 审核人视图：作者=本人时动作禁用（前端提示；后端 403 硬校验双保险）
++      const reviewerActions = !isAuthor;
++      this.reviewStartBtn.hidden = !(reviewerActions && report.status === 'submitted');
++      this.reviewApproveBtn.hidden = !(reviewerActions && report.status === 'under_review');
++      this.reviewRejectBtn.hidden = !(reviewerActions && report.status === 'under_review');
++      this.reviewComment.hidden = !(reviewerActions && report.status === 'under_review');
++      if (isAuthor) {
++        this.reviewHint.textContent = report.status === 'submitted'
++          ? '已提交审核，等待审核结果。'
++          : '审核中，请等待审核结果。';
++      } else if (report.status === 'submitted') {
++        this.reviewHint.textContent = '该报告已提交审核，可开始审核。';
++      } else {
++        this.reviewHint.textContent = '审核中，请给出审核意见后通过或退回。';
++      }
++    } else if (editableByAuthor && report.review_comment) {
++      // 被退回：展示最近一次退回意见 + 修订后重新提交
++      this.reviewHint.textContent = `被退回：${report.review_comment}`;
++    } else {
++      this.reviewHint.textContent = '';
++    }
++    // 待审队列按钮常显（有报告时）；条整体仅在确实有内容时显示
++    this.reviewBar.hidden = this.reviewSubmitBtn.hidden
++      && this.reviewStartBtn.hidden
++      && this.reviewApproveBtn.hidden
++      && this.reviewRejectBtn.hidden
++      && !this.reviewHint.textContent;
++  }
++
++  /** 待审队列：列出 submitted/under_review 报告（审核人视图的入口概览）。 */
++  private async openReviewQueue(): Promise<void> {
++    const body = el('rw-drawer-body');
++    el('rw-drawer-title').textContent = '待审队列';
++    body.replaceChildren();
++    let entries: ReviewQueueEntry[] = [];
++    try {
++      entries = await listReviewQueue();
++    } catch (error) {
++      const message = errorMessage(error);
++      this.showError(message);
++      const empty = document.createElement('div');
++      empty.className = 'report-template-empty';
++      empty.textContent = `加载失败：${message}`;
++      body.append(empty);
++      this.drawer.hidden = false;
++      return;
++    }
++    if (entries.length === 0) {
++      const empty = document.createElement('div');
++      empty.className = 'report-template-empty';
++      empty.textContent = '当前没有待审核的报告。';
++      body.append(empty);
++    } else {
++      for (const entry of entries) {
++        const item = document.createElement('div');
++        item.className = 'report-version-title';
++        const who = entry.author_name ?? `#${entry.author_id}`;
++        const state = entry.status === 'under_review' ? '审核中' : '待审核';
++        item.textContent = `${entry.patient_name ?? entry.patient_id} · ${entry.study_uid} · 作者 ${who} · ${state}`;
++        body.append(item);
++        if (entry.review_comment) {
++          const note = document.createElement('div');
++          note.className = 'report-template-empty';
++          note.textContent = `退回意见：${entry.review_comment}`;
++          body.append(note);
++        }
++      }
++      const hint = document.createElement('div');
++      hint.className = 'report-template-empty';
++      hint.textContent = '在主窗口选择对应检查即可打开报告进行审核。';
++      body.append(hint);
++    }
++    this.drawer.hidden = false;
++  }
++
++  // ---- 审核动作 ----
++
++  private async submitForReview(): Promise<void> {
++    const report = this.report;
++    if (!report || (report.status !== 'draft' && report.status !== 'amending')) return;
++    if (!window.confirm('提交审核？提交后不可再编辑，等待审核结果；被退回后可修订后重新提交。')) return;
++    try {
++      await submitReport(report.id, report.revision);
++      await this.refresh();
++    } catch (error) {
++      this.showError(errorMessage(error));
++      await this.refresh();
++    }
++  }
++
++  private async startReview(): Promise<void> {
++    const report = this.report;
++    if (!report || report.status !== 'submitted') return;
++    try {
++      await startReportReview(report.id);
++      await this.refresh();
++    } catch (error) {
++      this.showError(errorMessage(error));
++      await this.refresh();
++    }
++  }
++
++  private async doReview(action: 'approve' | 'reject'): Promise<void> {
++    const report = this.report;
++    if (!report || report.status !== 'under_review') return;
++    const comment = this.reviewComment.value.trim() || null;
++    if (action === 'reject' && !comment) {
++      this.showError('退回必须填写审核意见');
++      return;
++    }
++    const confirmed = action === 'approve'
++      ? window.confirm('确认审核通过？通过后报告将签发，不可直接修改。')
++      : window.confirm('确认退回修改？作者将收到你的意见并修订后重新提交。');
++    if (!confirmed) return;
++    try {
++      await reviewReport(report.id, action, comment);
++      this.reviewComment.value = '';
++      await this.refresh();
++    } catch (error) {
++      this.showError(errorMessage(error));
++      await this.refresh();
++    }
++  }
++
+   private renderEmpty(): void {
+     this.findings.contentEditable = 'false';
+     this.impression.contentEditable = 'false';
+@@ -191,6 +408,8 @@ export class ReportWindow {
+     el<HTMLButtonElement>('rw-save').hidden = true;
+     el<HTMLButtonElement>('rw-sign').hidden = true;
+     el<HTMLButtonElement>('rw-amend').hidden = true;
++    // 无报告时隐藏审核条（待审队列按钮仍可通过工作台进入）
++    this.reviewBar.hidden = true;
+   }
+ 
+   private renderDocument(report: DiagnosticReport): void {
+diff --git a/apps/viewer/src/types.ts b/apps/viewer/src/types.ts
+index 53df8cc..496b026 100644
+--- a/apps/viewer/src/types.ts
++++ b/apps/viewer/src/types.ts
+@@ -835,7 +835,7 @@ export interface DiagnosticReport {
+   id: string;
+   study_uid: string;
+   author_id: number;
+-  status: 'draft' | 'signed' | 'amending';
++  status: 'draft' | 'submitted' | 'under_review' | 'signed' | 'amending';
+   findings: string;
+   impression: string;
+   recommendation: string | null;
+@@ -843,6 +843,14 @@ export interface DiagnosticReport {
+   access_incomplete: boolean;
+   is_positive: boolean;
+   template_payload: StructuredPayload | null;
++  /** 提交审核时间（draft → submitted）。 */
++  submitted_at: string | null;
++  /** 最近一次审核人 id（start_review 落定；approve/reject 后保留留痕）。 */
++  reviewer_id: number | null;
++  /** 审核完成时间（approve 落定）。 */
++  reviewed_at: string | null;
++  /** 最近一次退回意见（reject 写入；重新 submit 清空）。 */
++  review_comment: string | null;
+   created_at: string;
+   updated_at: string;
+ }
+@@ -860,6 +868,23 @@ export interface ReportVersion {
+   amendment_reason: string | null;
+   signed_by: number;
+   signed_at: string;
++  /** 审核人（approve 与版本快照同事务写入；直签为 null）。 */
++  reviewed_by: number | null;
++  reviewed_at: string | null;
++}
++
++/** 待审队列条目（审核人视图）。 */
++export interface ReviewQueueEntry {
++  report_id: string;
++  study_uid: string;
++  patient_id: string;
++  patient_name: string | null;
++  status: 'submitted' | 'under_review';
++  author_id: number;
++  author_name: string | null;
++  reviewer_id: number | null;
++  submitted_at: string | null;
++  review_comment: string | null;
+ }
+ 
+ export interface ClinicalWorkItem {
+diff --git a/crates/pacs-auth/src/audit.rs b/crates/pacs-auth/src/audit.rs
+index c90231c..7a6400e 100644
+--- a/crates/pacs-auth/src/audit.rs
++++ b/crates/pacs-auth/src/audit.rs
+@@ -49,6 +49,16 @@ pub enum Action {
+     ReportDrafted,
+     ReportSigned,
+     ReportAmendmentStarted,
++    /// 报告提交审核（draft → submitted）。
++    ReportSubmitted,
++    /// 审核人开始审核（submitted → under_review）。
++    ReportReviewStarted,
++    /// 审核通过（under_review → signed）。
++    ReportApproved,
++    /// 审核退回（under_review → draft，附意见）。
++    ReportRejected,
++    /// 用户级权限授予/撤销（user_permission_grants）。
++    PermissionGrantChanged,
+ }
+ 
+ impl Action {
+@@ -81,6 +91,11 @@ impl Action {
+             Self::ReportDrafted => "report_drafted",
+             Self::ReportSigned => "report_signed",
+             Self::ReportAmendmentStarted => "report_amendment_started",
++            Self::ReportSubmitted => "report_submitted",
++            Self::ReportReviewStarted => "report_review_started",
++            Self::ReportApproved => "report_approved",
++            Self::ReportRejected => "report_rejected",
++            Self::PermissionGrantChanged => "permission_grant_changed",
+         }
+     }
+ }
+@@ -243,11 +258,50 @@ mod tests {
+             Action::SegmentationDeleted,
+             Action::SegmentationTagsUpdated,
+             Action::SegmentationMaskUpdated,
++            Action::WorkItemClaimed,
++            Action::WorkItemAssigned,
++            Action::ReportDrafted,
++            Action::ReportSigned,
++            Action::ReportAmendmentStarted,
++            Action::ReportSubmitted,
++            Action::ReportReviewStarted,
++            Action::ReportApproved,
++            Action::ReportRejected,
++            Action::PermissionGrantChanged,
+         ];
+         let unique: std::collections::HashSet<_> = actions.iter().map(|a| a.as_str()).collect();
+         assert_eq!(unique.len(), actions.len(), "动作名有重复,统计会串");
+     }
+ 
++    /// 审核事件动作写进 0026 迁移 `report_review_events.action` CHECK 白名单。
++    /// 事件表用短名（'submitted' 等，设计文档 §4.2），审计动作是长名
++    /// （'report_submitted' 等），两个命名空间各自一致即可。
++    #[test]
++    fn review_actions_match_the_events_constraint() {
++        let migration = include_str!("../../pacs-db/migrations/0026_report_review_workflow.sql");
++        // 事件表短名
++        for event in ["submitted", "review_started", "approved", "rejected"] {
++            assert!(
++                migration.contains(&format!("'{event}'")),
++                "0026 迁移的 events 白名单缺少 {event}"
++            );
++        }
++        // 审计动作长名与事件一一对应（多对多映射，防改名串位）
++        let pairs = [
++            (Action::ReportSubmitted, "submitted"),
++            (Action::ReportReviewStarted, "review_started"),
++            (Action::ReportApproved, "approved"),
++            (Action::ReportRejected, "rejected"),
++        ];
++        for (action, event) in pairs {
++            assert_eq!(
++                action.as_str(),
++                format!("report_{event}"),
++                "审计动作名应等于 report_<事件名>"
++            );
++        }
++    }
++
+     #[test]
+     fn entry_builders_capture_identity() {
+         let entry = Entry::for_user(7, "alice", Role::Radiologist).with_study("1.2.3");
+diff --git a/crates/pacs-auth/src/model.rs b/crates/pacs-auth/src/model.rs
+index 51fad24..c39970d 100644
+--- a/crates/pacs-auth/src/model.rs
++++ b/crates/pacs-auth/src/model.rs
+@@ -41,6 +41,29 @@ pub enum Permission {
+     EditDicomTags,
+     /// 查看 DICOM 修订历史。
+     ViewDicomRevisions,
++    /// 审核报告（submit 之后的 review/start/review）。
++    ///
++    /// 默认矩阵不给任何角色，由 admin 通过 `user_permission_grants` 显式授予
++    /// （设计文档模块 B：谁能审由 admin 配置；admin 走 `Role::Admin => true` 天然拥有）。
++    ReviewReport,
++}
++
++impl Permission {
++    /// 权限位字符串。写进数据库 `user_permission_grants.permission` 白名单 CHECK，
++    /// 两边必须一致（测试对照）。
++    pub fn as_str(self) -> &'static str {
++        match self {
++            Self::ViewImages => "view_images",
++            Self::UploadImages => "upload_images",
++            Self::WriteReport => "write_report",
++            Self::ManageUsers => "manage_users",
++            Self::ViewAuditLog => "view_audit_log",
++            Self::DeleteImages => "delete_images",
++            Self::EditDicomTags => "edit_dicom_tags",
++            Self::ViewDicomRevisions => "view_dicom_revisions",
++            Self::ReviewReport => "review_report",
++        }
++    }
+ }
+ 
+ impl Role {
+@@ -192,6 +215,7 @@ mod tests {
+             Permission::DeleteImages,
+             Permission::EditDicomTags,
+             Permission::ViewDicomRevisions,
++            Permission::ReviewReport,
+         ] {
+             assert!(Role::Admin.can(permission));
+         }
+@@ -238,6 +262,26 @@ mod tests {
+         assert!(!Role::Viewer.can(Permission::ViewDicomRevisions));
+     }
+ 
++    /// 审核权是「admin 显式授予」的用户级覆盖：默认矩阵不授给任何角色。
++    /// 与 0026 迁移 `user_permission_grants` 白名单、Permission::as_str 三方对照。
++    #[test]
++    fn review_permission_is_grant_only_and_matches_migration() {
++        let migration = include_str!("../../pacs-db/migrations/0026_report_review_workflow.sql");
++        assert_eq!(Permission::ReviewReport.as_str(), "review_report");
++        assert!(
++            migration.contains("'review_report'"),
++            "0026 迁移的 grants 白名单缺少 review_report"
++        );
++        // admin 天然拥有（Role::Admin => true）；其余角色默认都不给。
++        assert!(Role::Admin.can(Permission::ReviewReport));
++        for role in [Role::Radiologist, Role::Technician, Role::Viewer] {
++            assert!(
++                !role.can(Permission::ReviewReport),
++                "{role} 默认不应有审核权（须 admin 显式授予）"
++            );
++        }
++    }
++
+     #[test]
+     fn usernames_are_lowercased() {
+         // Alice 和 alice 必须是同一个账号,否则审计对不上,也给了钓鱼空间
+diff --git a/crates/pacs-auth/src/repository.rs b/crates/pacs-auth/src/repository.rs
+index fbc493c..4ad41e6 100644
+--- a/crates/pacs-auth/src/repository.rs
++++ b/crates/pacs-auth/src/repository.rs
+@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
+ use sqlx::PgPool;
+ use thiserror::Error;
+ 
+-use crate::model::{Role, User};
++use crate::model::{Permission, Role, User};
+ 
+ #[derive(Debug, Error)]
+ pub enum RepoError {
+@@ -400,6 +400,70 @@ pub async fn purge_expired_tokens(pool: &PgPool) -> Result<u64, RepoError> {
+     Ok(affected.rows_affected())
+ }
+ 
++// ---- 用户级权限授予（设计文档模块 B）----
++//
++// 生效规则：effective(user, p) = role.can(p) OR EXISTS(user_permission_grants)。
++// 仅正向授予，不引入「撤销角色自带权限」的负向逻辑（避免越权面扩大，矩阵保持可审计）。
++
++/// 查询某用户的全部权限授予（返回白名单内的权限位字符串）。
++pub async fn list_permission_grants(pool: &PgPool, user_id: i64) -> Result<Vec<String>, RepoError> {
++    Ok(sqlx::query_scalar(
++        "SELECT permission FROM user_permission_grants WHERE user_fk=$1 ORDER BY permission",
++    )
++    .bind(user_id)
++    .fetch_all(pool)
++    .await?)
++}
++
++/// 正向授予一项权限。已存在则幂等（ON CONFLICT DO NOTHING）。
++pub async fn grant_permission(
++    pool: &PgPool,
++    user_id: i64,
++    permission: Permission,
++    granted_by: i64,
++) -> Result<(), RepoError> {
++    sqlx::query(
++        "INSERT INTO user_permission_grants (user_fk, permission, granted_by)
++         VALUES ($1, $2, $3) ON CONFLICT (user_fk, permission) DO NOTHING",
++    )
++    .bind(user_id)
++    .bind(permission.as_str())
++    .bind(granted_by)
++    .execute(pool)
++    .await?;
++    Ok(())
++}
++
++/// 撤销一项权限授予。
++pub async fn revoke_permission(
++    pool: &PgPool,
++    user_id: i64,
++    permission: Permission,
++) -> Result<(), RepoError> {
++    sqlx::query("DELETE FROM user_permission_grants WHERE user_fk=$1 AND permission=$2")
++        .bind(user_id)
++        .bind(permission.as_str())
++        .execute(pool)
++        .await?;
++    Ok(())
++}
++
++/// `effective(user, p)` 的 grant 半边：用户是否被显式授予该项权限。
++/// 调用方（handler）负责与 `role.can(p)` 取或。
++pub async fn has_permission_grant(
++    pool: &PgPool,
++    user_id: i64,
++    permission: Permission,
++) -> Result<bool, RepoError> {
++    Ok(sqlx::query_scalar(
++        "SELECT EXISTS(SELECT 1 FROM user_permission_grants WHERE user_fk=$1 AND permission=$2)",
++    )
++    .bind(user_id)
++    .bind(permission.as_str())
++    .fetch_one(pool)
++    .await?)
++}
++
+ fn is_unique_violation(error: &sqlx::Error) -> bool {
+     matches!(error, sqlx::Error::Database(db) if db.is_unique_violation())
+ }
+diff --git a/crates/pacs-db/migrations/0026_report_review_workflow.sql b/crates/pacs-db/migrations/0026_report_review_workflow.sql
+new file mode 100644
+index 0000000..045bed6
+--- /dev/null
++++ b/crates/pacs-db/migrations/0026_report_review_workflow.sql
+@@ -0,0 +1,51 @@
++-- v0.3 模块 A + B：报告审核状态机 + 权限可配置（设计文档 §4.2 + §5.2）。
++--
++-- 模块 A：draft → submitted → under_review → signed | draft（退回）。
++-- 机构级开关 institutions.review_required（默认 false，关闭时保留现有直签流程）。
++-- 模块 B：user_permission_grants 用户级正向授予，生效规则 role.can(p) OR EXISTS(grant)。
++
++-- 机构级审核开关：关闭时现有 draft → signed 直签流程原样保留（单医生/演示环境不卡死）。
++ALTER TABLE institutions
++    ADD COLUMN review_required BOOLEAN NOT NULL DEFAULT false;
++
++-- 报告审核列 + 5 态 CHECK（先 DROP 旧约束再加新约束）。
++ALTER TABLE diagnostic_reports
++    ADD COLUMN submitted_at TIMESTAMPTZ,
++    ADD COLUMN reviewer_fk   BIGINT REFERENCES users(id),
++    ADD COLUMN reviewed_at   TIMESTAMPTZ,
++    ADD COLUMN review_comment TEXT,
++    DROP CONSTRAINT diagnostic_reports_status_known,
++    ADD CONSTRAINT diagnostic_reports_status_known
++        CHECK (status IN ('draft', 'submitted', 'under_review', 'signed', 'amending'));
++
++-- 版本快照的审核人（approve 时与版本快照同事务写入，保持「签发即不可变」）。
++ALTER TABLE diagnostic_report_versions
++    ADD COLUMN reviewed_by BIGINT REFERENCES users(id),
++    ADD COLUMN reviewed_at TIMESTAMPTZ;
++
++-- 审核全链路留痕：谁提交/谁开始审/谁通过/谁退回、何时、意见。
++-- 不依赖版本快照（reject 不产生版本）；拒绝事件不污染版本历史。
++CREATE TABLE report_review_events (
++    id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
++    report_fk   UUID NOT NULL REFERENCES diagnostic_reports(id) ON DELETE CASCADE,
++    actor_fk    BIGINT NOT NULL REFERENCES users(id),
++    action      TEXT NOT NULL,
++    comment     TEXT,
++    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
++    CONSTRAINT report_review_events_action_known
++        CHECK (action IN ('submitted', 'review_started', 'approved', 'rejected'))
++);
++
++CREATE INDEX report_review_events_report_idx ON report_review_events(report_fk, created_at);
++
++-- 用户级权限授予表：仅正向授予（不引入「撤销角色自带权限」的负向逻辑，保持矩阵可审计）。
++-- 白名单只放权限位字符串，与 Permission::as_str 两侧一致（测试对照）。
++CREATE TABLE user_permission_grants (
++    user_fk      BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
++    permission   TEXT NOT NULL,
++    granted_by   BIGINT NOT NULL REFERENCES users(id),
++    granted_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
++    PRIMARY KEY (user_fk, permission),
++    CONSTRAINT user_permission_grants_permission_known
++        CHECK (permission IN ('review_report'))
++);
+diff --git a/crates/pacs-db/src/clinical.rs b/crates/pacs-db/src/clinical.rs
+index 165cfb3..6d9d4de 100644
+--- a/crates/pacs-db/src/clinical.rs
++++ b/crates/pacs-db/src/clinical.rs
+@@ -690,6 +690,14 @@ pub struct DiagnosticReport {
+     pub access_incomplete: bool,
+     pub is_positive: bool,
+     pub template_payload: Option<Value>,
++    /// 提交审核时间（draft → submitted）。
++    pub submitted_at: Option<DateTime<Utc>>,
++    /// 最近一次审核人（start_review 时落定；approve/reject 后保留留痕）。
++    pub reviewer_id: Option<i64>,
++    /// 审核完成时间（approve 时落定）。
++    pub reviewed_at: Option<DateTime<Utc>>,
++    /// 最近一次退回意见（reject 时写入；重新 submit 时清空）。
++    pub review_comment: Option<String>,
+     pub created_at: DateTime<Utc>,
+     pub updated_at: DateTime<Utc>,
+ }
+@@ -743,6 +751,7 @@ pub async fn create_report(
+            VALUES($1,$2,$3,$4,$5,$6,$7)
+            RETURNING id,$8::TEXT study_uid,author_fk author_id,status,findings,impression,
+                      recommendation,revision,access_incomplete,is_positive,template_payload,
++                     submitted_at,reviewer_fk reviewer_id,reviewed_at,review_comment,
+                      created_at,updated_at"#,
+     )
+     .bind(id)
+@@ -783,7 +792,8 @@ pub async fn list_reports(
+     Ok(sqlx::query_as(
+         r#"SELECT r.id,st.study_instance_uid study_uid,r.author_fk author_id,r.status,
+                   r.findings,r.impression,r.recommendation,r.revision,r.access_incomplete,
+-                  r.is_positive,r.template_payload,r.created_at,r.updated_at
++                  r.is_positive,r.template_payload,r.submitted_at,r.reviewer_fk reviewer_id,
++                  r.reviewed_at,r.review_comment,r.created_at,r.updated_at
+            FROM diagnostic_reports r JOIN studies st ON st.id=r.study_fk
+            WHERE r.institution_id=$1 AND st.study_instance_uid=$2
+              AND ($4 OR r.author_fk=$3 OR EXISTS(
+@@ -815,6 +825,9 @@ pub struct ReportVersion {
+     pub amendment_reason: Option<String>,
+     pub signed_by: i64,
+     pub signed_at: DateTime<Utc>,
++    /// 审核人（approve 时与版本快照同事务写入；直签为 NULL）。
++    pub reviewed_by: Option<i64>,
++    pub reviewed_at: Option<DateTime<Utc>>,
+ }
+ 
+ #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+@@ -857,7 +870,7 @@ pub async fn list_report_versions(
+     Ok(sqlx::query_as(
+         r#"SELECT v.id,v.report_fk report_id,v.version_number,v.findings,v.impression,
+                   v.recommendation,v.covered_series_uids,v.access_incomplete,v.is_positive,
+-                  v.amendment_reason,v.signed_by,v.signed_at
++                  v.amendment_reason,v.signed_by,v.signed_at,v.reviewed_by,v.reviewed_at
+            FROM diagnostic_report_versions v JOIN diagnostic_reports r ON r.id=v.report_fk
+            WHERE v.report_fk=$1 AND r.institution_id=$2 AND ($4 OR r.author_fk=$3 OR EXISTS(
+              SELECT 1 FROM diagnostic_report_series rs JOIN series se ON se.id=rs.series_fk
+@@ -896,7 +909,8 @@ pub async fn begin_report_amendment(
+                                WHERE g.user_fk=$3 AND g.device_fk=d.id)))
+            RETURNING r.id,st.study_instance_uid study_uid,r.author_fk author_id,r.status,
+                      r.findings,r.impression,r.recommendation,r.revision,r.access_incomplete,
+-                     r.is_positive,r.template_payload,r.created_at,r.updated_at"#,
++                     r.is_positive,r.template_payload,r.submitted_at,r.reviewer_fk reviewer_id,
++                  r.reviewed_at,r.review_comment,r.created_at,r.updated_at"#,
+     )
+     .bind(report_id)
+     .bind(institution_id)
+@@ -945,7 +959,8 @@ pub async fn update_report_draft(
+              AND r.revision=$4 AND r.status IN ('draft','amending') AND st.id=r.study_fk
+            RETURNING r.id,st.study_instance_uid study_uid,r.author_fk author_id,r.status,
+                      r.findings,r.impression,r.recommendation,r.revision,r.access_incomplete,
+-                     r.is_positive,r.template_payload,r.created_at,r.updated_at"#,
++                     r.is_positive,r.template_payload,r.submitted_at,r.reviewer_fk reviewer_id,
++                  r.reviewed_at,r.review_comment,r.created_at,r.updated_at"#,
+     )
+     .bind(institution_id)
+     .bind(report_id)
+@@ -1002,8 +1017,9 @@ pub async fn sign_report(
+     sqlx::query(
+         r#"INSERT INTO diagnostic_report_versions
+            (id,report_fk,version_number,findings,impression,recommendation,
+-            covered_series_uids,access_incomplete,is_positive,amendment_reason,signed_by)
+-           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)"#,
++            covered_series_uids,access_incomplete,is_positive,amendment_reason,signed_by,
++            reviewed_by,reviewed_at)
++           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULL,NULL)"#,
+     )
+     .bind(Uuid::new_v4())
+     .bind(report_id)
+@@ -1038,3 +1054,342 @@ pub async fn sign_report(
+     tx.commit().await?;
+     Ok(())
+ }
++
++// ---- 报告审核状态机（设计文档模块 A）----
++//
++// draft ──submit──> submitted ──start_review──> under_review ──approve──> signed
++//                       ▲                             │
++//                       │                             ├─reject──> draft（附退回意见）
++//                       │                             │
++//                       └────── 修订后重新提交 ◀───────┘
++//
++// 状态流转全部用条件 UPDATE + revision 乐观锁，状态本身即「谁在操作」的锁
++// （start_review 只能 submitted → under_review，天然防两人同时审）。
++// report_review_events 全链路留痕：谁提交/谁开始审/谁通过/谁退回、何时、意见。
++
++/// 机构级审核开关：review_required=true 时报告须走 submit → review 流程。
++pub async fn institution_review_required(
++    pool: &PgPool,
++    institution_id: i64,
++) -> Result<bool, DbError> {
++    sqlx::query_scalar("SELECT review_required FROM institutions WHERE id=$1")
++        .bind(institution_id)
++        .fetch_optional(pool)
++        .await?
++        .ok_or(DbError::NotFound)
++}
++
++/// 作者提交审核：draft/amending → submitted。
++///
++/// - 仅作者本人（author_fk + revision 乐观锁）；
++/// - 正文非空校验与 sign 同口径（避免把空报告送审）；
++/// - 写 submitted 事件；清空上次退回意见（新一轮审核周期从干净状态开始，
++///   历史退回意见仍留在 report_review_events）。
++pub async fn submit_report(
++    pool: &PgPool,
++    institution_id: i64,
++    report_id: Uuid,
++    author_id: i64,
++    revision: i32,
++) -> Result<DiagnosticReport, DbError> {
++    let mut tx = pool.begin().await?;
++    let (findings, impression): (String, String) = sqlx::query_as(
++        "SELECT findings,impression FROM diagnostic_reports
++         WHERE id=$1 AND institution_id=$2",
++    )
++    .bind(report_id)
++    .bind(institution_id)
++    .fetch_optional(&mut *tx)
++    .await?
++    .ok_or(DbError::NotFound)?;
++    if findings.trim().is_empty() || impression.trim().is_empty() {
++        return Err(DbError::Invalid("影像所见和诊断意见不能为空".to_owned()));
++    }
++    let report: DiagnosticReport = sqlx::query_as(
++        r#"UPDATE diagnostic_reports r SET status='submitted',submitted_at=now(),
++                  review_comment=NULL,revision=revision+1
++           FROM studies st
++           WHERE r.id=$2 AND r.institution_id=$1 AND r.author_fk=$3 AND r.revision=$4
++             AND r.status IN ('draft','amending') AND st.id=r.study_fk
++           RETURNING r.id,st.study_instance_uid study_uid,r.author_fk author_id,r.status,
++                     r.findings,r.impression,r.recommendation,r.revision,r.access_incomplete,
++                     r.is_positive,r.template_payload,r.submitted_at,r.reviewer_fk reviewer_id,
++                     r.reviewed_at,r.review_comment,r.created_at,r.updated_at"#,
++    )
++    .bind(institution_id)
++    .bind(report_id)
++    .bind(author_id)
++    .bind(revision)
++    .fetch_optional(&mut *tx)
++    .await?
++    .ok_or_else(|| DbError::Conflict("报告状态不允许提交或版本已变化".to_owned()))?;
++    sqlx::query(
++        "INSERT INTO report_review_events(report_fk,actor_fk,action) VALUES($1,$2,'submitted')",
++    )
++    .bind(report_id)
++    .bind(author_id)
++    .execute(&mut *tx)
++    .await?;
++    tx.commit().await?;
++    Ok(report)
++}
++
++/// 审核人认领审核：submitted → under_review。
++///
++/// - 审核人≠作者（硬校验，DB 层兜底；web 层先行返回 403 语义错误）；
++/// - 状态条件更新天然防两人同时审。
++pub async fn start_report_review(
++    pool: &PgPool,
++    institution_id: i64,
++    report_id: Uuid,
++    reviewer_id: i64,
++) -> Result<DiagnosticReport, DbError> {
++    let mut tx = pool.begin().await?;
++    let author: Option<i64> = sqlx::query_scalar(
++        "SELECT author_fk FROM diagnostic_reports WHERE id=$1 AND institution_id=$2",
++    )
++    .bind(report_id)
++    .bind(institution_id)
++    .fetch_optional(&mut *tx)
++    .await?;
++    let Some(author) = author else {
++        return Err(DbError::NotFound);
++    };
++    if author == reviewer_id {
++        return Err(DbError::Invalid("审核人不能是报告作者".to_owned()));
++    }
++    let report: DiagnosticReport = sqlx::query_as(
++        r#"UPDATE diagnostic_reports r SET status='under_review',reviewer_fk=$3,
++                  revision=revision+1
++           FROM studies st
++           WHERE r.id=$2 AND r.institution_id=$1 AND r.status='submitted' AND st.id=r.study_fk
++           RETURNING r.id,st.study_instance_uid study_uid,r.author_fk author_id,r.status,
++                     r.findings,r.impression,r.recommendation,r.revision,r.access_incomplete,
++                     r.is_positive,r.template_payload,r.submitted_at,r.reviewer_fk reviewer_id,
++                     r.reviewed_at,r.review_comment,r.created_at,r.updated_at"#,
++    )
++    .bind(institution_id)
++    .bind(report_id)
++    .bind(reviewer_id)
++    .fetch_optional(&mut *tx)
++    .await?
++    .ok_or_else(|| DbError::Conflict("报告当前不在待审状态".to_owned()))?;
++    sqlx::query(
++        "INSERT INTO report_review_events(report_fk,actor_fk,action) VALUES($1,$2,'review_started')",
++    )
++    .bind(report_id)
++    .bind(reviewer_id)
++    .execute(&mut *tx)
++    .await?;
++    tx.commit().await?;
++    Ok(report)
++}
++
++/// 审核通过：under_review → signed。
++///
++/// 复用现有 sign 的版本快照逻辑：与版本快照同事务写入 reviewed_by/reviewed_at，
++/// 保持「签发即不可变」。signed_by 语义不变（执行签发动作的医师 = 本次审核人）。
++pub async fn approve_report(
++    pool: &PgPool,
++    institution_id: i64,
++    report_id: Uuid,
++    reviewer_id: i64,
++    comment: Option<&str>,
++) -> Result<DiagnosticReport, DbError> {
++    let mut tx = pool.begin().await?;
++    let row = sqlx::query(
++        r#"SELECT r.author_fk,r.findings,r.impression,r.recommendation,r.access_incomplete,
++                  r.is_positive,r.pending_amendment_reason,
++                  COALESCE(MAX(v.version_number),0)+1 version_number
++           FROM diagnostic_reports r LEFT JOIN diagnostic_report_versions v ON v.report_fk=r.id
++           WHERE r.id=$1 AND r.institution_id=$2
++           GROUP BY r.id"#,
++    )
++    .bind(report_id)
++    .bind(institution_id)
++    .fetch_optional(&mut *tx)
++    .await?
++    .ok_or(DbError::NotFound)?;
++    let author_id: i64 = row.try_get("author_fk")?;
++    if author_id == reviewer_id {
++        return Err(DbError::Invalid("审核人不能是报告作者".to_owned()));
++    }
++    let findings: String = row.try_get("findings")?;
++    let impression: String = row.try_get("impression")?;
++    if findings.trim().is_empty() || impression.trim().is_empty() {
++        return Err(DbError::Invalid("影像所见和诊断意见不能为空".to_owned()));
++    }
++    // 状态条件更新：只有 under_review 可被审核通过；0 行 = 状态已变（并发兜底）。
++    let changed = sqlx::query(
++        r#"UPDATE diagnostic_reports SET status='signed',reviewed_at=now(),
++                  pending_amendment_reason=NULL,revision=revision+1
++           WHERE id=$1 AND institution_id=$2 AND status='under_review'"#,
++    )
++    .bind(report_id)
++    .bind(institution_id)
++    .execute(&mut *tx)
++    .await?
++    .rows_affected();
++    if changed == 0 {
++        return Err(DbError::Conflict("报告当前不在审核中".to_owned()));
++    }
++    let series_uids: Vec<String> = sqlx::query_scalar(
++        r#"SELECT se.series_instance_uid FROM diagnostic_report_series rs
++           JOIN series se ON se.id=rs.series_fk WHERE rs.report_fk=$1 ORDER BY se.id"#,
++    )
++    .bind(report_id)
++    .fetch_all(&mut *tx)
++    .await?;
++    sqlx::query(
++        r#"INSERT INTO diagnostic_report_versions
++           (id,report_fk,version_number,findings,impression,recommendation,
++            covered_series_uids,access_incomplete,is_positive,amendment_reason,signed_by,
++            reviewed_by,reviewed_at)
++           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,now())"#,
++    )
++    .bind(Uuid::new_v4())
++    .bind(report_id)
++    .bind(row.try_get::<i32, _>("version_number")?)
++    .bind(&findings)
++    .bind(&impression)
++    .bind(row.try_get::<Option<String>, _>("recommendation")?)
++    .bind(&series_uids)
++    .bind(row.try_get::<bool, _>("access_incomplete")?)
++    .bind(row.try_get::<bool, _>("is_positive")?)
++    .bind(row.try_get::<Option<String>, _>("pending_amendment_reason")?)
++    .bind(reviewer_id)
++    .bind(reviewer_id)
++    .execute(&mut *tx)
++    .await?;
++    sqlx::query(
++        r#"UPDATE diagnostic_work_items SET status='completed',completed_at=now(),revision=revision+1
++           WHERE series_fk IN (SELECT series_fk FROM diagnostic_report_series WHERE report_fk=$1)"#,
++    )
++    .bind(report_id)
++    .execute(&mut *tx)
++    .await?;
++    sqlx::query(
++        "INSERT INTO report_review_events(report_fk,actor_fk,action,comment) VALUES($1,$2,'approved',$3)",
++    )
++    .bind(report_id)
++    .bind(reviewer_id)
++    .bind(comment)
++    .execute(&mut *tx)
++    .await?;
++    let report: DiagnosticReport = sqlx::query_as(
++        r#"SELECT r.id,st.study_instance_uid study_uid,r.author_fk author_id,r.status,
++                  r.findings,r.impression,r.recommendation,r.revision,r.access_incomplete,
++                  r.is_positive,r.template_payload,r.submitted_at,r.reviewer_fk reviewer_id,
++                  r.reviewed_at,r.review_comment,r.created_at,r.updated_at
++           FROM diagnostic_reports r JOIN studies st ON st.id=r.study_fk
++           WHERE r.id=$1 AND r.institution_id=$2"#,
++    )
++    .bind(report_id)
++    .bind(institution_id)
++    .fetch_one(&mut *tx)
++    .await?;
++    tx.commit().await?;
++    Ok(report)
++}
++
++/// 审核退回：under_review → draft，附退回意见。
++///
++/// reject 不产生版本快照、不污染版本历史；review_comment 存最近一次退回意见，
++/// 作者修订后重新 submit。reviewer_fk 保留最近审核人留痕。
++pub async fn reject_report(
++    pool: &PgPool,
++    institution_id: i64,
++    report_id: Uuid,
++    reviewer_id: i64,
++    comment: &str,
++) -> Result<DiagnosticReport, DbError> {
++    if comment.trim().is_empty() {
++        return Err(DbError::Invalid("退回意见不能为空".to_owned()));
++    }
++    let mut tx = pool.begin().await?;
++    let author: Option<i64> = sqlx::query_scalar(
++        "SELECT author_fk FROM diagnostic_reports WHERE id=$1 AND institution_id=$2",
++    )
++    .bind(report_id)
++    .bind(institution_id)
++    .fetch_optional(&mut *tx)
++    .await?;
++    let Some(author) = author else {
++        return Err(DbError::NotFound);
++    };
++    if author == reviewer_id {
++        return Err(DbError::Invalid("审核人不能是报告作者".to_owned()));
++    }
++    let report: DiagnosticReport = sqlx::query_as(
++        r#"UPDATE diagnostic_reports r SET status='draft',review_comment=$3,
++                  revision=revision+1
++           FROM studies st
++           WHERE r.id=$2 AND r.institution_id=$1 AND r.status='under_review' AND st.id=r.study_fk
++           RETURNING r.id,st.study_instance_uid study_uid,r.author_fk author_id,r.status,
++                     r.findings,r.impression,r.recommendation,r.revision,r.access_incomplete,
++                     r.is_positive,r.template_payload,r.submitted_at,r.reviewer_fk reviewer_id,
++                     r.reviewed_at,r.review_comment,r.created_at,r.updated_at"#,
++    )
++    .bind(institution_id)
++    .bind(report_id)
++    .bind(comment.trim())
++    .fetch_optional(&mut *tx)
++    .await?
++    .ok_or_else(|| DbError::Conflict("报告当前不在审核中".to_owned()))?;
++    sqlx::query(
++        "INSERT INTO report_review_events(report_fk,actor_fk,action,comment) VALUES($1,$2,'rejected',$3)",
++    )
++    .bind(report_id)
++    .bind(reviewer_id)
++    .bind(comment.trim())
++    .execute(&mut *tx)
++    .await?;
++    tx.commit().await?;
++    Ok(report)
++}
++
++/// 待审队列条目（审核人视图用）。
++#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
++pub struct ReviewQueueEntry {
++    pub report_id: Uuid,
++    pub study_uid: String,
++    pub patient_id: String,
++    pub patient_name: Option<String>,
++    pub status: String,
++    pub author_id: i64,
++    pub author_name: Option<String>,
++    pub reviewer_id: Option<i64>,
++    pub submitted_at: Option<DateTime<Utc>>,
++    pub review_comment: Option<String>,
++}
++
++/// 待审队列：本机构内 status IN ('submitted','under_review') 的报告。
++/// 可见性与 list_reports 一致：作者本人 / 设备授权 / 管理员。
++pub async fn list_review_queue(
++    pool: &PgPool,
++    institution_id: i64,
++    user_id: i64,
++    is_admin: bool,
++) -> Result<Vec<ReviewQueueEntry>, DbError> {
++    Ok(sqlx::query_as(
++        r#"SELECT r.id report_id,st.study_instance_uid study_uid,p.patient_id,p.name patient_name,
++                  r.status,r.author_fk author_id,u.display_name author_name,
++                  r.reviewer_fk reviewer_id,r.submitted_at,r.review_comment
++           FROM diagnostic_reports r
++           JOIN studies st ON st.id=r.study_fk
++           JOIN patients p ON p.id=st.patient_fk
++           LEFT JOIN users u ON u.id=r.author_fk
++           WHERE r.institution_id=$1 AND r.status IN ('submitted','under_review')
++             AND ($3 OR r.author_fk=$2 OR EXISTS(
++               SELECT 1 FROM diagnostic_report_series rs JOIN series se ON se.id=rs.series_fk
++               JOIN dicom_devices d ON d.id=se.source_device_fk AND d.status='active'
++               JOIN user_device_grants g ON g.device_fk=d.id AND g.user_fk=$2
++               WHERE rs.report_fk=r.id))
++           ORDER BY r.submitted_at DESC NULLS LAST,r.id"#,
++    )
++    .bind(institution_id)
++    .bind(user_id)
++    .bind(is_admin)
++    .fetch_all(pool)
++    .await?)
++}
+diff --git a/crates/pacs-db/src/lib.rs b/crates/pacs-db/src/lib.rs
+index 039a6fc..591296e 100644
+--- a/crates/pacs-db/src/lib.rs
++++ b/crates/pacs-db/src/lib.rs
+@@ -147,10 +147,12 @@ pub use annotations::{
+ };
+ pub use clinical::{
+     ApproveDevice, ClinicalWorkItem, DiagnosticReport, DicomDevice, ReportTemplate, ReportVersion,
+-    SeriesSourceEntry, approve_device, assign_work_item, begin_report_amendment, can_access_series,
+-    can_access_study, claim_study, claim_work_item, create_report, institution_today,
+-    list_clinical_work, list_devices, list_report_templates, list_report_versions, list_reports,
+-    list_series_sources, observe_device, record_dimse_origin, register_device, release_study,
+-    release_work_item, replace_user_device_grants, resolve_series_source, set_device_status,
+-    sign_report, study_work_items, update_report_draft, user_device_grants, work_item_for_series,
++    ReviewQueueEntry, SeriesSourceEntry, approve_device, approve_report, assign_work_item,
++    begin_report_amendment, can_access_series, can_access_study, claim_study, claim_work_item,
++    create_report, institution_review_required, institution_today, list_clinical_work,
++    list_devices, list_report_templates, list_report_versions, list_reports, list_review_queue,
++    list_series_sources, observe_device, record_dimse_origin, register_device, reject_report,
++    release_study, release_work_item, replace_user_device_grants, resolve_series_source,
++    set_device_status, sign_report, start_report_review, study_work_items, submit_report,
++    update_report_draft, user_device_grants, work_item_for_series,
+ };
+diff --git a/crates/pacs-web/src/clinical.rs b/crates/pacs-web/src/clinical.rs
+index 261bb99..07f5db6 100644
+--- a/crates/pacs-web/src/clinical.rs
++++ b/crates/pacs-web/src/clinical.rs
+@@ -24,6 +24,12 @@ pub fn routes(state: WebState, auth: Arc<AuthService>) -> Router {
+             "/users/{user_id}/device-grants",
+             get(user_grants).put(replace_user_grants),
+         )
++        .route(
++            "/users/{user_id}/permission-grants/{permission}",
++            get(list_user_permission_grants)
++                .post(grant_user_permission)
++                .delete(revoke_user_permission),
++        )
+         .route("/users/{user_id}/reset-password", post(reset_password))
+         .route("/users/{user_id}/revoke-sessions", post(revoke_sessions))
+         .route("/devices", get(devices).post(register_device))
+@@ -54,6 +60,10 @@ pub fn routes(state: WebState, auth: Arc<AuthService>) -> Router {
+         .route("/reports", get(list_reports).post(create_report))
+         .route("/reports/{report_id}/draft", put(update_draft))
+         .route("/reports/{report_id}/sign", post(sign_report))
++        .route("/reports/{report_id}/submit", post(submit_report))
++        .route("/reports/{report_id}/review/start", post(start_review))
++        .route("/reports/{report_id}/review", post(review_report))
++        .route("/reports/review-queue", get(review_queue))
+         .route("/reports/{report_id}/amendments", post(begin_amendment))
+         .route("/reports/{report_id}/versions", get(report_versions))
+         .route("/report-templates", get(report_templates))
+@@ -81,6 +91,8 @@ async fn roles() -> Json<Vec<RoleInfo>> {
+         (Permission::DeleteImages, "delete_images"),
+         (Permission::EditDicomTags, "edit_dicom_tags"),
+         (Permission::ViewDicomRevisions, "view_dicom_revisions"),
++        // 默认矩阵不授给任何角色；admin 经 Admin=>true 天然拥有。展示用。
++        (Permission::ReviewReport, "review_report"),
+     ];
+     Json(
+         Role::ALL
+@@ -275,6 +287,98 @@ async fn replace_user_grants(
+     Ok(Json(grants))
+ }
+ 
++/// 权限位白名单：当前可被 admin 配置的只有 review_report（设计文档模块 B）。
++/// 与 `user_permission_grants` 表 CHECK、`Permission::as_str` 三方一致。
++fn grantable_permissions() -> &'static [&'static str] {
++    // 与 Permission::ReviewReport.as_str() 一致（parse_grantable_permission 对照校验）。
++    const GRANTABLE: &[&str] = &["review_report"];
++    GRANTABLE
++}
++
++/// 校验权限位字符串可授予，返回对应 Permission。
++fn parse_grantable_permission(raw: &str) -> Result<Permission, ApiError> {
++    if !grantable_permissions().contains(&raw) {
++        return Err(ApiError::bad(
++            "unknown_permission",
++            format!("不可配置的权限位：{raw}"),
++        ));
++    }
++    match raw {
++        p if p == Permission::ReviewReport.as_str() => Ok(Permission::ReviewReport),
++        _ => unreachable!("grantable_permissions 与 parse 分支必须同步"),
++    }
++}
++
++/// 目标用户必须属于当前机构（跨机构用户不可见、不可配置）。
++async fn owned_user(
++    state: &WebState,
++    identity: &Identity,
++    user_id: i64,
++) -> Result<pacs_auth::User, ApiError> {
++    pacs_auth::repository::find_by_id(&state.pool, user_id)
++        .await
++        .map_err(ApiError::auth_repo)?
++        .filter(|user| user.institution_id == identity.institution_id)
++        .ok_or_else(ApiError::not_found)
++}
++
++async fn list_user_permission_grants(
++    State(state): State<WebState>,
++    Extension(identity): Extension<Identity>,
++    Path((user_id, permission)): Path<(i64, String)>,
++) -> Result<Json<Vec<String>>, ApiError> {
++    owned_user(&state, &identity, user_id).await?;
++    let permission = parse_grantable_permission(&permission)?;
++    let granted = pacs_auth::repository::has_permission_grant(&state.pool, user_id, permission)
++        .await
++        .map_err(ApiError::auth_repo)?;
++    Ok(Json(if granted {
++        vec![permission.as_str().to_owned()]
++    } else {
++        vec![]
++    }))
++}
++
++async fn grant_user_permission(
++    State(state): State<WebState>,
++    Extension(identity): Extension<Identity>,
++    Path((user_id, permission)): Path<(i64, String)>,
++) -> Result<StatusCode, ApiError> {
++    owned_user(&state, &identity, user_id).await?;
++    let permission = parse_grantable_permission(&permission)?;
++    pacs_auth::repository::grant_permission(&state.pool, user_id, permission, identity.user_id)
++        .await
++        .map_err(ApiError::auth_repo)?;
++    audit(
++        &state,
++        &identity,
++        pacs_auth::audit::Action::PermissionGrantChanged,
++        serde_json::json!({"user_id":user_id,"permission":permission.as_str(),"granted":true}),
++    )
++    .await;
++    Ok(StatusCode::NO_CONTENT)
++}
++
++async fn revoke_user_permission(
++    State(state): State<WebState>,
++    Extension(identity): Extension<Identity>,
++    Path((user_id, permission)): Path<(i64, String)>,
++) -> Result<StatusCode, ApiError> {
++    owned_user(&state, &identity, user_id).await?;
++    let permission = parse_grantable_permission(&permission)?;
++    pacs_auth::repository::revoke_permission(&state.pool, user_id, permission)
++        .await
++        .map_err(ApiError::auth_repo)?;
++    audit(
++        &state,
++        &identity,
++        pacs_auth::audit::Action::PermissionGrantChanged,
++        serde_json::json!({"user_id":user_id,"permission":permission.as_str(),"granted":false}),
++    )
++    .await;
++    Ok(StatusCode::NO_CONTENT)
++}
++
+ #[derive(Deserialize)]
+ struct PasswordRequest {
+     temporary_password: String,
+@@ -962,6 +1066,59 @@ async fn sign_report(
+     if identity.role != Role::Radiologist {
+         return Err(ApiError::forbidden("radiologist_required"));
+     }
++    // 机构级审核开关：开启时报告须走 submit → review，直签（含修订后直签）整体拒绝。
++    // 关闭时现有 draft → signed 直签流程原样保留。
++    let review_required =
++        pacs_db::institution_review_required(&state.pool, identity.institution_id)
++            .await
++            .map_err(ApiError::db)?;
++    if review_required {
++        let status: Option<String> = sqlx::query_scalar(
++            "SELECT status FROM diagnostic_reports WHERE id=$1 AND institution_id=$2",
++        )
++        .bind(report_id)
++        .bind(identity.institution_id)
++        .fetch_optional(&state.pool)
++        .await
++        .map_err(|error| {
++            tracing::error!(%error, "查询报告状态失败");
++            ApiError::internal()
++        })?;
++        return match status.as_deref() {
++            // 开关开启：签发按钮的语义变成「提交审核」（draft/amending → submitted，
++            // 与 /submit 同路径，保证修订后重新走审核）。
++            Some("draft") | Some("amending") => {
++                pacs_db::submit_report(
++                    &state.pool,
++                    identity.institution_id,
++                    report_id,
++                    identity.user_id,
++                    req.revision,
++                )
++                .await
++                .map_err(ApiError::db)?;
++                audit(
++                    &state,
++                    &identity,
++                    pacs_auth::audit::Action::ReportSubmitted,
++                    serde_json::json!({"report_id":report_id,"via":"sign"}),
++                )
++                .await;
++                Ok(StatusCode::NO_CONTENT)
++            }
++            Some("submitted") | Some("under_review") => Err(ApiError {
++                status: StatusCode::CONFLICT,
++                code: "review_required",
++                message: "机构已启用审核流程：报告已提交审核，等待审核结果".to_owned(),
++            }),
++            Some("signed") => Err(ApiError {
++                status: StatusCode::CONFLICT,
++                code: "review_required",
++                message: "报告已签发，如需修改请发起修订".to_owned(),
++            }),
++            _ => Err(ApiError::not_found()),
++        };
++    }
+     pacs_db::sign_report(
+         &state.pool,
+         identity.institution_id,
+@@ -974,6 +1131,187 @@ async fn sign_report(
+     Ok(StatusCode::NO_CONTENT)
+ }
+ 
++// ---- 报告审核（设计文档模块 A）----
++
++/// 审核权生效规则：`role.can(ReviewReport) OR user_permission_grants` 正向授予。
++/// 默认矩阵不授给任何角色；admin 经 Admin=>true 天然拥有。
++async fn effective_can_review(pool: &sqlx::PgPool, identity: &Identity) -> Result<bool, ApiError> {
++    if identity.role.can(Permission::ReviewReport) {
++        return Ok(true);
++    }
++    pacs_auth::repository::has_permission_grant(pool, identity.user_id, Permission::ReviewReport)
++        .await
++        .map_err(ApiError::auth_repo)
++}
++
++/// 报告作者（本机构内）。用于「审核人≠作者」的先行 403 语义错误；
++/// DB 层仍保留同规则兜底（并发/绕过场景）。
++async fn report_author(
++    pool: &sqlx::PgPool,
++    institution_id: i64,
++    report_id: Uuid,
++) -> Result<i64, ApiError> {
++    sqlx::query_scalar("SELECT author_fk FROM diagnostic_reports WHERE id=$1 AND institution_id=$2")
++        .bind(report_id)
++        .bind(institution_id)
++        .fetch_optional(pool)
++        .await
++        .map_err(|error| {
++            tracing::error!(%error, "查询报告作者失败");
++            ApiError::internal()
++        })?
++        .ok_or_else(ApiError::not_found)
++}
++
++async fn submit_report(
++    State(state): State<WebState>,
++    Extension(identity): Extension<Identity>,
++    Path(report_id): Path<Uuid>,
++    Json(req): Json<RevisionRequest>,
++) -> Result<Json<pacs_db::DiagnosticReport>, ApiError> {
++    // 与 create/draft/sign 一致：临床签发身份限定为医师（admin 的 WriteReport 被硬校验拒绝）。
++    if identity.role != Role::Radiologist {
++        return Err(ApiError::forbidden("radiologist_required"));
++    }
++    let report = pacs_db::submit_report(
++        &state.pool,
++        identity.institution_id,
++        report_id,
++        identity.user_id,
++        req.revision,
++    )
++    .await
++    .map_err(ApiError::db)?;
++    audit(
++        &state,
++        &identity,
++        pacs_auth::audit::Action::ReportSubmitted,
++        serde_json::json!({"report_id":report_id}),
++    )
++    .await;
++    Ok(Json(report))
++}
++
++async fn start_review(
++    State(state): State<WebState>,
++    Extension(identity): Extension<Identity>,
++    Path(report_id): Path<Uuid>,
++) -> Result<Json<pacs_db::DiagnosticReport>, ApiError> {
++    if !effective_can_review(&state.pool, &identity).await? {
++        return Err(ApiError::forbidden("review_permission_required"));
++    }
++    if report_author(&state.pool, identity.institution_id, report_id).await? == identity.user_id {
++        return Err(self_review_error());
++    }
++    let report = pacs_db::start_report_review(
++        &state.pool,
++        identity.institution_id,
++        report_id,
++        identity.user_id,
++    )
++    .await
++    .map_err(ApiError::db)?;
++    audit(
++        &state,
++        &identity,
++        pacs_auth::audit::Action::ReportReviewStarted,
++        serde_json::json!({"report_id":report_id}),
++    )
++    .await;
++    Ok(Json(report))
++}
++
++#[derive(Deserialize)]
++struct ReviewRequest {
++    action: String,
++    comment: Option<String>,
++}
++
++async fn review_report(
++    State(state): State<WebState>,
++    Extension(identity): Extension<Identity>,
++    Path(report_id): Path<Uuid>,
++    Json(req): Json<ReviewRequest>,
++) -> Result<Json<pacs_db::DiagnosticReport>, ApiError> {
++    if !effective_can_review(&state.pool, &identity).await? {
++        return Err(ApiError::forbidden("review_permission_required"));
++    }
++    if report_author(&state.pool, identity.institution_id, report_id).await? == identity.user_id {
++        return Err(self_review_error());
++    }
++    match req.action.as_str() {
++        "approve" => {
++            let report = pacs_db::approve_report(
++                &state.pool,
++                identity.institution_id,
++                report_id,
++                identity.user_id,
++                req.comment.as_deref(),
++            )
++            .await
++            .map_err(ApiError::db)?;
++            audit(
++                &state,
++                &identity,
++                pacs_auth::audit::Action::ReportApproved,
++                serde_json::json!({"report_id":report_id,"comment":req.comment}),
++            )
++            .await;
++            Ok(Json(report))
++        }
++        "reject" => {
++            let report = pacs_db::reject_report(
++                &state.pool,
++                identity.institution_id,
++                report_id,
++                identity.user_id,
++                req.comment.as_deref().unwrap_or(""),
++            )
++            .await
++            .map_err(ApiError::db)?;
++            audit(
++                &state,
++                &identity,
++                pacs_auth::audit::Action::ReportRejected,
++                serde_json::json!({"report_id":report_id,"comment":req.comment}),
++            )
++            .await;
++            Ok(Json(report))
++        }
++        other => Err(ApiError::bad(
++            "invalid_review_action",
++            format!("action 必须是 approve 或 reject，实际 {other}"),
++        )),
++    }
++}
++
++fn self_review_error() -> ApiError {
++    ApiError {
++        status: StatusCode::FORBIDDEN,
++        code: "self_review",
++        message: "审核人不能是报告作者".to_owned(),
++    }
++}
++
++async fn review_queue(
++    State(state): State<WebState>,
++    Extension(identity): Extension<Identity>,
++) -> Result<Json<Vec<pacs_db::ReviewQueueEntry>>, ApiError> {
++    if !effective_can_review(&state.pool, &identity).await? {
++        return Err(ApiError::forbidden("review_permission_required"));
++    }
++    Ok(Json(
++        pacs_db::list_review_queue(
++            &state.pool,
++            identity.institution_id,
++            identity.user_id,
++            identity.role == Role::Admin,
++        )
++        .await
++        .map_err(ApiError::db)?,
++    ))
++}
++
+ async fn audit(
+     state: &WebState,
+     identity: &Identity,
+diff --git a/crates/pacs-web/tests/report_review.rs b/crates/pacs-web/tests/report_review.rs
+new file mode 100644
+index 0000000..60c461b
+--- /dev/null
++++ b/crates/pacs-web/tests/report_review.rs
+@@ -0,0 +1,1148 @@
++//! v0.3 模块 A + B 集成测试：报告审核状态机 + 权限可配置。
++//!
++//! 覆盖：
++//! - submit → start_review → approve 全流转；approve 版本快照含 reviewed_by
++//! - reject → draft（附退回意见）→ 修订后重新提交
++//! - 审核人=作者被拒（403 self_review）
++//! - 无 ReviewReport 权限被拒（403）
++//! - 开关关闭时直签流程原样保留（兼容）；开关开启时 sign → 409 review_required
++//! - admin 授予/撤销 review_report 后审核权生效/失效；授予动作写审计
++//! - 待审队列（review-queue）返回 submitted/under_review 报告
++
++use std::sync::{Arc, OnceLock};
++use tokio::sync::Mutex;
++
++use axum::Router;
++use axum::body::{Body, to_bytes};
++use axum::http::{Request, StatusCode, header};
++use chrono::Utc;
++use pacs_auth::{AccessTokenCodec, AuthService, Role};
++use serde_json::{Value, json};
++use sqlx::migrate::MigrateDatabase;
++use sqlx::{PgPool, Postgres};
++use tower::ServiceExt;
++use uuid::Uuid;
++
++static DB_SETUP: OnceLock<Mutex<()>> = OnceLock::new();
++
++/// 机构级开关是全局单行，开关相关的测试必须串行（并发翻转会互相干扰）。
++static REVIEW_SWITCH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
++
++async fn pool() -> Option<PgPool> {
++    dotenvy::dotenv().ok();
++    let Ok(url) = std::env::var("PACS_TEST_DATABASE_URL") else {
++        assert!(
++            std::env::var_os("CI").is_none(),
++            "CI 必须设置 PACS_TEST_DATABASE_URL"
++        );
++        eprintln!("\n>>> 跳过报告审核 API 测试: 未设置 PACS_TEST_DATABASE_URL\n");
++        return None;
++    };
++    let slot = DB_SETUP.get_or_init(|| Mutex::new(()));
++    let _guard = slot.lock().await;
++    if !Postgres::database_exists(&url).await.unwrap_or(false) {
++        Postgres::create_database(&url)
++            .await
++            .expect("应能创建测试库");
++    }
++    let setup_pool = pacs_db::connect(&url).await.expect("应能连接测试库");
++    pacs_db::migrate(&setup_pool).await.expect("迁移应能应用");
++    drop(setup_pool);
++    drop(_guard);
++    pacs_db::connect(&url).await.ok()
++}
++
++async fn response_json(response: axum::response::Response) -> Value {
++    serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap()).unwrap()
++}
++
++async fn token(pool: &PgPool, secret: &[u8], prefix: &str, role: Role) -> (String, i64) {
++    let suffix = Uuid::new_v4();
++    let username = format!("{prefix}-{suffix}");
++    let user_id: i64 = sqlx::query_scalar(
++        "INSERT INTO users (institution_id, username, password_hash, role)
++         VALUES (1, $1, 'unused', $2) RETURNING id",
++    )
++    .bind(&username)
++    .bind(role.as_str())
++    .fetch_one(pool)
++    .await
++    .unwrap();
++    let codec = AccessTokenCodec::new(secret).unwrap();
++    let token = codec
++        .issue(user_id, 1, &username, role, Utc::now())
++        .unwrap();
++    (token, user_id)
++}
++
++/// 完整链路：注册设备 → 批准 → 授权作者 → 建 patient/study/series/instance →
++/// 回填工作项 → resolve-source → 作者领取。
++/// 返回 (study_uid, series_uid)。
++async fn setup_claimed_series(
++    app: &Router,
++    pool: &PgPool,
++    admin_bearer: &str,
++    author_bearer: &str,
++    author_id: i64,
++) -> (String, String) {
++    let suffix = Uuid::new_v4();
++    let ae_title = format!("RV{}", &suffix.to_string().replace('-', "")[..8]);
++
++    let registered = app
++        .clone()
++        .oneshot(
++            Request::post("/devices")
++                .header(header::AUTHORIZATION, admin_bearer)
++                .header(header::CONTENT_TYPE, "application/json")
++                .body(Body::from(
++                    json!({
++                        "name": "报告审核测试机",
++                        "calling_ae_title": ae_title,
++                        "source_ip": "10.50.0.3"
++                    })
++                    .to_string(),
++                ))
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(registered.status(), StatusCode::CREATED, "注册设备应 201");
++    let device_id = response_json(registered).await["id"]
++        .as_str()
++        .unwrap()
++        .to_owned();
++    let approved = app
++        .clone()
++        .oneshot(
++            Request::post(format!("/devices/{device_id}/approve"))
++                .header(header::AUTHORIZATION, admin_bearer)
++                .header(header::CONTENT_TYPE, "application/json")
++                .body(Body::from(json!({"name": "报告审核测试机"}).to_string()))
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(approved.status(), StatusCode::OK, "批准设备应 200");
++    let granted = app
++        .clone()
++        .oneshot(
++            Request::put(format!("/users/{author_id}/device-grants"))
++                .header(header::AUTHORIZATION, admin_bearer)
++                .header(header::CONTENT_TYPE, "application/json")
++                .body(Body::from(json!({"device_ids": [device_id]}).to_string()))
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(granted.status(), StatusCode::OK, "授权作者应 200");
++
++    let patient_id: i64 = sqlx::query_scalar(
++        "INSERT INTO patients (institution_id, patient_id) VALUES (1, $1) RETURNING id",
++    )
++    .bind(format!("rv-patient-{suffix}"))
++    .fetch_one(pool)
++    .await
++    .unwrap();
++    let study_uid = format!("1.2.826.0.1.3680043.9.7455.{suffix}");
++    let study_id: i64 = sqlx::query_scalar(
++        "INSERT INTO studies (institution_id, patient_fk, study_instance_uid)
++         VALUES (1, $1, $2) RETURNING id",
++    )
++    .bind(patient_id)
++    .bind(&study_uid)
++    .fetch_one(pool)
++    .await
++    .unwrap();
++    let numeric = suffix
++        .to_string()
++        .chars()
++        .filter(|c| c.is_ascii_digit())
++        .collect::<String>();
++    let series_uid = format!("1.2.826.0.1.3680043.9.7456.{numeric}");
++    let series_id: i64 = sqlx::query_scalar(
++        "INSERT INTO series (study_fk, series_instance_uid, modality)
++         VALUES ($1, $2, 'CT') RETURNING id",
++    )
++    .bind(study_id)
++    .bind(&series_uid)
++    .fetch_one(pool)
++    .await
++    .unwrap();
++    sqlx::query(
++        r#"INSERT INTO instances (series_fk, sop_instance_uid, transfer_syntax_uid,
++           storage_path, file_size, file_sha256, logical_instance_id)
++           VALUES ($1, $2, '1.2.840.10008.1.2.1', '/test/legacy.dcm', 1, '\x00',
++                   gen_random_uuid())"#,
++    )
++    .bind(series_id)
++    .bind(format!("1.2.826.0.1.3680043.9.7457.{numeric}"))
++    .execute(pool)
++    .await
++    .unwrap();
++    sqlx::query(
++        r#"INSERT INTO diagnostic_work_items (id, institution_id, series_fk)
++           SELECT gen_random_uuid(), st.institution_id, se.id
++           FROM series se JOIN studies st ON st.id = se.study_fk
++           ON CONFLICT (institution_id, series_fk) DO NOTHING"#,
++    )
++    .execute(pool)
++    .await
++    .unwrap();
++    let resolved = app
++        .clone()
++        .oneshot(
++            Request::post(format!("/series/{series_uid}/resolve-source"))
++                .header(header::AUTHORIZATION, admin_bearer)
++                .header(header::CONTENT_TYPE, "application/json")
++                .body(Body::from(json!({"device_id": device_id}).to_string()))
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(resolved.status(), StatusCode::NO_CONTENT);
++    let item = app
++        .clone()
++        .oneshot(
++            Request::get(format!("/worklist/series/{series_uid}"))
++                .header(header::AUTHORIZATION, author_bearer)
++                .body(Body::empty())
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    let item = response_json(item).await;
++    let work_id = item["id"].as_str().unwrap().to_owned();
++    let revision = item["revision"].as_i64().unwrap();
++    let claimed = app
++        .clone()
++        .oneshot(
++            Request::post(format!("/worklist/{work_id}/claim"))
++                .header(header::AUTHORIZATION, author_bearer)
++                .header(header::CONTENT_TYPE, "application/json")
++                .body(Body::from(json!({"revision": revision}).to_string()))
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(claimed.status(), StatusCode::NO_CONTENT);
++    (study_uid, series_uid)
++}
++
++/// 建报告 + 填写正文，返回 (report_id, 当前 revision)。
++async fn create_and_fill_report(
++    app: &Router,
++    author_bearer: &str,
++    study_uid: &str,
++    series_uid: &str,
++) -> (String, i64) {
++    let created = app
++        .clone()
++        .oneshot(
++            Request::post("/reports")
++                .header(header::AUTHORIZATION, author_bearer)
++                .header(header::CONTENT_TYPE, "application/json")
++                .body(Body::from(
++                    json!({
++                        "study_uid": study_uid,
++                        "covered_series_uids": [series_uid],
++                        "is_positive": true
++                    })
++                    .to_string(),
++                ))
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(created.status(), StatusCode::CREATED);
++    let report = response_json(created).await;
++    let report_id = report["id"].as_str().unwrap().to_owned();
++    let revision = report["revision"].as_i64().unwrap();
++    let filled = app
++        .clone()
++        .oneshot(
++            Request::put(format!("/reports/{report_id}/draft"))
++                .header(header::AUTHORIZATION, author_bearer)
++                .header(header::CONTENT_TYPE, "application/json")
++                .body(Body::from(
++                    json!({
++                        "revision": revision,
++                        "findings": "影像所见：右肺上叶小结节",
++                        "impression": "诊断意见：建议随访",
++                        "is_positive": true
++                    })
++                    .to_string(),
++                ))
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(filled.status(), StatusCode::OK);
++    let revision = response_json(filled).await["revision"].as_i64().unwrap();
++    (report_id, revision)
++}
++
++async fn set_review_required(pool: &PgPool, value: bool) {
++    sqlx::query("UPDATE institutions SET review_required=$1 WHERE id=1")
++        .bind(value)
++        .execute(pool)
++        .await
++        .unwrap();
++}
++
++/// 全流转：submit → start → approve；approve 快照含 reviewed_by；事件/审计留痕。
++#[tokio::test]
++async fn submit_start_approve_full_flow() {
++    let Some(pool) = pool().await else { return };
++    let secret = b"report-review-flow-secret-32-byte-";
++    let (admin_token, _) = token(&pool, secret, "rv-admin", Role::Admin).await;
++    let (author_token, author_id) = token(&pool, secret, "rv-author", Role::Radiologist).await;
++    let (reviewer_token, reviewer_id) =
++        token(&pool, secret, "rv-reviewer", Role::Radiologist).await;
++    let auth = Arc::new(AuthService::new(pool.clone(), secret).unwrap());
++    let app = pacs_web::clinical_routes(pacs_web::WebState::new(pool.clone()), auth);
++    let admin_bearer = format!("Bearer {admin_token}");
++    let author_bearer = format!("Bearer {author_token}");
++    let reviewer_bearer = format!("Bearer {reviewer_token}");
++
++    let (study_uid, series_uid) =
++        setup_claimed_series(&app, &pool, &admin_bearer, &author_bearer, author_id).await;
++    let (report_id, revision) =
++        create_and_fill_report(&app, &author_bearer, &study_uid, &series_uid).await;
++
++    // 审核人须被 admin 显式授予 review_report（默认矩阵不授给任何角色）
++    let grant = app
++        .clone()
++        .oneshot(
++            Request::post(format!(
++                "/users/{reviewer_id}/permission-grants/review_report"
++            ))
++            .header(header::AUTHORIZATION, &admin_bearer)
++            .body(Body::empty())
++            .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(grant.status(), StatusCode::NO_CONTENT, "授予审核权应 204");
++
++    // submit：draft → submitted
++    let submitted = app
++        .clone()
++        .oneshot(
++            Request::post(format!("/reports/{report_id}/submit"))
++                .header(header::AUTHORIZATION, &author_bearer)
++                .header(header::CONTENT_TYPE, "application/json")
++                .body(Body::from(json!({"revision": revision}).to_string()))
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(submitted.status(), StatusCode::OK, "提交应 200");
++    let report = response_json(submitted).await;
++    assert_eq!(report["status"], "submitted", "提交后应为 submitted");
++    assert!(report["submitted_at"].is_string(), "应记录 submitted_at");
++
++    // start：submitted → under_review
++    let started = app
++        .clone()
++        .oneshot(
++            Request::post(format!("/reports/{report_id}/review/start"))
++                .header(header::AUTHORIZATION, &reviewer_bearer)
++                .body(Body::empty())
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(started.status(), StatusCode::OK, "开始审核应 200");
++    let report = response_json(started).await;
++    assert_eq!(report["status"], "under_review", "开始后应为 under_review");
++    assert_eq!(report["reviewer_id"], reviewer_id, "reviewer_fk 应为审核人");
++
++    // approve：under_review → signed
++    let approved = app
++        .clone()
++        .oneshot(
++            Request::post(format!("/reports/{report_id}/review"))
++                .header(header::AUTHORIZATION, &reviewer_bearer)
++                .header(header::CONTENT_TYPE, "application/json")
++                .body(Body::from(json!({"action": "approve"}).to_string()))
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(approved.status(), StatusCode::OK, "通过应 200");
++    let report = response_json(approved).await;
++    assert_eq!(report["status"], "signed", "通过后应为 signed");
++    assert!(report["reviewed_at"].is_string(), "应记录 reviewed_at");
++
++    // 版本快照含 reviewed_by
++    let versions = app
++        .clone()
++        .oneshot(
++            Request::get(format!("/reports/{report_id}/versions"))
++                // 审核人无设备授权看不到版本历史（可见性=作者/授权/admin），用 admin 查
++                .header(header::AUTHORIZATION, &admin_bearer)
++                .body(Body::empty())
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    let versions = response_json(versions).await;
++    let v1 = versions
++        .as_array()
++        .unwrap()
++        .iter()
++        .find(|v| v["version_number"] == 1)
++        .expect("应存在 v1 快照");
++    assert_eq!(
++        v1["reviewed_by"], reviewer_id,
++        "v1 快照的 reviewed_by 应为审核人"
++    );
++    assert!(v1["reviewed_at"].is_string(), "v1 快照应含 reviewed_at");
++    assert_eq!(v1["signed_by"], reviewer_id, "approve 的执行签发人是审核人");
++
++    // 事件留痕：submitted / review_started / approved
++    let events: i64 =
++        sqlx::query_scalar("SELECT count(*) FROM report_review_events WHERE report_fk=$1")
++            .bind(Uuid::parse_str(&report_id).unwrap())
++            .fetch_one(&pool)
++            .await
++            .unwrap();
++    assert_eq!(events, 3, "应留痕 3 条事件");
++
++    // 审计：report_approved
++    let audited: i64 = sqlx::query_scalar(
++        "SELECT count(*) FROM audit_log WHERE action='report_approved' AND user_fk=$1",
++    )
++    .bind(reviewer_id)
++    .fetch_one(&pool)
++    .await
++    .unwrap();
++    assert_eq!(audited, 1, "approve 应写 report_approved 审计");
++}
++
++/// 审核人=作者被拒：start / approve / reject 都 403 self_review。
++#[tokio::test]
++async fn reviewer_cannot_be_the_author() {
++    let Some(pool) = pool().await else { return };
++    let secret = b"report-review-self-secret-32-byte";
++    let (admin_token, _) = token(&pool, secret, "rv-self-admin", Role::Admin).await;
++    let (author_token, author_id) = token(&pool, secret, "rv-self-author", Role::Radiologist).await;
++    let auth = Arc::new(AuthService::new(pool.clone(), secret).unwrap());
++    let app = pacs_web::clinical_routes(pacs_web::WebState::new(pool.clone()), auth);
++    let admin_bearer = format!("Bearer {admin_token}");
++    let author_bearer = format!("Bearer {author_token}");
++
++    let (study_uid, series_uid) =
++        setup_claimed_series(&app, &pool, &admin_bearer, &author_bearer, author_id).await;
++    let (report_id, revision) =
++        create_and_fill_report(&app, &author_bearer, &study_uid, &series_uid).await;
++    // 作者也被授予审核权：这样测试的是「审核人=作者」硬校验本身，
++    // 而不是「没权限」——两者错误码不同（self_review vs review_permission_required）。
++    let grant = app
++        .clone()
++        .oneshot(
++            Request::post(format!(
++                "/users/{author_id}/permission-grants/review_report"
++            ))
++            .header(header::AUTHORIZATION, &admin_bearer)
++            .body(Body::empty())
++            .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(
++        grant.status(),
++        StatusCode::NO_CONTENT,
++        "授予作者审核权应 204"
++    );
++    let submitted = app
++        .clone()
++        .oneshot(
++            Request::post(format!("/reports/{report_id}/submit"))
++                .header(header::AUTHORIZATION, &author_bearer)
++                .header(header::CONTENT_TYPE, "application/json")
++                .body(Body::from(json!({"revision": revision}).to_string()))
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(submitted.status(), StatusCode::OK);
++
++    // 作者自己 start → 403 self_review
++    let started = app
++        .clone()
++        .oneshot(
++            Request::post(format!("/reports/{report_id}/review/start"))
++                .header(header::AUTHORIZATION, &author_bearer)
++                .body(Body::empty())
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(started.status(), StatusCode::FORBIDDEN, "自审应 403");
++    let body = response_json(started).await;
++    assert_eq!(
++        body["error"]["code"], "self_review",
++        "错误码应为 self_review"
++    );
++
++    // 作者自己 approve → 403
++    let approved = app
++        .clone()
++        .oneshot(
++            Request::post(format!("/reports/{report_id}/review"))
++                .header(header::AUTHORIZATION, &author_bearer)
++                .header(header::CONTENT_TYPE, "application/json")
++                .body(Body::from(json!({"action": "approve"}).to_string()))
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(
++        approved.status(),
++        StatusCode::FORBIDDEN,
++        "作者自审通过应 403"
++    );
++
++    // 作者自己 reject → 403
++    let rejected = app
++        .clone()
++        .oneshot(
++            Request::post(format!("/reports/{report_id}/review"))
++                .header(header::AUTHORIZATION, &author_bearer)
++                .header(header::CONTENT_TYPE, "application/json")
++                .body(Body::from(
++                    json!({"action": "reject", "comment": "不应通过"}).to_string(),
++                ))
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(
++        rejected.status(),
++        StatusCode::FORBIDDEN,
++        "作者自审退回应 403"
++    );
++}
++
++/// 无 ReviewReport 权限（未被授予的 radiologist）→ start/review 403。
++#[tokio::test]
++async fn review_without_permission_is_denied() {
++    let Some(pool) = pool().await else { return };
++    let secret = b"report-review-noperm-secret-32by";
++    let (admin_token, _) = token(&pool, secret, "rv-np-admin", Role::Admin).await;
++    let (author_token, author_id) = token(&pool, secret, "rv-np-author", Role::Radiologist).await;
++    let (intruder_token, _) = token(&pool, secret, "rv-np-other", Role::Radiologist).await;
++    let auth = Arc::new(AuthService::new(pool.clone(), secret).unwrap());
++    let app = pacs_web::clinical_routes(pacs_web::WebState::new(pool.clone()), auth);
++    let admin_bearer = format!("Bearer {admin_token}");
++    let author_bearer = format!("Bearer {author_token}");
++    let intruder_bearer = format!("Bearer {intruder_token}");
++
++    let (study_uid, series_uid) =
++        setup_claimed_series(&app, &pool, &admin_bearer, &author_bearer, author_id).await;
++    let (report_id, revision) =
++        create_and_fill_report(&app, &author_bearer, &study_uid, &series_uid).await;
++    let submitted = app
++        .clone()
++        .oneshot(
++            Request::post(format!("/reports/{report_id}/submit"))
++                .header(header::AUTHORIZATION, &author_bearer)
++                .header(header::CONTENT_TYPE, "application/json")
++                .body(Body::from(json!({"revision": revision}).to_string()))
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(submitted.status(), StatusCode::OK);
++
++    let started = app
++        .clone()
++        .oneshot(
++            Request::post(format!("/reports/{report_id}/review/start"))
++                .header(header::AUTHORIZATION, &intruder_bearer)
++                .body(Body::empty())
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(
++        started.status(),
++        StatusCode::FORBIDDEN,
++        "无审核权开始审核应 403"
++    );
++    let body = response_json(started).await;
++    assert_eq!(
++        body["error"]["code"], "review_permission_required",
++        "错误码应为 review_permission_required"
++    );
++
++    // 待审队列同样 403
++    let queue = app
++        .clone()
++        .oneshot(
++            Request::get("/reports/review-queue")
++                .header(header::AUTHORIZATION, &intruder_bearer)
++                .body(Body::empty())
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(
++        queue.status(),
++        StatusCode::FORBIDDEN,
++        "无审核权看队列应 403"
++    );
++}
++
++/// 开关关闭（默认）：直签流程原样保留；版本快照 reviewed_by 为 NULL。
++#[tokio::test]
++async fn direct_sign_compatible_when_switch_off() {
++    let Some(pool) = pool().await else { return };
++    let _switch_guard = REVIEW_SWITCH_LOCK
++        .get_or_init(|| Mutex::new(()))
++        .lock()
++        .await;
++    let secret = b"report-review-off-secret-32-byte";
++    let (admin_token, _) = token(&pool, secret, "rv-off-admin", Role::Admin).await;
++    let (author_token, author_id) = token(&pool, secret, "rv-off-author", Role::Radiologist).await;
++    let auth = Arc::new(AuthService::new(pool.clone(), secret).unwrap());
++    let app = pacs_web::clinical_routes(pacs_web::WebState::new(pool.clone()), auth);
++    let admin_bearer = format!("Bearer {admin_token}");
++    let author_bearer = format!("Bearer {author_token}");
++
++    // 确保开关关闭（默认值，防御式重置）
++    set_review_required(&pool, false).await;
++
++    let (study_uid, series_uid) =
++        setup_claimed_series(&app, &pool, &admin_bearer, &author_bearer, author_id).await;
++    let (report_id, revision) =
++        create_and_fill_report(&app, &author_bearer, &study_uid, &series_uid).await;
++
++    // 直签：draft → signed
++    let signed = app
++        .clone()
++        .oneshot(
++            Request::post(format!("/reports/{report_id}/sign"))
++                .header(header::AUTHORIZATION, &author_bearer)
++                .header(header::CONTENT_TYPE, "application/json")
++                .body(Body::from(json!({"revision": revision}).to_string()))
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(
++        signed.status(),
++        StatusCode::NO_CONTENT,
++        "开关关闭直签应 204"
++    );
++
++    let versions = app
++        .clone()
++        .oneshot(
++            Request::get(format!("/reports/{report_id}/versions"))
++                .header(header::AUTHORIZATION, &author_bearer)
++                .body(Body::empty())
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    let versions = response_json(versions).await;
++    let v1 = versions
++        .as_array()
++        .unwrap()
++        .iter()
++        .find(|v| v["version_number"] == 1)
++        .expect("应存在 v1 快照");
++    assert!(
++        v1["reviewed_by"].is_null(),
++        "直签快照 reviewed_by 应为 NULL"
++    );
++}
++
++/// 开关开启：sign 对 draft → 409 review_required（走提交审核）；修订后重新提交可行。
++#[tokio::test]
++async fn sign_respects_review_switch_and_reject_loop() {
++    let Some(pool) = pool().await else { return };
++    let _switch_guard = REVIEW_SWITCH_LOCK
++        .get_or_init(|| Mutex::new(()))
++        .lock()
++        .await;
++    let secret = b"report-review-on-secret-32-byte!";
++    let (admin_token, _) = token(&pool, secret, "rv-on-admin", Role::Admin).await;
++    let (author_token, author_id) = token(&pool, secret, "rv-on-author", Role::Radiologist).await;
++    let (reviewer_token, reviewer_id) =
++        token(&pool, secret, "rv-on-reviewer", Role::Radiologist).await;
++    let auth = Arc::new(AuthService::new(pool.clone(), secret).unwrap());
++    let app = pacs_web::clinical_routes(pacs_web::WebState::new(pool.clone()), auth);
++    let admin_bearer = format!("Bearer {admin_token}");
++    let author_bearer = format!("Bearer {author_token}");
++    let reviewer_bearer = format!("Bearer {reviewer_token}");
++
++    set_review_required(&pool, true).await;
++
++    // 授予审核人 review_report（默认矩阵不授给任何角色）
++    let grant = app
++        .clone()
++        .oneshot(
++            Request::post(format!(
++                "/users/{reviewer_id}/permission-grants/review_report"
++            ))
++            .header(header::AUTHORIZATION, &admin_bearer)
++            .body(Body::empty())
++            .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(grant.status(), StatusCode::NO_CONTENT, "授予审核权应 204");
++
++    let (study_uid, series_uid) =
++        setup_claimed_series(&app, &pool, &admin_bearer, &author_bearer, author_id).await;
++    let (report_id, revision) =
++        create_and_fill_report(&app, &author_bearer, &study_uid, &series_uid).await;
++
++    // 开关开启：draft 上的「签发」被路由为提交审核（204，不产生版本快照）
++    let signed = app
++        .clone()
++        .oneshot(
++            Request::post(format!("/reports/{report_id}/sign"))
++                .header(header::AUTHORIZATION, &author_bearer)
++                .header(header::CONTENT_TYPE, "application/json")
++                .body(Body::from(json!({"revision": revision}).to_string()))
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(
++        signed.status(),
++        StatusCode::NO_CONTENT,
++        "开关开启时 draft 的 sign 应路由为提交审核（204）"
++    );
++    let no_version: i64 =
++        sqlx::query_scalar("SELECT count(*) FROM diagnostic_report_versions WHERE report_fk=$1")
++            .bind(Uuid::parse_str(&report_id).unwrap())
++            .fetch_one(&pool)
++            .await
++            .unwrap();
++    assert_eq!(no_version, 0, "路由为提交审核不应产生版本快照");
++
++    // 开关开启：sign 对 submitted 报告拒绝（错误码 review_required）
++    let signed = app
++        .clone()
++        .oneshot(
++            Request::post(format!("/reports/{report_id}/sign"))
++                .header(header::AUTHORIZATION, &author_bearer)
++                .header(header::CONTENT_TYPE, "application/json")
++                .body(Body::from(json!({"revision": revision}).to_string()))
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(
++        signed.status(),
++        StatusCode::CONFLICT,
++        "开关开启时对 submitted 报告的 sign 应 409"
++    );
++    let body = response_json(signed).await;
++    assert_eq!(body["error"]["code"], "review_required");
++
++    // 报告已处于 submitted（第一次 sign 路由为提交审核），直接 start → reject。
++    // reject（附意见）→ draft + review_comment
++    let started = app
++        .clone()
++        .oneshot(
++            Request::post(format!("/reports/{report_id}/review/start"))
++                .header(header::AUTHORIZATION, &reviewer_bearer)
++                .body(Body::empty())
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(started.status(), StatusCode::OK);
++
++    let rejected = app
++        .clone()
++        .oneshot(
++            Request::post(format!("/reports/{report_id}/review"))
++                .header(header::AUTHORIZATION, &reviewer_bearer)
++                .header(header::CONTENT_TYPE, "application/json")
++                .body(Body::from(
++                    json!({"action": "reject", "comment": "请补充右肺下叶描述"}).to_string(),
++                ))
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(rejected.status(), StatusCode::OK, "退回应 200");
++    let report = response_json(rejected).await;
++    assert_eq!(report["status"], "draft", "退回后应为 draft");
++    assert_eq!(
++        report["review_comment"], "请补充右肺下叶描述",
++        "应携带退回意见"
++    );
++    let revision = report["revision"].as_i64().unwrap();
++
++    // 拒绝事件留痕；拒绝不产生版本快照
++    let rejected_events: i64 = sqlx::query_scalar(
++        "SELECT count(*) FROM report_review_events WHERE report_fk=$1 AND action='rejected'",
++    )
++    .bind(Uuid::parse_str(&report_id).unwrap())
++    .fetch_one(&pool)
++    .await
++    .unwrap();
++    assert_eq!(rejected_events, 1, "应留痕 1 条 rejected 事件");
++    let versions: i64 =
++        sqlx::query_scalar("SELECT count(*) FROM diagnostic_report_versions WHERE report_fk=$1")
++            .bind(Uuid::parse_str(&report_id).unwrap())
++            .fetch_one(&pool)
++            .await
++            .unwrap();
++    assert_eq!(versions, 0, "reject 不应产生版本快照");
++
++    // 作者修订后重新提交 → submitted 再入队
++    let resubmitted = app
++        .clone()
++        .oneshot(
++            Request::post(format!("/reports/{report_id}/submit"))
++                .header(header::AUTHORIZATION, &author_bearer)
++                .header(header::CONTENT_TYPE, "application/json")
++                .body(Body::from(json!({"revision": revision}).to_string()))
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(resubmitted.status(), StatusCode::OK, "修订后重新提交应 200");
++    let report = response_json(resubmitted).await;
++    assert_eq!(report["status"], "submitted");
++    assert!(
++        report["review_comment"].is_null(),
++        "重新提交应清空上次退回意见"
++    );
++    assert_eq!(
++        report["reviewer_id"], reviewer_id,
++        "reviewer_fk 保留最近审核人留痕"
++    );
++}
++
++/// admin 授予/撤销 review_report：授予后审核权生效，撤销后失效；授予动作写审计。
++#[tokio::test]
++async fn admin_grant_toggles_review_permission() {
++    let Some(pool) = pool().await else { return };
++    let secret = b"report-review-grant-secret-32-byte";
++    let (admin_token, admin_id) = token(&pool, secret, "rv-grant-admin", Role::Admin).await;
++    let (author_token, author_id) =
++        token(&pool, secret, "rv-grant-author", Role::Radiologist).await;
++    let (reviewer_token, reviewer_id) =
++        token(&pool, secret, "rv-grant-reviewer", Role::Radiologist).await;
++    let auth = Arc::new(AuthService::new(pool.clone(), secret).unwrap());
++    let app = pacs_web::clinical_routes(pacs_web::WebState::new(pool.clone()), auth);
++    let admin_bearer = format!("Bearer {admin_token}");
++    let author_bearer = format!("Bearer {author_token}");
++    let reviewer_bearer = format!("Bearer {reviewer_token}");
++
++    let (study_uid, series_uid) =
++        setup_claimed_series(&app, &pool, &admin_bearer, &author_bearer, author_id).await;
++    let (report_id, revision) =
++        create_and_fill_report(&app, &author_bearer, &study_uid, &series_uid).await;
++    let submitted = app
++        .clone()
++        .oneshot(
++            Request::post(format!("/reports/{report_id}/submit"))
++                .header(header::AUTHORIZATION, &author_bearer)
++                .header(header::CONTENT_TYPE, "application/json")
++                .body(Body::from(json!({"revision": revision}).to_string()))
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(submitted.status(), StatusCode::OK);
++
++    // 未授予前：reviewer 无审核权
++    let denied = app
++        .clone()
++        .oneshot(
++            Request::post(format!("/reports/{report_id}/review/start"))
++                .header(header::AUTHORIZATION, &reviewer_bearer)
++                .body(Body::empty())
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(denied.status(), StatusCode::FORBIDDEN, "未授予前应 403");
++
++    // admin 授予 review_report
++    let granted = app
++        .clone()
++        .oneshot(
++            Request::post(format!(
++                "/users/{reviewer_id}/permission-grants/review_report"
++            ))
++            .header(header::AUTHORIZATION, &admin_bearer)
++            .body(Body::empty())
++            .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(granted.status(), StatusCode::NO_CONTENT, "授予应 204");
++
++    // 授予后可以开始审核
++    let started = app
++        .clone()
++        .oneshot(
++            Request::post(format!("/reports/{report_id}/review/start"))
++                .header(header::AUTHORIZATION, &reviewer_bearer)
++                .body(Body::empty())
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(started.status(), StatusCode::OK, "授予后应能开始审核");
++
++    // 撤销后不可再操作（已 under_review 的报告由另一审核人 approve 走完）
++    let revoked = app
++        .clone()
++        .oneshot(
++            Request::delete(format!(
++                "/users/{reviewer_id}/permission-grants/review_report"
++            ))
++            .header(header::AUTHORIZATION, &admin_bearer)
++            .body(Body::empty())
++            .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(revoked.status(), StatusCode::NO_CONTENT, "撤销应 204");
++
++    // 用 admin 直接 approve 收尾（admin 天然拥有 ReviewReport）
++    let approved = app
++        .clone()
++        .oneshot(
++            Request::post(format!("/reports/{report_id}/review"))
++                .header(header::AUTHORIZATION, &admin_bearer)
++                .header(header::CONTENT_TYPE, "application/json")
++                .body(Body::from(json!({"action": "approve"}).to_string()))
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(approved.status(), StatusCode::OK, "admin 可审核通过");
++
++    // 授予动作写审计
++    let audited: i64 = sqlx::query_scalar(
++        "SELECT count(*) FROM audit_log WHERE action='permission_grant_changed' AND user_fk=$1",
++    )
++    .bind(admin_id)
++    .fetch_one(&pool)
++    .await
++    .unwrap();
++    assert_eq!(
++        audited, 2,
++        "授予+撤销应各写 1 条 permission_grant_changed 审计"
++    );
++}
++
++/// 待审队列：返回 submitted/under_review 报告（含患者/作者信息）。
++/// 权限=审核权（403 无权限）；可见性=与 list_reports 一致（设备授权/admin）。
++#[tokio::test]
++async fn review_queue_lists_pending_reports() {
++    let Some(pool) = pool().await else { return };
++    let secret = b"report-review-queue-secret-32-byte";
++    let (admin_token, _) = token(&pool, secret, "rv-queue-admin", Role::Admin).await;
++    let (author_token, author_id) =
++        token(&pool, secret, "rv-queue-author", Role::Radiologist).await;
++    let (reviewer_token, reviewer_id) =
++        token(&pool, secret, "rv-queue-reviewer", Role::Radiologist).await;
++    let auth = Arc::new(AuthService::new(pool.clone(), secret).unwrap());
++    let app = pacs_web::clinical_routes(pacs_web::WebState::new(pool.clone()), auth);
++    let admin_bearer = format!("Bearer {admin_token}");
++    let author_bearer = format!("Bearer {author_token}");
++    let reviewer_bearer = format!("Bearer {reviewer_token}");
++
++    // 作者 + 审核人共用同一台设备授权（审核人也要能看到报告）
++    let device_id = {
++        let suffix = Uuid::new_v4();
++        let ae_title = format!("RQ{}", &suffix.to_string().replace('-', "")[..8]);
++        let registered = app
++            .clone()
++            .oneshot(
++                Request::post("/devices")
++                    .header(header::AUTHORIZATION, &admin_bearer)
++                    .header(header::CONTENT_TYPE, "application/json")
++                    .body(Body::from(
++                        json!({
++                            "name": "队列测试机",
++                            "calling_ae_title": ae_title,
++                            "source_ip": "10.51.0.4"
++                        })
++                        .to_string(),
++                    ))
++                    .unwrap(),
++            )
++            .await
++            .unwrap();
++        let device_id = response_json(registered).await["id"]
++            .as_str()
++            .unwrap()
++            .to_owned();
++        let approved = app
++            .clone()
++            .oneshot(
++                Request::post(format!("/devices/{device_id}/approve"))
++                    .header(header::AUTHORIZATION, &admin_bearer)
++                    .header(header::CONTENT_TYPE, "application/json")
++                    .body(Body::from(json!({"name": "队列测试机"}).to_string()))
++                    .unwrap(),
++            )
++            .await
++            .unwrap();
++        assert_eq!(approved.status(), StatusCode::OK);
++        for user_id in [author_id, reviewer_id] {
++            let granted = app
++                .clone()
++                .oneshot(
++                    Request::put(format!("/users/{user_id}/device-grants"))
++                        .header(header::AUTHORIZATION, &admin_bearer)
++                        .header(header::CONTENT_TYPE, "application/json")
++                        .body(Body::from(json!({"device_ids": [device_id]}).to_string()))
++                        .unwrap(),
++                )
++                .await
++                .unwrap();
++            assert_eq!(granted.status(), StatusCode::OK);
++        }
++        device_id
++    };
++
++    // 建 study/series/instance/工作项 + 归属
++    let suffix = Uuid::new_v4();
++    let patient_id: i64 = sqlx::query_scalar(
++        "INSERT INTO patients (institution_id, patient_id) VALUES (1, $1) RETURNING id",
++    )
++    .bind(format!("rv-queue-patient-{suffix}"))
++    .fetch_one(&pool)
++    .await
++    .unwrap();
++    let study_uid = format!("1.2.826.0.1.3680043.9.7458.{suffix}");
++    let study_id: i64 = sqlx::query_scalar(
++        "INSERT INTO studies (institution_id, patient_fk, study_instance_uid)
++         VALUES (1, $1, $2) RETURNING id",
++    )
++    .bind(patient_id)
++    .bind(&study_uid)
++    .fetch_one(&pool)
++    .await
++    .unwrap();
++    let numeric = suffix
++        .to_string()
++        .chars()
++        .filter(|c| c.is_ascii_digit())
++        .collect::<String>();
++    let series_uid = format!("1.2.826.0.1.3680043.9.7459.{numeric}");
++    let series_id: i64 = sqlx::query_scalar(
++        "INSERT INTO series (study_fk, series_instance_uid, modality)
++         VALUES ($1, $2, 'CT') RETURNING id",
++    )
++    .bind(study_id)
++    .bind(&series_uid)
++    .fetch_one(&pool)
++    .await
++    .unwrap();
++    sqlx::query(
++        r#"INSERT INTO instances (series_fk, sop_instance_uid, transfer_syntax_uid,
++           storage_path, file_size, file_sha256, logical_instance_id)
++           VALUES ($1, $2, '1.2.840.10008.1.2.1', '/test/legacy.dcm', 1, '\x00',
++                   gen_random_uuid())"#,
++    )
++    .bind(series_id)
++    .bind(format!("1.2.826.0.1.3680043.9.7460.{numeric}"))
++    .execute(&pool)
++    .await
++    .unwrap();
++    sqlx::query(
++        r#"INSERT INTO diagnostic_work_items (id, institution_id, series_fk)
++           SELECT gen_random_uuid(), st.institution_id, se.id
++           FROM series se JOIN studies st ON st.id = se.study_fk
++           ON CONFLICT (institution_id, series_fk) DO NOTHING"#,
++    )
++    .execute(&pool)
++    .await
++    .unwrap();
++    let resolved = app
++        .clone()
++        .oneshot(
++            Request::post(format!("/series/{series_uid}/resolve-source"))
++                .header(header::AUTHORIZATION, &admin_bearer)
++                .header(header::CONTENT_TYPE, "application/json")
++                .body(Body::from(json!({"device_id": device_id}).to_string()))
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(resolved.status(), StatusCode::NO_CONTENT);
++
++    let (report_id, revision) =
++        create_and_fill_report(&app, &author_bearer, &study_uid, &series_uid).await;
++    let submitted = app
++        .clone()
++        .oneshot(
++            Request::post(format!("/reports/{report_id}/submit"))
++                .header(header::AUTHORIZATION, &author_bearer)
++                .header(header::CONTENT_TYPE, "application/json")
++                .body(Body::from(json!({"revision": revision}).to_string()))
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(submitted.status(), StatusCode::OK);
++
++    // 未授予审核权：看队列 403
++    let denied = app
++        .clone()
++        .oneshot(
++            Request::get("/reports/review-queue")
++                .header(header::AUTHORIZATION, &reviewer_bearer)
++                .body(Body::empty())
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(denied.status(), StatusCode::FORBIDDEN, "无审核权不能看队列");
++
++    // 授予审核权：队列 200 且含该报告（作者=本人、患者信息齐全）
++    let granted = app
++        .clone()
++        .oneshot(
++            Request::post(format!(
++                "/users/{reviewer_id}/permission-grants/review_report"
++            ))
++            .header(header::AUTHORIZATION, &admin_bearer)
++            .body(Body::empty())
++            .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(granted.status(), StatusCode::NO_CONTENT);
++
++    let queue = app
++        .clone()
++        .oneshot(
++            Request::get("/reports/review-queue")
++                .header(header::AUTHORIZATION, &reviewer_bearer)
++                .body(Body::empty())
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(queue.status(), StatusCode::OK, "授予后应能看队列");
++    let entries = response_json(queue).await;
++    let entry = entries
++        .as_array()
++        .unwrap()
++        .iter()
++        .find(|e| e["report_id"] == report_id)
++        .expect("队列应包含该报告");
++    assert_eq!(entry["status"], "submitted");
++    assert_eq!(entry["author_id"], author_id);
++    assert!(entry["patient_id"].as_str().is_some(), "应含患者 ID");
++    assert!(entry["study_uid"].is_string(), "应含 study_uid");
++}

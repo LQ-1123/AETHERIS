@@ -1,0 +1,1957 @@
+diff --git a/apps/viewer/src-tauri/src/commands.rs b/apps/viewer/src-tauri/src/commands.rs
+index 16723b9..9d01096 100644
+--- a/apps/viewer/src-tauri/src/commands.rs
++++ b/apps/viewer/src-tauri/src/commands.rs
+@@ -3,9 +3,9 @@
+ use crate::ai::AiState;
+ use crate::mpr::{MprMetadata, MprRenderOptions, PixelStatistics, Plane, ProjectionMode, RoiShape};
+ use crate::remote::{
+-    AdminUser, ClinicalWorkItem, DiagnosticReport, DicomDevice, DownloadProgress, PatientSummary,
+-    RemoteState, RemoteUser, ReportTemplate, ReportVersion, SeriesSourceEntry, SeriesSummary,
+-    StudySummary, UserWindowPreset,
++    AdminUser, ClinicalWorkItem, DiagnosticReport, DicomDevice, DownloadProgress,
++    PatientFilterOptions, PatientListResponse, RemoteState, RemoteUser, ReportTemplate,
++    ReportVersion, SeriesSourceEntry, SeriesSummary, StudySummary, UserWindowPreset,
+ };
+ use crate::state::{SeriesMetadata, ViewerState};
+ use pacs_ai::{SegmentationEngine, SegmentationRequest, SegmentationResult};
+@@ -685,11 +685,35 @@ pub async fn replace_user_device_grants(
+ pub async fn list_patients(
+     query: String,
+     limit: u32,
+-    offset: u64,
++    from_date: Option<String>,
++    to_date: Option<String>,
++    device_id: Option<String>,
++    modality: Option<String>,
++    report_status: Option<String>,
++    cursor: Option<String>,
++    state: State<'_, RemoteState>,
++) -> Result<PatientListResponse, String> {
++    state
++        .list_patients(
++            &query,
++            limit,
++            from_date.as_deref(),
++            to_date.as_deref(),
++            device_id.as_deref(),
++            modality.as_deref(),
++            report_status.as_deref(),
++            cursor.as_deref(),
++        )
++        .await
++        .map_err(|error| error.to_string())
++}
++
++#[tauri::command]
++pub async fn list_patient_filter_options(
+     state: State<'_, RemoteState>,
+-) -> Result<Vec<PatientSummary>, String> {
++) -> Result<PatientFilterOptions, String> {
+     state
+-        .list_patients(&query, limit, offset)
++        .list_patient_filter_options()
+         .await
+         .map_err(|error| error.to_string())
+ }
+diff --git a/apps/viewer/src-tauri/src/main.rs b/apps/viewer/src-tauri/src/main.rs
+index 4e721bd..1904421 100644
+--- a/apps/viewer/src-tauri/src/main.rs
++++ b/apps/viewer/src-tauri/src/main.rs
+@@ -112,6 +112,7 @@ fn main() {
+             commands::list_user_device_grants,
+             commands::replace_user_device_grants,
+             commands::list_patients,
++            commands::list_patient_filter_options,
+             commands::list_patient_studies,
+             commands::list_study_series,
+             commands::list_shared_annotations,
+diff --git a/apps/viewer/src-tauri/src/remote.rs b/apps/viewer/src-tauri/src/remote.rs
+index d89e5ff..ee6f56b 100644
+--- a/apps/viewer/src-tauri/src/remote.rs
++++ b/apps/viewer/src-tauri/src/remote.rs
+@@ -159,6 +159,26 @@ pub struct PatientSummary {
+     pub signed_studies: i64,
+ }
+ 
++/// `/patients` keyset 分页响应：`next_cursor` 为下一页游标，无更多页时为 null。
++#[derive(Debug, Clone, Serialize, Deserialize)]
++pub struct PatientListResponse {
++    pub patients: Vec<PatientSummary>,
++    pub next_cursor: Option<String>,
++}
++
++#[derive(Debug, Clone, Serialize, Deserialize)]
++pub struct FilterDevice {
++    pub id: String,
++    pub name: String,
++}
++
++/// `/patients/filter-options` 响应：筛选条设备下拉 + 模态下拉候选值。
++#[derive(Debug, Clone, Serialize, Deserialize)]
++pub struct PatientFilterOptions {
++    pub devices: Vec<FilterDevice>,
++    pub modalities: Vec<String>,
++}
++
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+ pub struct StudySummary {
+     pub study_uid: String,
+@@ -671,13 +691,34 @@ impl RemoteState {
+         &self,
+         query: &str,
+         limit: u32,
+-        offset: u64,
+-    ) -> Result<Vec<PatientSummary>, RemoteError> {
++        from_date: Option<&str>,
++        to_date: Option<&str>,
++        device_id: Option<&str>,
++        modality: Option<&str>,
++        report_status: Option<&str>,
++        cursor: Option<&str>,
++    ) -> Result<PatientListResponse, RemoteError> {
+         let mut url = self.session_url("api/patients").await?;
+         url.query_pairs_mut()
+             .append_pair("query", query)
+-            .append_pair("limit", &limit.to_string())
+-            .append_pair("offset", &offset.to_string());
++            .append_pair("limit", &limit.to_string());
++        for (key, value) in [
++            ("from_date", from_date),
++            ("to_date", to_date),
++            ("device_id", device_id),
++            ("modality", modality),
++            ("report_status", report_status),
++            ("cursor", cursor),
++        ] {
++            if let Some(value) = value.filter(|v| !v.is_empty()) {
++                url.query_pairs_mut().append_pair(key, value);
++            }
++        }
++        self.get_json(url).await
++    }
++
++    pub async fn list_patient_filter_options(&self) -> Result<PatientFilterOptions, RemoteError> {
++        let url = self.session_url("api/patients/filter-options").await?;
+         self.get_json(url).await
+     }
+ 
+diff --git a/apps/viewer/src/api.ts b/apps/viewer/src/api.ts
+index 367e323..badaac4 100644
+--- a/apps/viewer/src/api.ts
++++ b/apps/viewer/src/api.ts
+@@ -9,7 +9,9 @@ import type {
+   DicomDevice,
+   DicomRevision,
+   ImportTransferResponse,
+-  PatientSummary,
++  PatientListFilters,
++  PatientListResponse,
++  PatientFilterOptions,
+   MprMetadata,
+   MprPlane,
+   MprProjectionMode,
+@@ -540,10 +542,26 @@ export async function localStackInfo(): Promise<LocalModeInfo | null> {
+ export async function listPatients(
+   query: string,
+   limit: number,
+-  offset: number,
+-): Promise<PatientSummary[]> {
++  filters: PatientListFilters,
++  cursor: string | null,
++): Promise<PatientListResponse> {
++  const invoke = await getInvoke();
++  return invoke<PatientListResponse>('list_patients', {
++    query,
++    limit,
++    fromDate: filters.fromDate || null,
++    toDate: filters.toDate || null,
++    deviceId: filters.deviceId || null,
++    modality: filters.modality || null,
++    reportStatus: filters.reportStatus || null,
++    cursor,
++  });
++}
++
++/** 病人列表筛选条的候选值（设备下拉 + 模态下拉）。 */
++export async function listPatientFilterOptions(): Promise<PatientFilterOptions> {
+   const invoke = await getInvoke();
+-  return invoke<PatientSummary[]>('list_patients', { query, limit, offset });
++  return invoke<PatientFilterOptions>('list_patient_filter_options');
+ }
+ 
+ export async function listPatientStudies(patientId: number): Promise<StudySummary[]> {
+diff --git a/apps/viewer/src/app.ts b/apps/viewer/src/app.ts
+index cccd492..465ecdc 100644
+--- a/apps/viewer/src/app.ts
++++ b/apps/viewer/src/app.ts
+@@ -25,6 +25,7 @@ import {
+   getTransformSchema,
+   listInstanceRevisionsBySop,
+   listAiCatalog,
++  listPatientFilterOptions,
+   listAiPluginConfigurations,
+   listPatientStudies,
+   listPatients,
+@@ -157,6 +158,8 @@ import type {
+   MprProjectionMode,
+   MprViewportState,
+   MaskTool,
++  PatientFilterOptions,
++  PatientListFilters,
+   PatientSummary,
+   PatientPoint3D,
+   Point,
+@@ -362,6 +365,7 @@ interface SeriesPointerDrag {
+ const SERIES_DRAG_MIME = 'application/x-aetheris-series';
+ const SERIES_POINTER_DRAG_THRESHOLD = 6;
+ const WORKLIST_WIDTH_STORAGE_KEY = 'remote-pacs.worklist-width';
++const WORKLIST_FILTERS_STORAGE_KEY = 'remote-pacs.worklist-filters';
+ const WORKLIST_MIN_WIDTH = 280;
+ const WORKLIST_MAX_WIDTH = 520;
+ const DETAILS_WIDTH_STORAGE_KEY = 'remote-pacs.details-width';
+@@ -473,8 +477,12 @@ export class App {
+   private windowPresetEditingId: number | null = null;
+   private windowPresetBusy = false;
+   private patients: PatientSummary[] = [];
+-  private patientPage = 0;
+-  private hasNextPatientPage = false;
++  /** keyset 分页：`patientCursors[i]` 是取第 i+1 页使用的游标（第一页为 null）。 */
++  private patientCursors: (string | null)[] = [null];
++  private nextPatientCursor: string | null = null;
++  /** 病人列表组合筛选（视图预设，持久化到 localStorage）。 */
++  private worklistFilters: PatientListFilters = {};
++  private filterOptions: PatientFilterOptions = { devices: [], modalities: [] };
+   private expandedPatientId: number | null = null;
+   private expandedStudyUid: string | null = null;
+   private studies = new Map<number, StudySummary[]>();
+@@ -661,6 +669,7 @@ export class App {
+         document.createElement('canvas'),
+       ),
+     };
++    this.buildWorklistFilterBar();
+     this.setupEventListeners();
+     this.setupWorklistResizer();
+     this.setupDetailsResizer();
+@@ -3924,6 +3933,7 @@ export class App {
+     });
+     requiredElement<HTMLButtonElement>('refresh-worklist').addEventListener('click', () => {
+       void this.loadPatients();
++      void this.loadFilterOptions();
+     });
+     const importMenu = requiredElement<HTMLElement>('import-menu');
+     const importMenuButton = requiredElement<HTMLButtonElement>('import-menu-button');
+@@ -4095,17 +4105,33 @@ export class App {
+     });
+     requiredElement<HTMLFormElement>('patient-search').addEventListener('submit', (event) => {
+       event.preventDefault();
+-      this.patientPage = 0;
++      if (this.worklistBusy) return;
++      this.resetToFirstPage();
+       void this.loadPatients();
+     });
+     requiredElement<HTMLButtonElement>('patients-previous').addEventListener('click', () => {
+-      if (this.patientPage === 0) return;
+-      this.patientPage -= 1;
++      if (this.worklistBusy || this.patientCursors.length <= 1) return;
++      this.patientCursors.pop();
+       void this.loadPatients();
+     });
+     requiredElement<HTMLButtonElement>('patients-next').addEventListener('click', () => {
+-      if (!this.hasNextPatientPage) return;
+-      this.patientPage += 1;
++      if (this.worklistBusy || this.nextPatientCursor === null) return;
++      this.patientCursors.push(this.nextPatientCursor);
++      void this.loadPatients();
++    });
++    requiredElement<HTMLButtonElement>('filter-apply').addEventListener('click', () => {
++      if (this.worklistBusy) return;
++      this.applyFilterInputs();
++      this.saveWorklistFilterPreset();
++      this.resetToFirstPage();
++      void this.loadPatients();
++    });
++    requiredElement<HTMLButtonElement>('filter-reset').addEventListener('click', () => {
++      if (this.worklistBusy) return;
++      this.resetFilterInputs();
++      this.worklistFilters = {};
++      localStorage.removeItem(WORKLIST_FILTERS_STORAGE_KEY);
++      this.resetToFirstPage();
+       void this.loadPatients();
+     });
+     requiredElement<HTMLFormElement>('tag-editor-form').addEventListener('submit', (event) => {
+@@ -4317,6 +4343,7 @@ export class App {
+       await this.loadUserWindowPresets();
+       await this.initializeTransformTools();
+       this.resizeViewport();
++      await this.loadFilterOptions();
+       await this.loadPatients();
+     } catch (error) {
+       loginError.textContent = errorMessage(error);
+@@ -4461,6 +4488,7 @@ export class App {
+       const conflict = importConflictMessage(response);
+       if (conflict) this.showError(conflict);
+       this.setWorklistBusy(false);
++      await this.loadFilterOptions();
+       await this.loadPatients();
+       setText('worklist-status', summary);
+     } catch (error) { this.showError(errorMessage(error)); setText('worklist-status', errorMessage(error)); }
+@@ -4475,15 +4503,144 @@ export class App {
+     finally { this.transferActive = false; this.transferKind = null; this.setWorklistBusy(false); }
+   }
+ 
++  private resetToFirstPage(): void {
++    this.patientCursors = [null];
++    this.nextPatientCursor = null;
++  }
++
++  /** 构建病人列表筛选条（日期范围 + 设备/模态/报告状态下拉 + 查询/重置）。 */
++  private buildWorklistFilterBar(): void {
++    const search = requiredElement<HTMLFormElement>('patient-search');
++    const bar = document.createElement('div');
++    bar.className = 'worklist-filters';
++    bar.innerHTML = `
++      <div class="worklist-filters-row">
++        <input id="filter-from-date" type="date" aria-label="起始日期" title="起始日期" />
++        <span class="worklist-filters-sep">至</span>
++        <input id="filter-to-date" type="date" aria-label="结束日期" title="结束日期" />
++      </div>
++      <select id="filter-device" aria-label="设备" title="设备">
++        <option value="">全部设备</option>
++      </select>
++      <select id="filter-modality" aria-label="模态" title="模态">
++        <option value="">全部模态</option>
++      </select>
++      <select id="filter-report-status" aria-label="报告状态" title="报告状态">
++        <option value="">全部状态</option>
++        <option value="pending">待书写</option>
++        <option value="submitted">待审</option>
++        <option value="signed">已签发</option>
++        <option value="positive">阳性</option>
++      </select>
++      <div class="worklist-filters-actions">
++        <button id="filter-apply" class="worklist-filter-btn" type="button">查询</button>
++        <button id="filter-reset" class="worklist-filter-btn" type="button">重置</button>
++      </div>`;
++    search.insertAdjacentElement('afterend', bar);
++    this.restoreWorklistFilterPreset();
++  }
++
++  private restoreWorklistFilterPreset(): void {
++    try {
++      const raw = localStorage.getItem(WORKLIST_FILTERS_STORAGE_KEY);
++      if (!raw) return;
++      const saved = JSON.parse(raw) as PatientListFilters;
++      if (typeof saved !== 'object' || saved === null) return;
++      this.worklistFilters = {
++        fromDate: typeof saved.fromDate === 'string' ? saved.fromDate : undefined,
++        toDate: typeof saved.toDate === 'string' ? saved.toDate : undefined,
++        deviceId: typeof saved.deviceId === 'string' ? saved.deviceId : undefined,
++        modality: typeof saved.modality === 'string' ? saved.modality : undefined,
++        reportStatus:
++          saved.reportStatus === 'pending' || saved.reportStatus === 'submitted' ||
++          saved.reportStatus === 'signed' || saved.reportStatus === 'positive'
++            ? saved.reportStatus
++            : undefined,
++      };
++      this.applyFiltersToInputs();
++    } catch {
++      this.worklistFilters = {};
++    }
++  }
++
++  private saveWorklistFilterPreset(): void {
++    try {
++      localStorage.setItem(WORKLIST_FILTERS_STORAGE_KEY, JSON.stringify(this.worklistFilters));
++    } catch {
++      // localStorage 不可用时忽略（只影响视图预设持久化）。
++    }
++  }
++
++  /** 读取筛选条输入框当前值到 `worklistFilters`。 */
++  private applyFilterInputs(): void {
++    const value = (id: string): string => (document.getElementById(id) as HTMLInputElement | null)?.value ?? '';
++    const reportStatus = value('filter-report-status');
++    this.worklistFilters = {
++      fromDate: value('filter-from-date') || undefined,
++      toDate: value('filter-to-date') || undefined,
++      deviceId: value('filter-device') || undefined,
++      modality: value('filter-modality') || undefined,
++      reportStatus:
++        reportStatus === 'pending' || reportStatus === 'submitted' ||
++        reportStatus === 'signed' || reportStatus === 'positive'
++          ? reportStatus
++          : undefined,
++    };
++  }
++
++  /** 把 `worklistFilters` 写回输入框（设备/模态选项尚未加载时保留为空）。 */
++  private applyFiltersToInputs(): void {
++    const set = (id: string, val: string | undefined): void => {
++      const element = document.getElementById(id) as HTMLInputElement | HTMLSelectElement | null;
++      if (element) element.value = val ?? '';
++    };
++    set('filter-from-date', this.worklistFilters.fromDate);
++    set('filter-to-date', this.worklistFilters.toDate);
++    set('filter-device', this.worklistFilters.deviceId);
++    set('filter-modality', this.worklistFilters.modality);
++    set('filter-report-status', this.worklistFilters.reportStatus);
++  }
++
++  private resetFilterInputs(): void {
++    for (const id of ['filter-from-date', 'filter-to-date', 'filter-device', 'filter-modality', 'filter-report-status']) {
++      const element = document.getElementById(id) as HTMLInputElement | HTMLSelectElement | null;
++      if (element) element.value = '';
++    }
++  }
++
++  /** 加载筛选条候选值（设备/模态下拉），并校验视图预设中的选项仍存在。 */
++  private async loadFilterOptions(): Promise<void> {
++    if (!this.remoteUser) return;
++    try {
++      this.filterOptions = await listPatientFilterOptions();
++      const devices = requiredElement<HTMLSelectElement>('filter-device');
++      const modalities = requiredElement<HTMLSelectElement>('filter-modality');
++      devices.replaceChildren(new Option('全部设备', ''));
++      for (const device of this.filterOptions.devices) devices.add(new Option(device.name, device.id));
++      modalities.replaceChildren(new Option('全部模态', ''));
++      for (const modality of this.filterOptions.modalities) modalities.add(new Option(modality, modality));
++      // 预设值已不在候选内时清掉，避免选到无效选项。
++      if (this.worklistFilters.deviceId && !this.filterOptions.devices.some((d) => d.id === this.worklistFilters.deviceId)) {
++        this.worklistFilters.deviceId = undefined;
++      }
++      if (this.worklistFilters.modality && !this.filterOptions.modalities.includes(this.worklistFilters.modality)) {
++        this.worklistFilters.modality = undefined;
++      }
++      this.applyFiltersToInputs();
++    } catch (error) {
++      this.showError(errorMessage(error));
++    }
++  }
++
+   private async loadPatients(): Promise<void> {
+     if (!this.remoteUser || this.worklistBusy) return;
+     this.setWorklistBusy(true, '正在加载病人...');
+     try {
+       const query = requiredElement<HTMLInputElement>('patient-query').value.trim();
+-      const offset = this.patientPage * PATIENT_PAGE_SIZE;
+-      const rows = await listPatients(query, PATIENT_PAGE_SIZE + 1, offset);
+-      this.hasNextPatientPage = rows.length > PATIENT_PAGE_SIZE;
+-      this.patients = rows.slice(0, PATIENT_PAGE_SIZE);
++      const cursor = this.patientCursors[this.patientCursors.length - 1] ?? null;
++      const response = await listPatients(query, PATIENT_PAGE_SIZE, this.worklistFilters, cursor);
++      this.patients = response.patients;
++      this.nextPatientCursor = response.next_cursor;
+       this.studies.clear();
+       this.series.clear();
+       this.expandedPatientId = null;
+@@ -5156,9 +5313,9 @@ export class App {
+       container.append(emptyWorklistMessage('没有匹配的病人'));
+     }
+     setText('worklist-count', `本页 ${this.patients.length} 位`);
+-    setText('patient-page', `第 ${this.patientPage + 1} 页`);
+-    requiredElement<HTMLButtonElement>('patients-previous').disabled = this.patientPage === 0;
+-    requiredElement<HTMLButtonElement>('patients-next').disabled = !this.hasNextPatientPage;
++    setText('patient-page', `第 ${this.patientCursors.length} 页`);
++    requiredElement<HTMLButtonElement>('patients-previous').disabled = this.patientCursors.length <= 1;
++    requiredElement<HTMLButtonElement>('patients-next').disabled = this.nextPatientCursor === null;
+     createIcons({ icons: { Download, Edit3, Share2 } });
+   }
+ 
+diff --git a/apps/viewer/src/styles.css b/apps/viewer/src/styles.css
+index 23e6c7c..3a3178f 100644
+--- a/apps/viewer/src/styles.css
++++ b/apps/viewer/src/styles.css
+@@ -1277,7 +1277,9 @@ button svg {
+ }
+ 
+ #worklist-panel {
++  display: flex;
+   min-width: 0;
++  flex-direction: column;
+   overflow: hidden;
+   border-right: 1px solid #34383b;
+   background: #1b1e20;
+@@ -1423,6 +1425,68 @@ button svg {
+   padding-left: 32px;
+ }
+ 
++.worklist-filters {
++  display: flex;
++  min-width: 330px;
++  flex-direction: column;
++  gap: 6px;
++  padding: 0 12px 8px;
++  border-bottom: 1px solid #2c3032;
++}
++
++.worklist-filters-row {
++  display: flex;
++  align-items: center;
++  gap: 6px;
++}
++
++.worklist-filters-row input[type='date'] {
++  flex: 1 1 0;
++  min-width: 0;
++  height: 30px;
++  border: 1px solid #454b4e;
++  border-radius: 4px;
++  padding: 0 8px;
++  color: #eef0f1;
++  background: #15181a;
++  color-scheme: dark;
++}
++
++.worklist-filters-sep {
++  color: #778085;
++  font-size: 12px;
++}
++
++.worklist-filters select {
++  width: 100%;
++  height: 30px;
++  border: 1px solid #454b4e;
++  border-radius: 4px;
++  padding: 0 8px;
++  color: #eef0f1;
++  background: #15181a;
++}
++
++.worklist-filters-actions {
++  display: flex;
++  gap: 6px;
++}
++
++.worklist-filter-btn {
++  flex: 1 1 0;
++  height: 30px;
++  border: 1px solid #3d4346;
++  border-radius: 4px;
++  color: #eef0f1;
++  background: #23282b;
++  cursor: pointer;
++}
++
++.worklist-filter-btn:hover {
++  border-color: #5b6368;
++  background: #2b3135;
++}
++
+ .worklist-status {
+   min-width: 330px;
+   min-height: 20px;
+@@ -1438,8 +1502,9 @@ button svg {
+ }
+ 
+ .patient-list {
++  flex: 1 1 auto;
+   min-width: 330px;
+-  height: calc(100% - 164px);
++  min-height: 0;
+   overflow-y: auto;
+   border-top: 1px solid #2c3032;
+ }
+@@ -3345,6 +3410,7 @@ body[data-tool="crosshair"] .mpr-viewport canvas[id$="overlay-canvas"] {
+   .worklist-heading,
+   .search-control,
+   .worklist-status,
++  .worklist-filters,
+   .patient-list,
+   .worklist-pagination,
+   .panel-heading,
+diff --git a/apps/viewer/src/types.ts b/apps/viewer/src/types.ts
+index 53df8cc..0f69c15 100644
+--- a/apps/viewer/src/types.ts
++++ b/apps/viewer/src/types.ts
+@@ -626,6 +626,32 @@ export interface PatientSummary {
+   signed_studies: number;
+ }
+ 
++/** `/patients` keyset 分页响应：`next_cursor` 为下一页游标，无更多页时为 null。 */
++export interface PatientListResponse {
++  patients: PatientSummary[];
++  next_cursor: string | null;
++}
++
++export interface PatientFilterDevice {
++  id: string;
++  name: string;
++}
++
++/** `/patients/filter-options` 响应：筛选条设备下拉 + 模态下拉候选值。 */
++export interface PatientFilterOptions {
++  devices: PatientFilterDevice[];
++  modalities: string[];
++}
++
++/** 病人列表组合筛选条件（全部可选）。 */
++export interface PatientListFilters {
++  fromDate?: string;
++  toDate?: string;
++  deviceId?: string;
++  modality?: string;
++  reportStatus?: '' | 'pending' | 'submitted' | 'signed' | 'positive';
++}
++
+ export interface StudySummary {
+   study_uid: string;
+   study_date: string | null;
+diff --git a/crates/pacs-db/migrations/0028_search_indexes.sql b/crates/pacs-db/migrations/0028_search_indexes.sql
+new file mode 100644
+index 0000000..0c140c2
+--- /dev/null
++++ b/crates/pacs-db/migrations/0028_search_indexes.sql
+@@ -0,0 +1,13 @@
++-- 搜索增强 v1（设计文档 §8.2，模块 D）：病人列表组合筛选 + keyset 分页支撑索引。
++-- 编号 0028 由任务台账锁定（0026/0027 属并行模块 A/B/Phase0）。
++
++-- keyset 分页 (study_date, id) 游标 + 日期范围筛选：按机构、日期倒序扫描。
++CREATE INDEX studies_institution_date_idx
++    ON studies(institution_id, study_date DESC, id);
++
++-- 模态筛选：设计原文为 ON studies(institution_id, modalities_in_study)，但实际列名为
++-- modalities（迁移 0001），且 0001 已存在同名 GIN 索引 studies_modalities_idx（元素包含查询
++-- `modalities @> ARRAY[...]` 即由该 GIN 索引服务）。故此处按真实列名 + 非冲突索引名补建
++-- 机构前缀的 btree，支撑按机构限定后的扫描路径。
++CREATE INDEX studies_institution_modalities_idx
++    ON studies(institution_id, modalities);
+diff --git a/crates/pacs-db/src/lib.rs b/crates/pacs-db/src/lib.rs
+index 039a6fc..9737381 100644
+--- a/crates/pacs-db/src/lib.rs
++++ b/crates/pacs-db/src/lib.rs
+@@ -100,7 +100,9 @@ pub use window_presets::{
+     list_user_window_presets, rename_user_window_preset,
+ };
+ pub use worklist::{
+-    PatientSummary, SeriesSummary, StudySummary, list_patient_studies, list_patients,
++    FilterDevice, PatientFilterOptions, PatientPage, PatientSummary, REPORT_STATUS_PENDING,
++    REPORT_STATUS_POSITIVE, REPORT_STATUS_SIGNED, REPORT_STATUS_SUBMITTED, SeriesSummary,
++    StudySummary, list_patient_filter_options, list_patient_studies, list_patients,
+     list_study_series,
+ };
+ 
+diff --git a/crates/pacs-db/src/worklist.rs b/crates/pacs-db/src/worklist.rs
+index 402cadf..afcfde8 100644
+--- a/crates/pacs-db/src/worklist.rs
++++ b/crates/pacs-db/src/worklist.rs
+@@ -6,6 +6,7 @@
+ use chrono::{NaiveDate, NaiveTime};
+ use serde::Serialize;
+ use sqlx::PgPool;
++use uuid::Uuid;
+ 
+ use crate::DbError;
+ 
+@@ -94,21 +95,80 @@ pub struct SeriesSummary {
+     pub instance_count: i32,
+ }
+ 
++/// [`list_patients`] 的分页结果：`patients` 已按 `limit` 截断，`has_more` 指示是否还有下一页。
++#[derive(Debug, Clone, Serialize, PartialEq)]
++pub struct PatientPage {
++    pub patients: Vec<PatientSummary>,
++    pub has_more: bool,
++}
++
++#[derive(Debug, Clone, Serialize, PartialEq)]
++pub struct FilterDevice {
++    pub id: Uuid,
++    pub name: String,
++}
++
++/// 病人列表筛选条的候选值（设备下拉 + 模态下拉）。
++#[derive(Debug, Clone, Serialize, PartialEq)]
++pub struct PatientFilterOptions {
++    pub devices: Vec<FilterDevice>,
++    pub modalities: Vec<String>,
++}
++
++/// 报告状态筛选：`pending`（无报告或 draft）/ `submitted`（待审）/ `signed`（已签发）/
++/// `positive`（阳性报告）。空字符串表示不筛选。
++pub const REPORT_STATUS_PENDING: &str = "pending";
++pub const REPORT_STATUS_SUBMITTED: &str = "submitted";
++pub const REPORT_STATUS_SIGNED: &str = "signed";
++pub const REPORT_STATUS_POSITIVE: &str = "positive";
++
+ /// 搜索一个机构下的病人。搜索文本按字面量包含匹配，不把 `%`/`_` 当通配符。
++///
++/// 组合筛选（全部可选）：`from_date`/`to_date` 限定 study_date 范围；`device_id` 经
++/// `series.source_device_fk` EXISTS 过滤；`modality` 匹配 `studies.modalities`；
++/// `report_status` 按 [`REPORT_STATUS_*`] 常量过滤。分页为 keyset 游标
++/// `(MAX(study_date), patient.id)`：`cursor_id == 0` 表示第一页；否则从
++/// `(cursor_date, cursor_id)` 之后继续（日期 NULL 排在最后，按 id 递增）。
++/// 内部取 `limit + 1` 行以判定 `has_more`。
++#[allow(clippy::too_many_arguments)]
+ pub async fn list_patients(
+     pool: &PgPool,
+     institution_id: i64,
+     user_id: i64,
+     is_admin: bool,
+     query: &str,
++    from_date: Option<NaiveDate>,
++    to_date: Option<NaiveDate>,
++    device_id: Option<Uuid>,
++    modality: Option<&str>,
++    report_status: Option<&str>,
++    cursor_date: Option<NaiveDate>,
++    cursor_id: i64,
+     limit: i64,
+-    offset: i64,
+-) -> Result<Vec<PatientSummary>, DbError> {
++) -> Result<PatientPage, DbError> {
+     let normalized = pacs_core::normalize_person_name(query);
+     let id_pattern = contains_pattern(query);
+     let name_pattern = contains_pattern(&normalized);
+     let rows: Vec<PatientRow> = sqlx::query_as(
+-        "SELECT p.id, p.patient_id, p.issuer_of_patient_id, p.name, p.birth_date, p.sex,
++        "WITH study_filter AS (
++             SELECT st.id, st.patient_fk, st.study_date
++             FROM studies st
++             LEFT JOIN diagnostic_reports r ON r.study_fk = st.id
++             WHERE st.institution_id = $1
++               AND st.storage_tier <> 'quarantine'
++               AND ($7::date IS NULL OR st.study_date >= $7)
++               AND ($8::date IS NULL OR st.study_date <= $8)
++               AND ($9::uuid IS NULL OR EXISTS (
++                    SELECT 1 FROM series s
++                    WHERE s.study_fk = st.id AND s.source_device_fk = $9))
++               AND ($10::text IS NULL OR st.modalities @> ARRAY[$10])
++               AND ($11::text IS NULL OR $11::text = '' OR
++                    ($11 = 'pending' AND (r.id IS NULL OR r.status = 'draft'))
++                    OR ($11 = 'submitted' AND r.status = 'submitted')
++                    OR ($11 = 'signed' AND r.status = 'signed')
++                    OR ($11 = 'positive' AND r.is_positive))
++         )
++         SELECT p.id, p.patient_id, p.issuer_of_patient_id, p.name, p.birth_date, p.sex,
+                 COUNT(DISTINCT st.id)::BIGINT,
+                 COUNT(DISTINCT se.id)::BIGINT,
+                 COALESCE(SUM(se.number_of_instances), 0)::BIGINT,
+@@ -118,8 +178,7 @@ pub async fn list_patients(
+                 COUNT(DISTINCT st.id) FILTER (WHERE r.status IN ('draft','amending') AND r.author_fk <> $2)::BIGINT,
+                 COUNT(DISTINCT st.id) FILTER (WHERE r.status = 'signed')::BIGINT
+          FROM patients p
+-         JOIN studies st ON st.patient_fk = p.id AND st.institution_id = $1
+-              AND st.storage_tier <> 'quarantine'
++         JOIN study_filter st ON st.patient_fk = p.id
+          JOIN series se ON se.study_fk=st.id
+          LEFT JOIN dicom_devices d ON d.id=se.source_device_fk
+          LEFT JOIN diagnostic_reports r ON r.study_fk=st.id
+@@ -130,8 +189,13 @@ pub async fn list_patients(
+            AND ($4 = '' OR p.patient_id ILIKE $5 ESCAPE '\\'
+                 OR p.name_normalized LIKE $6 ESCAPE '\\')
+          GROUP BY p.id
+-         ORDER BY MAX(st.study_date) DESC NULLS LAST, p.patient_id, p.id
+-         LIMIT $7 OFFSET $8",
++         HAVING $13 = 0
++             OR ($12 IS NULL AND MAX(st.study_date) IS NULL AND p.id > $13)
++             OR ($12 IS NOT NULL AND (MAX(st.study_date) IS NULL
++                  OR MAX(st.study_date) < $12
++                  OR (MAX(st.study_date) = $12 AND p.id > $13)))
++         ORDER BY MAX(st.study_date) DESC NULLS LAST, p.id
++         LIMIT $14",
+     )
+     .bind(institution_id)
+     .bind(user_id)
+@@ -139,13 +203,20 @@ pub async fn list_patients(
+     .bind(query)
+     .bind(id_pattern)
+     .bind(name_pattern)
+-    .bind(limit)
+-    .bind(offset)
++    .bind(from_date)
++    .bind(to_date)
++    .bind(device_id)
++    .bind(modality)
++    .bind(report_status)
++    .bind(cursor_date)
++    .bind(cursor_id)
++    .bind(limit + 1)
+     .fetch_all(pool)
+     .await?;
+ 
+-    Ok(rows
+-        .into_iter()
++    let has_more = rows.len() as i64 > limit;
++    let rows = rows.into_iter().take(limit as usize);
++    let patients = rows
+         .map(
+             |(
+                 id,
+@@ -179,7 +250,61 @@ pub async fn list_patients(
+                 signed_studies,
+             },
+         )
+-        .collect())
++        .collect();
++
++    Ok(PatientPage { patients, has_more })
++}
++
++/// 病人列表筛选条的候选值：机构内有可见序列的设备 + 出现的模态（升序、去重）。
++pub async fn list_patient_filter_options(
++    pool: &PgPool,
++    institution_id: i64,
++    user_id: i64,
++    is_admin: bool,
++) -> Result<PatientFilterOptions, DbError> {
++    let devices: Vec<(Uuid, String)> = sqlx::query_as(
++        "SELECT DISTINCT d.id, d.name
++         FROM dicom_devices d
++         JOIN series se ON se.source_device_fk = d.id
++         JOIN studies st ON st.id = se.study_fk
++         WHERE st.institution_id = $1
++           AND st.storage_tier <> 'quarantine'
++           AND ($2 OR (d.status='active' AND se.source_status='trusted'
++                AND EXISTS(SELECT 1 FROM user_device_grants g
++                           WHERE g.user_fk=$3 AND g.device_fk=d.id)))
++         ORDER BY d.name",
++    )
++    .bind(institution_id)
++    .bind(is_admin)
++    .bind(user_id)
++    .fetch_all(pool)
++    .await?;
++    let modalities: Vec<String> = sqlx::query_scalar(
++        "SELECT DISTINCT unnest(st.modalities) AS modality
++         FROM studies st
++         WHERE st.institution_id = $1
++           AND st.storage_tier <> 'quarantine'
++           AND cardinality(st.modalities) > 0
++           AND ($2 OR EXISTS (
++                SELECT 1 FROM series se
++                JOIN dicom_devices d ON d.id = se.source_device_fk AND d.status = 'active'
++                JOIN user_device_grants g ON g.device_fk = d.id AND g.user_fk = $3
++                WHERE se.study_fk = st.id AND se.source_status = 'trusted'))
++         ORDER BY modality",
++    )
++    .bind(institution_id)
++    .bind(is_admin)
++    .bind(user_id)
++    .fetch_all(pool)
++    .await?;
++
++    Ok(PatientFilterOptions {
++        devices: devices
++            .into_iter()
++            .map(|(id, name)| FilterDevice { id, name })
++            .collect(),
++        modalities,
++    })
+ }
+ 
+ pub async fn list_patient_studies(
+diff --git a/crates/pacs-db/tests/worklist_search.rs b/crates/pacs-db/tests/worklist_search.rs
+new file mode 100644
+index 0000000..31adc42
+--- /dev/null
++++ b/crates/pacs-db/tests/worklist_search.rs
+@@ -0,0 +1,775 @@
++//! 搜索增强 v1（设计文档 §8.2，模块 D）：/patients 组合筛选 + keyset 分页 + 筛选候选值。
++//!
++//! 依赖 `PACS_TEST_DATABASE_URL`；未设置时跳过（与既有 integration tests 一致）。
++//! 测试数据库跨运行共享，故每个测试在**独立机构**内造数据（institution_id 隔离，
++//! 与既有测试用 UUID 后缀隔离数据同理），避免残留数据互相污染。
++//! `submitted` 状态属于并行模块 A 的迁移 0026，本克隆内尚未落库——测试在 setup 中
++//! 把 diagnostic_reports 的状态 CHECK 扩展为 5 态（模拟合并后 schema），使
++//! 0028 的筛选 SQL 在合并后的真实 schema 上可被验证。
++
++use sqlx::migrate::MigrateDatabase;
++use sqlx::{PgPool, Postgres};
++use uuid::Uuid;
++
++async fn pool() -> Option<PgPool> {
++    dotenvy::dotenv().ok();
++    let Ok(url) = std::env::var("PACS_TEST_DATABASE_URL") else {
++        return None;
++    };
++    if !Postgres::database_exists(&url).await.unwrap_or(false) {
++        let _ = Postgres::create_database(&url).await;
++    }
++    let pool = pacs_db::connect(&url).await.unwrap();
++    pacs_db::migrate(&pool).await.unwrap();
++    Some(pool)
++}
++
++/// 每个测试一个独立机构，返回 institution_id。
++async fn seed_institution(pool: &PgPool) -> i64 {
++    let suffix = Uuid::new_v4();
++    sqlx::query_scalar("INSERT INTO institutions(code, name) VALUES ($1, $2) RETURNING id")
++        .bind(format!("search-{suffix}"))
++        .bind("搜索增强测试机构")
++        .fetch_one(pool)
++        .await
++        .unwrap()
++}
++
++/// 模拟 0026 合并后的 5 态 CHECK（仅在需要 `submitted` 状态数据的测试内调用）。
++async fn ensure_five_state_check(pool: &PgPool) {
++    sqlx::query(
++        "ALTER TABLE diagnostic_reports
++             DROP CONSTRAINT IF EXISTS diagnostic_reports_status_known",
++    )
++    .execute(pool)
++    .await
++    .unwrap();
++    sqlx::query(
++        "ALTER TABLE diagnostic_reports
++             ADD CONSTRAINT diagnostic_reports_status_known
++             CHECK (status IN ('draft', 'submitted', 'under_review', 'signed', 'amending'))",
++    )
++    .execute(pool)
++    .await
++    .unwrap();
++}
++
++async fn seed_user(pool: &PgPool, institution_id: i64, role: &str) -> i64 {
++    let suffix = Uuid::new_v4();
++    sqlx::query_scalar(
++        "INSERT INTO users(institution_id, username, password_hash, role)
++         VALUES ($1, $2, 'x', $3) RETURNING id",
++    )
++    .bind(institution_id)
++    .bind(format!("u-{role}-{suffix}"))
++    .bind(role)
++    .fetch_one(pool)
++    .await
++    .unwrap()
++}
++
++async fn seed_device(pool: &PgPool, institution_id: i64, name: &str) -> Uuid {
++    let id = Uuid::new_v4();
++    sqlx::query(
++        "INSERT INTO dicom_devices(id, institution_id, name, calling_ae_title, source_ip, status)
++         VALUES ($1, $2, $3, $3, '10.0.0.1', 'active')",
++    )
++    .bind(id)
++    .bind(institution_id)
++    .bind(name)
++    .execute(pool)
++    .await
++    .unwrap();
++    id
++}
++
++/// 造一个病人 + 一个检查（含一个序列 + 可选报告），返回 (patient_id, study_id)。
++/// `author` 为报告作者用户 id（仅在有报告时使用）。
++#[allow(clippy::too_many_arguments)]
++async fn seed_study(
++    pool: &PgPool,
++    institution_id: i64,
++    patient_id: &str,
++    name: &str,
++    study_date: Option<chrono::NaiveDate>,
++    modalities: &[&str],
++    device: Uuid,
++    report: Option<(&str, bool)>,
++    author: i64,
++) -> (i64, i64) {
++    let suffix = Uuid::new_v4();
++    let patient: i64 = sqlx::query_scalar(
++        "INSERT INTO patients(institution_id, patient_id, name, name_normalized)
++         VALUES ($1, $2, $3, $3) RETURNING id",
++    )
++    .bind(institution_id)
++    .bind(format!("{patient_id}-{suffix}"))
++    .bind(name)
++    .fetch_one(pool)
++    .await
++    .unwrap();
++    let study: i64 = sqlx::query_scalar(
++        "INSERT INTO studies(patient_fk, institution_id, study_instance_uid, study_date, modalities)
++         VALUES ($1, $2, $3, $4, $5) RETURNING id",
++    )
++    .bind(patient)
++    .bind(institution_id)
++    .bind(format!("1.2.3.{}", Uuid::new_v4()))
++    .bind(study_date)
++    .bind(modalities)
++    .fetch_one(pool)
++    .await
++    .unwrap();
++    sqlx::query(
++        "INSERT INTO series(study_fk, series_instance_uid, modality, number_of_instances,
++                            source_device_fk, source_status)
++         VALUES ($1, $2, $3, 1, $4, 'trusted')",
++    )
++    .bind(study)
++    .bind(format!("1.2.4.{}", Uuid::new_v4()))
++    .bind(modalities.first().copied())
++    .bind(device)
++    .execute(pool)
++    .await
++    .unwrap();
++    if let Some((status, is_positive)) = report {
++        sqlx::query(
++            "INSERT INTO diagnostic_reports(id, institution_id, study_fk, author_fk, status, is_positive)
++             VALUES ($1, $2, $3, $4, $5, $6)",
++        )
++        .bind(Uuid::new_v4())
++        .bind(institution_id)
++        .bind(study)
++        .bind(author)
++        .bind(status)
++        .bind(is_positive)
++        .execute(pool)
++        .await
++        .unwrap();
++    }
++    (patient, study)
++}
++
++fn date(y: i32, m: u32, d: u32) -> chrono::NaiveDate {
++    chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap()
++}
++
++/// 日期范围/设备/模态/报告状态各自生效 + 组合 + 姓名/PatientID 模糊匹配保留。
++#[tokio::test]
++async fn combined_filters_each_apply_and_compose() {
++    let Some(pool) = pool().await else { return };
++    ensure_five_state_check(&pool).await;
++    let inst = seed_institution(&pool).await;
++    let admin = seed_user(&pool, inst, "admin").await;
++    let dev_ct = seed_device(&pool, inst, "CT-Scanner-A").await;
++    let dev_mr = seed_device(&pool, inst, "MR-Scanner-B").await;
++
++    // 病人 A：CT 2024-01-10，已签发（阴性）。
++    let (p_a, _) = seed_study(
++        &pool,
++        inst,
++        "PA",
++        "张三",
++        Some(date(2024, 1, 10)),
++        &["CT"],
++        dev_ct,
++        Some(("signed", false)),
++        admin,
++    )
++    .await;
++    // 病人 B：CT 2024-02-10，draft。
++    let (p_b, _) = seed_study(
++        &pool,
++        inst,
++        "PB",
++        "李四",
++        Some(date(2024, 2, 10)),
++        &["CT"],
++        dev_ct,
++        Some(("draft", false)),
++        admin,
++    )
++    .await;
++    // 病人 C：MR 2024-03-10，无报告（pending）。
++    let (p_c, _) = seed_study(
++        &pool,
++        inst,
++        "PC",
++        "王五",
++        Some(date(2024, 3, 10)),
++        &["MR"],
++        dev_mr,
++        None,
++        admin,
++    )
++    .await;
++    // 病人 D：CT 2024-04-10，submitted（待审）。
++    let (p_d, _) = seed_study(
++        &pool,
++        inst,
++        "PD",
++        "赵六",
++        Some(date(2024, 4, 10)),
++        &["CT"],
++        dev_ct,
++        Some(("submitted", false)),
++        admin,
++    )
++    .await;
++    // 病人 E：CT 2024-05-10，signed + positive。
++    let (p_e, _) = seed_study(
++        &pool,
++        inst,
++        "PE",
++        "钱七",
++        Some(date(2024, 5, 10)),
++        &["CT"],
++        dev_ct,
++        Some(("signed", true)),
++        admin,
++    )
++    .await;
++
++    // 无筛选：全部 5 个病人。
++    let page = pacs_db::list_patients(
++        &pool, inst, admin, true, "", None, None, None, None, None, None, 0, 100,
++    )
++    .await
++    .unwrap();
++    let mut ids: Vec<i64> = page.patients.iter().map(|p| p.id).collect();
++    ids.sort_unstable();
++    assert_eq!(ids, vec![p_a, p_b, p_c, p_d, p_e]);
++
++    // 日期范围：2024-02-01..2024-04-30 → B、C、D。
++    let page = pacs_db::list_patients(
++        &pool,
++        inst,
++        admin,
++        true,
++        "",
++        Some(date(2024, 2, 1)),
++        Some(date(2024, 4, 30)),
++        None,
++        None,
++        None,
++        None,
++        0,
++        100,
++    )
++    .await
++    .unwrap();
++    let mut ids: Vec<i64> = page.patients.iter().map(|p| p.id).collect();
++    ids.sort_unstable();
++    assert_eq!(ids, vec![p_b, p_c, p_d]);
++    // 单边：from_date 只给下限。
++    let page = pacs_db::list_patients(
++        &pool,
++        inst,
++        admin,
++        true,
++        "",
++        Some(date(2024, 4, 1)),
++        None,
++        None,
++        None,
++        None,
++        None,
++        0,
++        100,
++    )
++    .await
++    .unwrap();
++    let mut ids: Vec<i64> = page.patients.iter().map(|p| p.id).collect();
++    ids.sort_unstable();
++    assert_eq!(ids, vec![p_d, p_e]);
++
++    // 设备：MR-Scanner-B → C。
++    let page = pacs_db::list_patients(
++        &pool,
++        inst,
++        admin,
++        true,
++        "",
++        None,
++        None,
++        Some(dev_mr),
++        None,
++        None,
++        None,
++        0,
++        100,
++    )
++    .await
++    .unwrap();
++    assert_eq!(
++        page.patients.iter().map(|p| p.id).collect::<Vec<_>>(),
++        vec![p_c]
++    );
++    // 设备 + 日期组合 → 空。
++    let page = pacs_db::list_patients(
++        &pool,
++        inst,
++        admin,
++        true,
++        "",
++        Some(date(2024, 1, 1)),
++        Some(date(2024, 1, 31)),
++        Some(dev_mr),
++        None,
++        None,
++        None,
++        0,
++        100,
++    )
++    .await
++    .unwrap();
++    assert!(page.patients.is_empty());
++
++    // 模态：MR → C；CT → A、B、D、E。
++    let page = pacs_db::list_patients(
++        &pool,
++        inst,
++        admin,
++        true,
++        "",
++        None,
++        None,
++        None,
++        Some("MR"),
++        None,
++        None,
++        0,
++        100,
++    )
++    .await
++    .unwrap();
++    assert_eq!(
++        page.patients.iter().map(|p| p.id).collect::<Vec<_>>(),
++        vec![p_c]
++    );
++    let page = pacs_db::list_patients(
++        &pool,
++        inst,
++        admin,
++        true,
++        "",
++        None,
++        None,
++        None,
++        Some("CT"),
++        None,
++        None,
++        0,
++        100,
++    )
++    .await
++    .unwrap();
++    let mut ids: Vec<i64> = page.patients.iter().map(|p| p.id).collect();
++    ids.sort_unstable();
++    assert_eq!(ids, vec![p_a, p_b, p_d, p_e]);
++
++    // 报告状态：pending（无报告或 draft）→ B、C；submitted → D；signed → A、E；positive → E。
++    let page = pacs_db::list_patients(
++        &pool,
++        inst,
++        admin,
++        true,
++        "",
++        None,
++        None,
++        None,
++        None,
++        Some(pacs_db::REPORT_STATUS_PENDING),
++        None,
++        0,
++        100,
++    )
++    .await
++    .unwrap();
++    let mut ids: Vec<i64> = page.patients.iter().map(|p| p.id).collect();
++    ids.sort_unstable();
++    assert_eq!(ids, vec![p_b, p_c]);
++    let page = pacs_db::list_patients(
++        &pool,
++        inst,
++        admin,
++        true,
++        "",
++        None,
++        None,
++        None,
++        None,
++        Some(pacs_db::REPORT_STATUS_SUBMITTED),
++        None,
++        0,
++        100,
++    )
++    .await
++    .unwrap();
++    assert_eq!(
++        page.patients.iter().map(|p| p.id).collect::<Vec<_>>(),
++        vec![p_d]
++    );
++    let page = pacs_db::list_patients(
++        &pool,
++        inst,
++        admin,
++        true,
++        "",
++        None,
++        None,
++        None,
++        None,
++        Some(pacs_db::REPORT_STATUS_SIGNED),
++        None,
++        0,
++        100,
++    )
++    .await
++    .unwrap();
++    let mut ids: Vec<i64> = page.patients.iter().map(|p| p.id).collect();
++    ids.sort_unstable();
++    assert_eq!(ids, vec![p_a, p_e]);
++    let page = pacs_db::list_patients(
++        &pool,
++        inst,
++        admin,
++        true,
++        "",
++        None,
++        None,
++        None,
++        None,
++        Some(pacs_db::REPORT_STATUS_POSITIVE),
++        None,
++        0,
++        100,
++    )
++    .await
++    .unwrap();
++    assert_eq!(
++        page.patients.iter().map(|p| p.id).collect::<Vec<_>>(),
++        vec![p_e]
++    );
++
++    // 组合：日期 + 模态 + 报告状态 + 设备 → E。
++    let page = pacs_db::list_patients(
++        &pool,
++        inst,
++        admin,
++        true,
++        "",
++        Some(date(2024, 5, 1)),
++        Some(date(2024, 5, 31)),
++        Some(dev_ct),
++        Some("CT"),
++        Some(pacs_db::REPORT_STATUS_SIGNED),
++        None,
++        0,
++        100,
++    )
++    .await
++    .unwrap();
++    assert_eq!(
++        page.patients.iter().map(|p| p.id).collect::<Vec<_>>(),
++        vec![p_e]
++    );
++
++    // 姓名模糊匹配 + 筛选组合：query="李" + 日期范围 → B。
++    let page = pacs_db::list_patients(
++        &pool,
++        inst,
++        admin,
++        true,
++        "李",
++        Some(date(2024, 2, 1)),
++        Some(date(2024, 2, 28)),
++        None,
++        None,
++        None,
++        None,
++        0,
++        100,
++    )
++    .await
++    .unwrap();
++    assert_eq!(
++        page.patients.iter().map(|p| p.id).collect::<Vec<_>>(),
++        vec![p_b]
++    );
++    // PatientID 模糊匹配保留：query 匹配 PA- 前缀的病人（A）。
++    let page = pacs_db::list_patients(
++        &pool, inst, admin, true, "PA-", None, None, None, None, None, None, 0, 100,
++    )
++    .await
++    .unwrap();
++    assert_eq!(
++        page.patients.iter().map(|p| p.id).collect::<Vec<_>>(),
++        vec![p_a]
++    );
++}
++
++/// keyset 分页：(MAX(study_date), id) 游标翻页无重复、无遗漏，has_more 正确。
++#[tokio::test]
++async fn keyset_pagination_walks_all_pages_without_duplicates() {
++    let Some(pool) = pool().await else { return };
++    let inst = seed_institution(&pool).await;
++    let admin = seed_user(&pool, inst, "admin").await;
++    let dev = seed_device(&pool, inst, "CT-Scanner-A").await;
++
++    // 12 个病人：日期跨 10 天，其中 2 个无日期（NULL 排最后）。
++    let mut patients = Vec::new();
++    for i in 0..10 {
++        let (pid, _) = seed_study(
++            &pool,
++            inst,
++            &format!("KP{i:02}"),
++            &format!("病人{i:02}"),
++            Some(date(2024, 6, 1 + i)),
++            &["CT"],
++            dev,
++            None,
++            admin,
++        )
++        .await;
++        patients.push(pid);
++    }
++    let (null_a, _) = seed_study(
++        &pool,
++        inst,
++        "KPNULLA",
++        "病人NULLA",
++        None,
++        &["CT"],
++        dev,
++        None,
++        admin,
++    )
++    .await;
++    let (null_b, _) = seed_study(
++        &pool,
++        inst,
++        "KPNULLB",
++        "病人NULLB",
++        None,
++        &["CT"],
++        dev,
++        None,
++        admin,
++    )
++    .await;
++
++    // 期望顺序：日期倒序（2024-06-10 → 2024-06-01），然后 NULL 按 id 升序。
++    let mut expected = patients.clone();
++    expected.reverse();
++    expected.push(null_a);
++    expected.push(null_b);
++
++    let mut seen = Vec::new();
++    let mut cursor = (None, 0);
++    let mut page = pacs_db::list_patients(
++        &pool, inst, admin, true, "", None, None, None, None, None, cursor.0, cursor.1, 3,
++    )
++    .await
++    .unwrap();
++    let mut pages = 0;
++    loop {
++        pages += 1;
++        assert!(page.patients.len() <= 3);
++        for p in &page.patients {
++            assert!(!seen.contains(&p.id), "病人 {} 重复出现", p.id);
++            seen.push(p.id);
++        }
++        if !page.has_more {
++            break;
++        }
++        let last = page.patients.last().unwrap();
++        cursor = (last.latest_study_date, last.id);
++        page = pacs_db::list_patients(
++            &pool, inst, admin, true, "", None, None, None, None, None, cursor.0, cursor.1, 3,
++        )
++        .await
++        .unwrap();
++    }
++    assert_eq!(pages, 4, "12 个病人按 limit=3 应为 4 页");
++    assert_eq!(seen, expected, "keyset 翻页顺序应等于期望全局顺序");
++    assert!(!page.has_more, "最后一页 has_more 应为 false");
++
++    // 无 cursor（第一页）等价于直接取前 limit 行。
++    let first = pacs_db::list_patients(
++        &pool, inst, admin, true, "", None, None, None, None, None, None, 0, 3,
++    )
++    .await
++    .unwrap();
++    assert_eq!(
++        first.patients.iter().map(|p| p.id).collect::<Vec<_>>(),
++        expected[..3]
++    );
++    assert!(first.has_more);
++
++    // 日期范围 + keyset 组合翻页：只取 6 月数据（10 个有日期病人 → ceil(10/4)=3 页）。
++    let mut seen_dated = Vec::new();
++    let mut cursor = (None, 0);
++    let mut page = pacs_db::list_patients(
++        &pool,
++        inst,
++        admin,
++        true,
++        "",
++        Some(date(2024, 6, 1)),
++        Some(date(2024, 6, 30)),
++        None,
++        None,
++        None,
++        cursor.0,
++        cursor.1,
++        4,
++    )
++    .await
++    .unwrap();
++    let mut pages = 0;
++    loop {
++        pages += 1;
++        for p in &page.patients {
++            assert!(!seen_dated.contains(&p.id));
++            seen_dated.push(p.id);
++        }
++        if !page.has_more {
++            break;
++        }
++        let last = page.patients.last().unwrap();
++        cursor = (last.latest_study_date, last.id);
++        page = pacs_db::list_patients(
++            &pool,
++            inst,
++            admin,
++            true,
++            "",
++            Some(date(2024, 6, 1)),
++            Some(date(2024, 6, 30)),
++            None,
++            None,
++            None,
++            cursor.0,
++            cursor.1,
++            4,
++        )
++        .await
++        .unwrap();
++    }
++    assert_eq!(pages, 3, "10 个日期内病人按 limit=4 应为 3 页");
++    assert_eq!(seen_dated.len(), 10);
++}
++
++/// 筛选候选值：设备下拉 + 模态下拉（含设备可见性）。
++#[tokio::test]
++async fn filter_options_list_devices_and_modalities() {
++    let Some(pool) = pool().await else { return };
++    let inst = seed_institution(&pool).await;
++    let admin = seed_user(&pool, inst, "admin").await;
++    let dev_ct = seed_device(&pool, inst, "CT-Scanner-A").await;
++    let dev_mr = seed_device(&pool, inst, "MR-Scanner-B").await;
++    seed_study(
++        &pool,
++        inst,
++        "FO1",
++        "病人一",
++        Some(date(2024, 1, 1)),
++        &["CT"],
++        dev_ct,
++        None,
++        admin,
++    )
++    .await;
++    seed_study(
++        &pool,
++        inst,
++        "FO2",
++        "病人二",
++        Some(date(2024, 1, 2)),
++        &["MR"],
++        dev_mr,
++        None,
++        admin,
++    )
++    .await;
++    seed_study(
++        &pool,
++        inst,
++        "FO3",
++        "病人三",
++        Some(date(2024, 1, 3)),
++        &["CT", "MR"],
++        dev_ct,
++        None,
++        admin,
++    )
++    .await;
++
++    let options = pacs_db::list_patient_filter_options(&pool, inst, admin, true)
++        .await
++        .unwrap();
++    let mut devices: Vec<String> = options.devices.iter().map(|d| d.name.clone()).collect();
++    devices.sort_unstable();
++    assert_eq!(
++        devices,
++        vec!["CT-Scanner-A".to_owned(), "MR-Scanner-B".to_owned()]
++    );
++    assert_eq!(options.modalities, vec!["CT".to_owned(), "MR".to_owned()]);
++}
++
++/// 非管理员：仅返回有可见（已授权 active 设备 + trusted 序列）数据的设备/模态。
++#[tokio::test]
++async fn filter_options_respect_device_visibility_for_non_admin() {
++    let Some(pool) = pool().await else { return };
++    let inst = seed_institution(&pool).await;
++    let doctor = seed_user(&pool, inst, "radiologist").await;
++    let granted = seed_device(&pool, inst, "Granted-Scanner").await;
++    let hidden = seed_device(&pool, inst, "Hidden-Scanner").await;
++    seed_study(
++        &pool,
++        inst,
++        "VIS1",
++        "可见病人",
++        Some(date(2024, 1, 1)),
++        &["CT"],
++        granted,
++        None,
++        doctor,
++    )
++    .await;
++    seed_study(
++        &pool,
++        inst,
++        "VIS2",
++        "隐藏病人",
++        Some(date(2024, 1, 2)),
++        &["MR"],
++        hidden,
++        None,
++        doctor,
++    )
++    .await;
++    // 授信：granted 设备对本医生可见。
++    sqlx::query(
++        "INSERT INTO user_device_grants(user_fk, device_fk, granted_by) VALUES ($1, $2, $1)",
++    )
++    .bind(doctor)
++    .bind(granted)
++    .execute(&pool)
++    .await
++    .unwrap();
++
++    let options = pacs_db::list_patient_filter_options(&pool, inst, doctor, false)
++        .await
++        .unwrap();
++    assert_eq!(
++        options
++            .devices
++            .iter()
++            .map(|d| d.name.as_str())
++            .collect::<Vec<_>>(),
++        vec!["Granted-Scanner"]
++    );
++    assert_eq!(options.modalities, vec!["CT".to_owned()]);
++}
+diff --git a/crates/pacs-web/src/worklist.rs b/crates/pacs-web/src/worklist.rs
+index 0f958fd..ac4641d 100644
+--- a/crates/pacs-web/src/worklist.rs
++++ b/crates/pacs-web/src/worklist.rs
+@@ -7,8 +7,12 @@ use axum::http::StatusCode;
+ use axum::response::{IntoResponse, Response};
+ use axum::routing::get;
+ use axum::{Json, Router};
++use base64::Engine;
++use base64::engine::general_purpose::URL_SAFE_NO_PAD;
++use chrono::NaiveDate;
+ use pacs_auth::{AuthService, Identity, Permission};
+-use serde::Deserialize;
++use serde::{Deserialize, Serialize};
++use uuid::Uuid;
+ 
+ use crate::routes::WebState;
+ 
+@@ -19,6 +23,7 @@ const MAX_QUERY_CHARS: usize = 128;
+ pub fn worklist_routes(state: WebState, auth: Arc<AuthService>) -> Router {
+     Router::new()
+         .route("/patients", get(patients))
++        .route("/patients/filter-options", get(patient_filter_options))
+         .route("/patients/{patient_id}/studies", get(patient_studies))
+         .route("/studies/{study_uid}/series", get(study_series))
+         .with_state(state)
+@@ -33,14 +38,33 @@ struct PatientParams {
+     #[serde(default)]
+     query: String,
+     limit: Option<u32>,
+-    offset: Option<u64>,
++    // 旧客户端可能仍带 offset 查询参数：serde 忽略未知字段，keyset 分页下等价于第一页。
++    from_date: Option<String>,
++    to_date: Option<String>,
++    device_id: Option<String>,
++    modality: Option<String>,
++    report_status: Option<String>,
++    cursor: Option<String>,
++}
++
++/// `/patients` 响应：`patients` 字段与原数组元素完全一致，新增 `next_cursor`（无下一页时为 null）。
++#[derive(Debug, Serialize)]
++struct PatientListResponse {
++    patients: Vec<pacs_db::PatientSummary>,
++    next_cursor: Option<String>,
++}
++
++#[derive(Debug, Serialize)]
++struct PatientFilterOptionsResponse {
++    devices: Vec<pacs_db::FilterDevice>,
++    modalities: Vec<String>,
+ }
+ 
+ async fn patients(
+     State(state): State<WebState>,
+     Extension(identity): Extension<Identity>,
+     Query(params): Query<PatientParams>,
+-) -> Result<Json<Vec<pacs_db::PatientSummary>>, WorklistError> {
++) -> Result<Json<PatientListResponse>, WorklistError> {
+     if params.query.chars().count() > MAX_QUERY_CHARS {
+         return Err(WorklistError::BadRequest(format!(
+             "搜索内容不能超过 {MAX_QUERY_CHARS} 个字符"
+@@ -52,20 +76,175 @@ async fn patients(
+             "limit 必须在 1..={MAX_PAGE_SIZE} 之间"
+         )));
+     }
+-    let offset = i64::try_from(params.offset.unwrap_or(0))
+-        .map_err(|_| WorklistError::BadRequest("offset 超出范围".to_owned()))?;
+-    let rows = pacs_db::list_patients(
++    let from_date = optional_date(params.from_date.as_deref())?;
++    let to_date = optional_date(params.to_date.as_deref())?;
++    if matches!((from_date, to_date), (Some(from), Some(to)) if from > to) {
++        return Err(WorklistError::BadRequest(
++            "起始日期不能晚于结束日期".to_owned(),
++        ));
++    }
++    let device_id = optional_device(params.device_id.as_deref())?;
++    let modality = optional_modality(params.modality.as_deref())?;
++    let report_status = optional_report_status(params.report_status.as_deref())?;
++    let (cursor_date, cursor_id) = match params.cursor.as_deref() {
++        None | Some("") => (None, 0),
++        Some(raw) => decode_cursor(raw)?,
++    };
++    let page = pacs_db::list_patients(
+         &state.pool,
+         identity.institution_id,
+         identity.user_id,
+         identity.role == pacs_auth::Role::Admin,
+         params.query.trim(),
++        from_date,
++        to_date,
++        device_id,
++        modality.as_deref(),
++        report_status.as_deref(),
++        cursor_date,
++        cursor_id,
+         i64::from(limit),
+-        offset,
+     )
+     .await
+     .map_err(WorklistError::db)?;
+-    Ok(Json(rows))
++    let next_cursor = page
++        .has_more
++        .then(|| page.patients.last())
++        .flatten()
++        .map(|last| encode_cursor(last.latest_study_date, last.id));
++    Ok(Json(PatientListResponse {
++        patients: page.patients,
++        next_cursor,
++    }))
++}
++
++/// 病人列表筛选条的候选值（设备下拉 + 模态下拉）。
++async fn patient_filter_options(
++    State(state): State<WebState>,
++    Extension(identity): Extension<Identity>,
++) -> Result<Json<PatientFilterOptionsResponse>, WorklistError> {
++    let options = pacs_db::list_patient_filter_options(
++        &state.pool,
++        identity.institution_id,
++        identity.user_id,
++        identity.role == pacs_auth::Role::Admin,
++    )
++    .await
++    .map_err(WorklistError::db)?;
++    Ok(Json(PatientFilterOptionsResponse {
++        devices: options.devices,
++        modalities: options.modalities,
++    }))
++}
++
++/// 解析可选日期，接受 `YYYYMMDD` 或 `YYYY-MM-DD`，其余格式返回 400。
++fn optional_date(raw: Option<&str>) -> Result<Option<NaiveDate>, WorklistError> {
++    match raw {
++        None | Some("") => Ok(None),
++        Some(value) => {
++            let invalid = || {
++                WorklistError::BadRequest(format!(
++                    "日期格式无效: {value}（应为 YYYYMMDD 或 YYYY-MM-DD）"
++                ))
++            };
++            let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
++            let well_formed = match value.len() {
++                8 => is_digits(value),
++                10 => {
++                    value.as_bytes().get(4) == Some(&b'-')
++                        && value.as_bytes().get(7) == Some(&b'-')
++                        && is_digits(&value[0..4])
++                        && is_digits(&value[5..7])
++                        && is_digits(&value[8..10])
++                }
++                _ => false,
++            };
++            if !well_formed {
++                return Err(invalid());
++            }
++            let parsed = if value.len() == 8 {
++                NaiveDate::parse_from_str(value, "%Y%m%d")
++            } else {
++                NaiveDate::parse_from_str(value, "%Y-%m-%d")
++            };
++            parsed.map(Some).map_err(|_| invalid())
++        }
++    }
++}
++
++/// 解析可选设备 ID（dicom_devices.id，UUID）。
++fn optional_device(raw: Option<&str>) -> Result<Option<Uuid>, WorklistError> {
++    match raw {
++        None | Some("") => Ok(None),
++        Some(value) => Uuid::parse_str(value)
++            .map(Some)
++            .map_err(|_| WorklistError::BadRequest(format!("设备 ID 无效: {value}"))),
++    }
++}
++
++/// 解析可选模态，DICOM 惯例为大写，统一规范化后匹配 `studies.modalities`。
++fn optional_modality(raw: Option<&str>) -> Result<Option<String>, WorklistError> {
++    match raw {
++        None | Some("") => Ok(None),
++        Some(value) => {
++            let upper = value.to_ascii_uppercase();
++            if upper.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
++                Ok(Some(upper))
++            } else {
++                Err(WorklistError::BadRequest(format!("模态无效: {value}")))
++            }
++        }
++    }
++}
++
++fn optional_report_status(raw: Option<&str>) -> Result<Option<String>, WorklistError> {
++    match raw {
++        None | Some("") => Ok(None),
++        Some(value) => match value {
++            pacs_db::REPORT_STATUS_PENDING
++            | pacs_db::REPORT_STATUS_SUBMITTED
++            | pacs_db::REPORT_STATUS_SIGNED
++            | pacs_db::REPORT_STATUS_POSITIVE => Ok(Some(value.to_owned())),
++            _ => Err(WorklistError::BadRequest(format!(
++                "报告状态无效: {value}（应为 pending/submitted/signed/positive）"
++            ))),
++        },
++    }
++}
++
++/// keyset 游标：`URL_SAFE_NO_PAD(base64("<YYYY-MM-DD>|<patient_id>"))`，日期为空表示 NULL。
++fn encode_cursor(latest_study_date: Option<NaiveDate>, patient_id: i64) -> String {
++    let date = latest_study_date
++        .map(|d| d.format("%Y-%m-%d").to_string())
++        .unwrap_or_default();
++    URL_SAFE_NO_PAD.encode(format!("{date}|{patient_id}"))
++}
++
++/// 解码 keyset 游标；非法输入返回 400。`cursor_id == 0` 表示第一页。
++fn decode_cursor(raw: &str) -> Result<(Option<NaiveDate>, i64), WorklistError> {
++    let decoded = URL_SAFE_NO_PAD
++        .decode(raw)
++        .map_err(|_| WorklistError::BadRequest("游标无效".to_owned()))?;
++    let text =
++        String::from_utf8(decoded).map_err(|_| WorklistError::BadRequest("游标无效".to_owned()))?;
++    let (date, id) = text
++        .split_once('|')
++        .ok_or_else(|| WorklistError::BadRequest("游标无效".to_owned()))?;
++    let cursor_date = if date.is_empty() {
++        None
++    } else {
++        Some(
++            NaiveDate::parse_from_str(date, "%Y-%m-%d")
++                .map_err(|_| WorklistError::BadRequest("游标无效".to_owned()))?,
++        )
++    };
++    let cursor_id: i64 = id
++        .parse()
++        .map_err(|_| WorklistError::BadRequest("游标无效".to_owned()))?;
++    if cursor_id <= 0 {
++        return Err(WorklistError::BadRequest("游标无效".to_owned()));
++    }
++    Ok((cursor_date, cursor_id))
+ }
+ 
+ async fn patient_studies(
+@@ -132,3 +311,89 @@ impl IntoResponse for WorklistError {
+         (status, Json(serde_json::json!({ "error": message }))).into_response()
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn date_parsing_accepts_both_dicom_and_iso_formats() {
++        assert_eq!(
++            optional_date(Some("20240817")).unwrap(),
++            Some(NaiveDate::from_ymd_opt(2024, 8, 17).unwrap())
++        );
++        assert_eq!(
++            optional_date(Some("2024-08-17")).unwrap(),
++            Some(NaiveDate::from_ymd_opt(2024, 8, 17).unwrap())
++        );
++        assert_eq!(optional_date(None).unwrap(), None);
++        assert_eq!(optional_date(Some("")).unwrap(), None);
++        assert!(optional_date(Some("17-08-2024")).is_err());
++        assert!(optional_date(Some("2024081")).is_err());
++    }
++
++    #[test]
++    fn date_range_parses_both_orders_without_error() {
++        let params = PatientParams {
++            query: String::new(),
++            limit: None,
++            from_date: Some("2024-09-01".to_owned()),
++            to_date: Some("2024-08-01".to_owned()),
++            device_id: None,
++            modality: None,
++            report_status: None,
++            cursor: None,
++        };
++        assert!(optional_date(params.from_date.as_deref()).is_ok());
++        assert!(optional_date(params.to_date.as_deref()).is_ok());
++    }
++
++    #[test]
++    fn device_modality_and_status_validation() {
++        let device = Uuid::new_v4();
++        assert_eq!(
++            optional_device(Some(&device.to_string())).unwrap(),
++            Some(device)
++        );
++        assert_eq!(optional_device(None).unwrap(), None);
++        assert!(optional_device(Some("not-a-uuid")).is_err());
++
++        assert_eq!(
++            optional_modality(Some("ct")).unwrap(),
++            Some("CT".to_owned())
++        );
++        assert_eq!(
++            optional_modality(Some("MR")).unwrap(),
++            Some("MR".to_owned())
++        );
++        assert_eq!(optional_modality(None).unwrap(), None);
++        assert!(optional_modality(Some("c t")).is_err());
++
++        assert_eq!(
++            optional_report_status(Some("pending")).unwrap(),
++            Some("pending".to_owned())
++        );
++        assert_eq!(
++            optional_report_status(Some("positive")).unwrap(),
++            Some("positive".to_owned())
++        );
++        assert_eq!(optional_report_status(None).unwrap(), None);
++        assert!(optional_report_status(Some("bogus")).is_err());
++    }
++
++    #[test]
++    fn cursor_round_trips_and_rejects_garbage() {
++        let date = Some(NaiveDate::from_ymd_opt(2024, 8, 17).unwrap());
++        let raw = encode_cursor(date, 42);
++        assert_eq!(decode_cursor(&raw).unwrap(), (date, 42));
++
++        let raw_null = encode_cursor(None, 7);
++        assert_eq!(decode_cursor(&raw_null).unwrap(), (None, 7));
++
++        assert!(decode_cursor("!!not-base64!!").is_err());
++        assert!(decode_cursor(&URL_SAFE_NO_PAD.encode("nonsense")).is_err());
++        assert!(decode_cursor(&URL_SAFE_NO_PAD.encode("2024-08-17|0")).is_err());
++        assert!(decode_cursor(&URL_SAFE_NO_PAD.encode("2024-08-17|abc")).is_err());
++        assert!(decode_cursor(&URL_SAFE_NO_PAD.encode("2024-08-17")).is_err());
++    }
++}

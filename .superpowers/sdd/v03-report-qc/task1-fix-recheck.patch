@@ -1,0 +1,156 @@
+diff --git a/crates/pacsd/Cargo.toml b/crates/pacsd/Cargo.toml
+index 19b5e34..59bf765 100644
+--- a/crates/pacsd/Cargo.toml
++++ b/crates/pacsd/Cargo.toml
+@@ -32,6 +32,7 @@ rustls-pemfile.workspace = true
+ rcgen.workspace = true
+ uuid.workspace = true
+ sha2.workspace = true
++serde_json.workspace = true
+ 
+ [dev-dependencies]
+ pacs-core = { workspace = true, features = ["fixtures"] }
+diff --git a/crates/pacsd/src/store_handler.rs b/crates/pacsd/src/store_handler.rs
+index 8bbdc98..5c545d8 100644
+--- a/crates/pacsd/src/store_handler.rs
++++ b/crates/pacsd/src/store_handler.rs
+@@ -15,6 +15,7 @@
+ //! 第 2 步失败时盘上会留下一个孤儿文件。这是有意的取舍:宁可多一个孤儿文件
+ //! (定期核对可以清理),也不能少一份影像。
+ 
++use pacs_auth::audit::{Action as AuditAction, Entry as AuditEntry, Outcome as AuditOutcome};
+ use pacs_db::{
+     IngestPreflight, StorageRecord, ingest_instance, preflight_instance_for_institution,
+ };
+@@ -23,6 +24,7 @@ use pacs_dimse::{
+     StoreFailure, StoreHandler,
+ };
+ use pacs_store::{InstanceKey, Store};
++use serde_json::json;
+ use sha2::{Digest, Sha256};
+ use sqlx::PgPool;
+ 
+@@ -195,6 +197,28 @@ impl FindHandler for PacsStoreHandler {
+             );
+         }
+ 
++        // C-FIND 入审计（Phase 0 审计补链）：DIMSE 侧没有用户身份，
++        // 归因用 calling AE title（设计 §6.1：DIMSE 认证模型是 AE Title 白名单）。
++        // detail 口径与 QIDO 一致：条件摘要 + 匹配总数 + 通配标记。
++        // 写入失败不阻断查询（record 内部只记 error 日志）。
++        let result_count = results.identifiers.len();
++        pacs_auth::audit::record(
++            &self.pool,
++            AuditAction::QueryImages,
++            AuditOutcome::Success,
++            AuditEntry {
++                username: Some(request.calling_ae_title.to_owned()),
++                detail: Some(json!({
++                    "match": pacs_web::qido::query_summary(request.query),
++                    "result_count": result_count,
++                    "wildcard": pacs_web::qido::has_wildcard_key(request.query),
++                    "level": request.query.level.as_str(),
++                })),
++                ..Default::default()
++            },
++        )
++        .await;
++
+         Ok(FindResponse {
+             keys_unsupported: !results.unsupported_keys.is_empty(),
+             identifiers: results.identifiers,
+@@ -233,3 +257,94 @@ fn classify(error: &pacs_store::StoreError) -> StoreFailure {
+         StoreFailure::Processing(error.to_string())
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use std::collections::BTreeMap;
++    use std::sync::OnceLock;
++    use tokio::sync::Mutex;
++
++    use dicom::core::Tag;
++    use pacs_core::query::{MatchKey, Query, QueryLevel};
++    use serde_json::Value;
++    use sqlx::Postgres;
++    use sqlx::migrate::MigrateDatabase;
++
++    use super::*;
++
++    /// 建库/迁移串行化；连接池每个测试自建（PgPool 不能跨 tokio runtime 共享）。
++    static DB_SETUP: OnceLock<Mutex<()>> = OnceLock::new();
++
++    async fn pool() -> Option<PgPool> {
++        dotenvy::dotenv().ok();
++        let Ok(url) = std::env::var("PACS_TEST_DATABASE_URL") else {
++            assert!(
++                std::env::var_os("CI").is_none(),
++                "CI 必须设置 PACS_TEST_DATABASE_URL"
++            );
++            eprintln!("\n>>> 跳过 C-FIND 审计测试: 未设置 PACS_TEST_DATABASE_URL\n");
++            return None;
++        };
++        let slot = DB_SETUP.get_or_init(|| Mutex::new(()));
++        let _guard = slot.lock().await;
++        if !Postgres::database_exists(&url).await.unwrap_or(false) {
++            Postgres::create_database(&url)
++                .await
++                .expect("应能创建测试库");
++        }
++        let setup_pool = pacs_db::connect(&url).await.expect("应能连接测试库");
++        pacs_db::migrate(&setup_pool).await.expect("迁移应能应用");
++        drop(setup_pool);
++        drop(_guard);
++        pacs_db::connect(&url).await.ok()
++    }
++
++    /// DIMSE C-FIND 成功后必须写 QueryImages 审计：
++    /// username 用 calling AE title 归因（DIMSE 无用户身份），
++    /// detail 含条件摘要/匹配总数/通配标记（与 QIDO 口径一致）。
++    #[tokio::test]
++    async fn c_find_writes_query_images_audit_attributed_to_calling_ae() {
++        let Some(pool) = pool().await else { return };
++        let storage = tempfile::tempdir().unwrap();
++        let store = pacs_store::Store::open(storage.path()).await.unwrap();
++        let handler = PacsStoreHandler::new(store, pool.clone());
++
++        // 唯一键收窄到必然查不到（避免与测试库里的历史数据互相干扰），
++        // 但保留一个通配键 —— 通配标记仍然要为真。
++        let query = Query {
++            level: QueryLevel::Study,
++            keys: BTreeMap::from([
++                (
++                    Tag(0x0020, 0x000D),
++                    MatchKey::Single("1.2.826.0.1.3680043.9.9999.999999999".to_owned()),
++                ),
++                (Tag(0x0010, 0x0010), MatchKey::Wildcard("DOE*".to_owned())),
++            ]),
++        };
++        let request = FindRequest {
++            query: &query,
++            sop_class_uid: pacs_dimse::sop_class::STUDY_ROOT_FIND,
++            calling_ae_title: "AUDIT_TEST_SCU",
++        };
++        let response = handler.find(request).await.expect("查询应成功");
++        assert!(response.identifiers.is_empty(), "收窄的唯一键不应命中");
++
++        let rows: Vec<(Option<String>, Option<Value>)> = sqlx::query_as(
++            "SELECT username, detail FROM audit_log
++             WHERE action='query_images' AND username='AUDIT_TEST_SCU'
++             ORDER BY id DESC LIMIT 1",
++        )
++        .fetch_all(&pool)
++        .await
++        .unwrap();
++        assert_eq!(rows.len(), 1, "C-FIND 应写 query_images 审计");
++        let (username, detail) = &rows[0];
++        assert_eq!(username.as_deref(), Some("AUDIT_TEST_SCU"));
++        let detail = detail.as_ref().unwrap();
++        let summary = detail["match"].as_str().unwrap_or_default();
++        assert!(summary.contains("PatientName=DOE*"), "{summary}");
++        assert_eq!(detail["wildcard"], true, "{detail}");
++        assert!(detail["result_count"].is_number(), "{detail}");
++        assert_eq!(detail["level"], "STUDY", "{detail}");
++    }
++}
