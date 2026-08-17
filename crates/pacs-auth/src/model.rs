@@ -41,6 +41,29 @@ pub enum Permission {
     EditDicomTags,
     /// 查看 DICOM 修订历史。
     ViewDicomRevisions,
+    /// 审核报告（submit 之后的 review/start/review）。
+    ///
+    /// 默认矩阵不给任何角色，由 admin 通过 `user_permission_grants` 显式授予
+    /// （设计文档模块 B：谁能审由 admin 配置；admin 走 `Role::Admin => true` 天然拥有）。
+    ReviewReport,
+}
+
+impl Permission {
+    /// 权限位字符串。写进数据库 `user_permission_grants.permission` 白名单 CHECK，
+    /// 两边必须一致（测试对照）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ViewImages => "view_images",
+            Self::UploadImages => "upload_images",
+            Self::WriteReport => "write_report",
+            Self::ManageUsers => "manage_users",
+            Self::ViewAuditLog => "view_audit_log",
+            Self::DeleteImages => "delete_images",
+            Self::EditDicomTags => "edit_dicom_tags",
+            Self::ViewDicomRevisions => "view_dicom_revisions",
+            Self::ReviewReport => "review_report",
+        }
+    }
 }
 
 impl Role {
@@ -192,6 +215,7 @@ mod tests {
             Permission::DeleteImages,
             Permission::EditDicomTags,
             Permission::ViewDicomRevisions,
+            Permission::ReviewReport,
         ] {
             assert!(Role::Admin.can(permission));
         }
@@ -236,6 +260,26 @@ mod tests {
         assert!(Role::Technician.can(Permission::ViewDicomRevisions));
         assert!(Role::Radiologist.can(Permission::ViewDicomRevisions));
         assert!(!Role::Viewer.can(Permission::ViewDicomRevisions));
+    }
+
+    /// 审核权是「admin 显式授予」的用户级覆盖：默认矩阵不授给任何角色。
+    /// 与 0026 迁移 `user_permission_grants` 白名单、Permission::as_str 三方对照。
+    #[test]
+    fn review_permission_is_grant_only_and_matches_migration() {
+        let migration = include_str!("../../pacs-db/migrations/0026_report_review_workflow.sql");
+        assert_eq!(Permission::ReviewReport.as_str(), "review_report");
+        assert!(
+            migration.contains("'review_report'"),
+            "0026 迁移的 grants 白名单缺少 review_report"
+        );
+        // admin 天然拥有（Role::Admin => true）；其余角色默认都不给。
+        assert!(Role::Admin.can(Permission::ReviewReport));
+        for role in [Role::Radiologist, Role::Technician, Role::Viewer] {
+            assert!(
+                !role.can(Permission::ReviewReport),
+                "{role} 默认不应有审核权（须 admin 显式授予）"
+            );
+        }
     }
 
     #[test]

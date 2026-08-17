@@ -835,7 +835,7 @@ export interface DiagnosticReport {
   id: string;
   study_uid: string;
   author_id: number;
-  status: 'draft' | 'signed' | 'amending';
+  status: 'draft' | 'submitted' | 'under_review' | 'signed' | 'amending';
   findings: string;
   impression: string;
   recommendation: string | null;
@@ -843,6 +843,14 @@ export interface DiagnosticReport {
   access_incomplete: boolean;
   is_positive: boolean;
   template_payload: StructuredPayload | null;
+  /** 提交审核时间（draft → submitted）。 */
+  submitted_at: string | null;
+  /** 最近一次审核人 id（start_review 落定；approve/reject 后保留留痕）。 */
+  reviewer_id: number | null;
+  /** 审核完成时间（approve 落定）。 */
+  reviewed_at: string | null;
+  /** 最近一次退回意见（reject 写入；重新 submit 清空）。 */
+  review_comment: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -860,6 +868,23 @@ export interface ReportVersion {
   amendment_reason: string | null;
   signed_by: number;
   signed_at: string;
+  /** 审核人（approve 与版本快照同事务写入；直签为 null）。 */
+  reviewed_by: number | null;
+  reviewed_at: string | null;
+}
+
+/** 待审队列条目（审核人视图）。 */
+export interface ReviewQueueEntry {
+  report_id: string;
+  study_uid: string;
+  patient_id: string;
+  patient_name: string | null;
+  status: 'submitted' | 'under_review';
+  author_id: number;
+  author_name: string | null;
+  reviewer_id: number | null;
+  submitted_at: string | null;
+  review_comment: string | null;
 }
 
 export interface ClinicalWorkItem {

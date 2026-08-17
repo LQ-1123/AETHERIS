@@ -3,11 +3,13 @@ import {
   listDevices,
   listSeriesSources,
   listUserDeviceGrants,
+  listUserPermissionGrants,
   listUsers,
   registerDevice,
   replaceUserDeviceGrants,
   resolveSeriesSource,
   setDeviceStatus,
+  setUserPermissionGrant,
 } from './api';
 import type { AdminUser, DicomDevice, SeriesSourceEntry } from './types';
 
@@ -405,6 +407,28 @@ export class AdminConsole {
       info.append(title, meta);
       row.append(info);
 
+      // 审核权限开关（模块 B：admin 显式授予 review_report；默认不给任何角色）
+      const permBox = document.createElement('div');
+      permBox.className = 'admin-grant-box';
+      const permLabel = document.createElement('label');
+      permLabel.title = '授予后该用户可审核提交的报告（审核人≠作者）';
+      const permToggle = document.createElement('input');
+      permToggle.type = 'checkbox';
+      permToggle.disabled = true; // 查询到当前状态前先禁用
+      try {
+        const grants = await listUserPermissionGrants(user.id);
+        permToggle.checked = grants.includes('review_report');
+      } catch (error) {
+        this.showError(errorMessage(error));
+      }
+      permToggle.disabled = false;
+      permToggle.addEventListener('change', () => {
+        void this.toggleReviewPermission(user, permToggle);
+      });
+      permLabel.append(permToggle, document.createTextNode('审核权限'));
+      permBox.append(permLabel);
+      row.append(permBox);
+
       const grantBox = document.createElement('div');
       grantBox.className = 'admin-grant-box';
       if (activeDevices.length === 0) {
@@ -463,6 +487,26 @@ export class AdminConsole {
       await this.renderGrants();
     } catch (error) {
       this.showError(errorMessage(error));
+    }
+  }
+
+  /** 审核权限开关：授予/撤销 review_report（授予动作由后端写审计）。 */
+  private async toggleReviewPermission(user: AdminUser, toggle: HTMLInputElement): Promise<void> {
+    this.clearError();
+    const label = user.display_name || user.username;
+    const next = toggle.checked;
+    // 先回滚视觉状态，失败时恢复
+    toggle.disabled = true;
+    try {
+      await setUserPermissionGrant(user.id, 'review_report', next);
+      this.showSuccess(next
+        ? `已授予「${label}」审核权限。`
+        : `已撤销「${label}」的审核权限。`);
+    } catch (error) {
+      toggle.checked = !next;
+      this.showError(errorMessage(error));
+    } finally {
+      toggle.disabled = false;
     }
   }
 }

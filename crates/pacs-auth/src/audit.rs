@@ -49,6 +49,16 @@ pub enum Action {
     ReportDrafted,
     ReportSigned,
     ReportAmendmentStarted,
+    /// 报告提交审核（draft → submitted）。
+    ReportSubmitted,
+    /// 审核人开始审核（submitted → under_review）。
+    ReportReviewStarted,
+    /// 审核通过（under_review → signed）。
+    ReportApproved,
+    /// 审核退回（under_review → draft，附意见）。
+    ReportRejected,
+    /// 用户级权限授予/撤销（user_permission_grants）。
+    PermissionGrantChanged,
 }
 
 impl Action {
@@ -81,6 +91,11 @@ impl Action {
             Self::ReportDrafted => "report_drafted",
             Self::ReportSigned => "report_signed",
             Self::ReportAmendmentStarted => "report_amendment_started",
+            Self::ReportSubmitted => "report_submitted",
+            Self::ReportReviewStarted => "report_review_started",
+            Self::ReportApproved => "report_approved",
+            Self::ReportRejected => "report_rejected",
+            Self::PermissionGrantChanged => "permission_grant_changed",
         }
     }
 }
@@ -243,9 +258,48 @@ mod tests {
             Action::SegmentationDeleted,
             Action::SegmentationTagsUpdated,
             Action::SegmentationMaskUpdated,
+            Action::WorkItemClaimed,
+            Action::WorkItemAssigned,
+            Action::ReportDrafted,
+            Action::ReportSigned,
+            Action::ReportAmendmentStarted,
+            Action::ReportSubmitted,
+            Action::ReportReviewStarted,
+            Action::ReportApproved,
+            Action::ReportRejected,
+            Action::PermissionGrantChanged,
         ];
         let unique: std::collections::HashSet<_> = actions.iter().map(|a| a.as_str()).collect();
         assert_eq!(unique.len(), actions.len(), "动作名有重复,统计会串");
+    }
+
+    /// 审核事件动作写进 0026 迁移 `report_review_events.action` CHECK 白名单。
+    /// 事件表用短名（'submitted' 等，设计文档 §4.2），审计动作是长名
+    /// （'report_submitted' 等），两个命名空间各自一致即可。
+    #[test]
+    fn review_actions_match_the_events_constraint() {
+        let migration = include_str!("../../pacs-db/migrations/0026_report_review_workflow.sql");
+        // 事件表短名
+        for event in ["submitted", "review_started", "approved", "rejected"] {
+            assert!(
+                migration.contains(&format!("'{event}'")),
+                "0026 迁移的 events 白名单缺少 {event}"
+            );
+        }
+        // 审计动作长名与事件一一对应（多对多映射，防改名串位）
+        let pairs = [
+            (Action::ReportSubmitted, "submitted"),
+            (Action::ReportReviewStarted, "review_started"),
+            (Action::ReportApproved, "approved"),
+            (Action::ReportRejected, "rejected"),
+        ];
+        for (action, event) in pairs {
+            assert_eq!(
+                action.as_str(),
+                format!("report_{event}"),
+                "审计动作名应等于 report_<事件名>"
+            );
+        }
     }
 
     #[test]
