@@ -108,14 +108,12 @@ import { RouterPanel } from './router-panel';
 import { AdminConsole } from './admin-console';
 import { volumeCapabilityReason } from './volume-capability';
 import { MAX_SERIES_PANES, seriesGridLayout } from './viewport-layout';
-import { crossReferenceSegment } from './series-sync';
 import {
-  frameHasGeometry,
-  seriesGeometryFrame,
+  frameSyncActions,
+  localizerLineCandidates,
   syncEligibility,
-  syncFrameTargets,
-  windowEquals,
-  type SyncWindowLevel,
+  windowSyncActions,
+  type SyncPaneSnapshot,
 } from './sync-controller';
 import {
   normalizedModality,
@@ -1634,31 +1632,43 @@ export class App {
     }
   }
 
+  /** 把 pane 的同步相关状态投影成纯数据快照（供 sync-controller 决策）。 */
+  private paneSyncSnapshot(pane: SeriesPane): SyncPaneSnapshot {
+    const state = pane.state!;
+    return {
+      paneIndex: this.paneIndex(pane),
+      currentFrame: state.currentFrame,
+      frames: state.metadata.frames,
+      window: { center: state.windowCenter, width: state.windowWidth },
+      excludedReason: pane.syncExcludedReason,
+    };
+  }
+
   private async propagateFrameSync(source: SeriesPane): Promise<void> {
-    if (!this.syncScrollEnabled || this.syncPropagating || this.cinePlaying) return;
-    if (this.panes.filter((pane) => pane.state != null).length < 2) return;
     const sourceState = source.state;
     if (!sourceState) return;
-    const sourceFrame = sourceState.metadata.frames[sourceState.currentFrame];
-    if (!sourceFrame || !frameHasGeometry(sourceFrame)) return;
-    const members = this.panes
-      .filter((pane) => pane !== source && pane.state != null && !pane.syncExcludedReason)
-      .map((pane) => ({
-        paneIndex: this.paneIndex(pane),
-        frames: pane.state!.metadata.frames,
-      }));
-    const targets = syncFrameTargets(sourceFrame, members, new Set());
+    const actions = frameSyncActions(
+      sourceState.metadata.frames[sourceState.currentFrame] ?? null,
+      this.panes
+        .filter((pane) => pane !== source && pane.state != null)
+        .map((pane) => this.paneSyncSnapshot(pane)),
+      {
+        scrollEnabled: this.syncScrollEnabled,
+        propagating: this.syncPropagating,
+        cinePlaying: this.cinePlaying,
+      },
+    );
+    if (actions.length === 0) return;
     this.syncPropagating = true;
     try {
-      for (const target of targets) {
-        if (target.frameIndex == null) continue;
-        const pane = this.panes[target.paneIndex];
+      for (const action of actions) {
+        const pane = this.panes[action.paneIndex];
         const state = pane?.state;
-        if (!state || state.currentFrame === target.frameIndex) continue;
-        state.currentFrame = target.frameIndex;
+        if (!state) continue;
+        state.currentFrame = action.frameIndex;
         pane.draft = null;
         pane.selectedMeasurementId = null;
-        await this.loadFrameForPane(pane, target.frameIndex);
+        await this.loadFrameForPane(pane, action.frameIndex);
       }
       this.updateUi();
     } finally {
@@ -1667,22 +1677,27 @@ export class App {
   }
 
   private async propagateWindowSync(source: SeriesPane): Promise<void> {
-    if (!this.syncWindowEnabled || this.syncPropagating) return;
-    if (this.panes.filter((pane) => pane.state != null).length < 2) return;
     const sourceState = source.state;
     if (!sourceState) return;
-    const sourceWindow: SyncWindowLevel = {
-      center: sourceState.windowCenter,
-      width: sourceState.windowWidth,
-    };
+    const actions = windowSyncActions(
+      { center: sourceState.windowCenter, width: sourceState.windowWidth },
+      this.panes
+        .filter((pane) => pane !== source && pane.state != null)
+        .map((pane) => this.paneSyncSnapshot(pane)),
+      {
+        windowEnabled: this.syncWindowEnabled,
+        propagating: this.syncPropagating,
+      },
+    );
+    if (actions.length === 0) return;
     this.syncPropagating = true;
     try {
-      for (const pane of this.panes) {
-        if (pane === source || pane.state == null || pane.syncExcludedReason) continue;
-        const state = pane.state;
-        if (windowEquals(sourceWindow, { center: state.windowCenter, width: state.windowWidth })) continue;
-        state.windowCenter = sourceWindow.center;
-        state.windowWidth = sourceWindow.width;
+      for (const action of actions) {
+        const pane = this.panes[action.paneIndex];
+        const state = pane?.state;
+        if (!state) continue;
+        state.windowCenter = action.window.center;
+        state.windowWidth = action.window.width;
         await this.refreshLutForPane(pane);
       }
       this.updateUi();
@@ -6553,27 +6568,26 @@ export class App {
   /** 本窗格当前帧上应绘制的其他序列扫描定位线（屏幕坐标）。 */
   private crossReferenceLinesFor(pane: SeriesPane): CrossReferenceLine[] {
     const state = pane.state;
-    if (!state || !this.syncScrollEnabled) return [];
-    if (this.panes.filter((candidate) => candidate.state != null).length < 2) return [];
-    const targetFrame = state.metadata.frames[state.currentFrame];
-    if (!targetFrame || !frameHasGeometry(targetFrame)) return [];
-    const lines: CrossReferenceLine[] = [];
-    for (const other of this.panes) {
-      if (other === pane || other.state == null || other.syncExcludedReason) continue;
-      const referenceFrame = other.state.metadata.frames[other.state.currentFrame];
-      if (!referenceFrame) continue;
-      const segment = crossReferenceSegment(
-        seriesGeometryFrame(referenceFrame),
-        seriesGeometryFrame(targetFrame),
-      );
-      if (!segment) continue;
-      lines.push({
-        start: pane.renderer.toScreenFor(segment.start, targetFrame, state),
-        end: pane.renderer.toScreenFor(segment.end, targetFrame, state),
-        color: SYNC_LINE_COLORS[this.paneIndex(other) % SYNC_LINE_COLORS.length],
-      });
-    }
-    return lines;
+    if (!state) return [];
+    const targetFrame = state.metadata.frames[state.currentFrame] ?? null;
+    const specs = localizerLineCandidates(
+      targetFrame,
+      this.panes
+        .filter((candidate) => candidate !== pane && candidate.state != null && !candidate.syncExcludedReason)
+        .map((candidate) => ({
+          paneIndex: this.paneIndex(candidate),
+          frame: candidate.state!.metadata.frames[candidate.state!.currentFrame],
+        })),
+      { scrollEnabled: this.syncScrollEnabled },
+    );
+    if (specs.length === 0) return [];
+    // specs 非空 ⇒ 目标帧非空（localizerLineCandidates 契约：无目标帧/缺几何返回空）。
+    const frame = targetFrame!;
+    return specs.map((spec) => ({
+      start: pane.renderer.toScreenFor(spec.segment.start, frame, state),
+      end: pane.renderer.toScreenFor(spec.segment.end, frame, state),
+      color: SYNC_LINE_COLORS[spec.paneIndex % SYNC_LINE_COLORS.length],
+    }));
   }
 
   /** 刷新各窗格的同步参与状态与角标（几何缺失 / 手动退出）。 */
