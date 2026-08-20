@@ -6,6 +6,7 @@ use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 pub const REPORT_WINDOW_LABEL: &str = "report";
+pub const QC_WINDOW_LABEL: &str = "study-qc";
 
 /// 主窗 ↔ 报告窗共享的上下文快照（当前检查/序列 + 患者 + 当前用户）。
 #[derive(Default)]
@@ -62,4 +63,25 @@ pub async fn get_report_context(
     state: State<'_, ReportWindowState>,
 ) -> Result<Option<Value>, String> {
     Ok(state.context.lock().unwrap().clone())
+}
+
+/// 技师质控使用独立工作台窗口，避免把业务流程继续堆入 Viewer 工具区。
+#[tauri::command]
+pub async fn open_qc_window(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window(QC_WINDOW_LABEL) {
+        let _ = window.set_focus();
+        return Ok(());
+    }
+    WebviewWindowBuilder::new(
+        &app,
+        QC_WINDOW_LABEL,
+        WebviewUrl::App("index.html?mode=qc".into()),
+    )
+    .title("影像质控工作台")
+    .inner_size(1180.0, 760.0)
+    .min_inner_size(900.0, 560.0)
+    .resizable(true)
+    .build()
+    .map_err(|error| error.to_string())?;
+    Ok(())
 }

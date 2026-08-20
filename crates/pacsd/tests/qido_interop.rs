@@ -171,13 +171,19 @@ struct HttpResponse {
 
 fn request(http_port: u16, path: &str, token: Option<&str>) -> HttpResponse {
     let url = format!("https://127.0.0.1:{http_port}{path}");
+    let body_dir = tempfile::tempdir().expect("应能创建临时目录保存响应体");
+    let body_path = body_dir.path().join("response.body");
+    let body_path_str = body_path
+        .to_str()
+        .expect("响应体路径应为 UTF-8")
+        .to_string();
     let mut args: Vec<String> = vec![
         "-k".into(), // 自签证书
         "-s".into(),
         "-D".into(),
         "-".into(), // 响应头写到 stdout
         "-o".into(),
-        "/dev/stderr".into(), // 响应体单独走 stderr,方便分开取
+        body_path_str, // 响应体写到临时文件，避免 /dev/stderr 在某些平台无法可靠捕获
         "-w".into(),
         "%{http_code}".into(),
         url,
@@ -192,7 +198,8 @@ fn request(http_port: u16, path: &str, token: Option<&str>) -> HttpResponse {
         .output()
         .expect("应能执行 curl");
     let headers_and_code = String::from_utf8_lossy(&output.stdout).to_string();
-    let body = String::from_utf8_lossy(&output.stderr).to_string();
+    let body = std::fs::read_to_string(&body_path)
+        .unwrap_or_else(|_| String::from_utf8_lossy(&output.stderr).to_string());
 
     // -w 的输出追加在最后,取末尾三位数字
     let status = headers_and_code
@@ -353,6 +360,15 @@ async fn qido_wado_and_worklist_enforce_institution_scope() {
             .fetch_one(&pool)
             .await
             .unwrap();
+    // 新入库会自动创建 institution 绑定的 QC 记录；该测试通过直接改表模拟跨机构，
+    // 需要先移除这条 QC 链，否则复合外键会阻止 Study 迁到另一个机构。
+    sqlx::query(
+        "DELETE FROM study_qc WHERE study_fk = (SELECT id FROM studies WHERE study_instance_uid = $1)",
+    )
+    .bind(&study)
+    .execute(&pool)
+    .await
+    .unwrap();
     sqlx::query("UPDATE patients SET institution_id = $1 WHERE patient_id = $2")
         .bind(institution_id)
         .bind(&patient_id)

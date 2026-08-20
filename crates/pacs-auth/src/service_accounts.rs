@@ -507,8 +507,21 @@ fn clinical_openapi_paths() -> serde_json::Map<String, serde_json::Value> {
         "/api/v1/reports/{report_id}/review/approve": {
             "post": {"summary": "Approve and issue a report, optionally with reviewer corrections", "security": [{"userAccessToken": []}], "responses": {"204": {"description": "Approved and issued"}, "400": {"description": "Modified content missing"}}}
         },
+        "/api/v1/reports/{report_id}/review/return": {
+            "post": {"summary": "Return a claimed report to its author with a required reason", "security": [{"userAccessToken": []}], "responses": {"204": {"description": "Returned to author"}, "409": {"description": "Stale revision or report not claimed by caller"}, "422": {"description": "Return reason missing"}}}
+        },
         "/api/v1/reports/{report_id}/review-events": {
             "get": {"summary": "List the report review audit trail", "security": [{"userAccessToken": []}], "responses": {"200": {"description": "Review event list"}}}
+        },
+        "/api/v1/study-qc": {
+            "get": {"summary": "List the institution Study QC queue", "security": [{"userAccessToken": []}], "responses": {"200": {"description": "Study QC queue"}, "403": {"description": "Abnormal Study permission required"}}}
+        },
+        "/api/v1/studies/{study_uid}/qc": {
+            "get": {"summary": "Get one Study QC state", "security": [{"userAccessToken": []}], "responses": {"200": {"description": "Study QC state"}}},
+            "put": {"summary": "Transition one Study QC state with optimistic revision", "security": [{"userAccessToken": []}], "responses": {"200": {"description": "Updated Study QC state"}, "409": {"description": "Stale revision or illegal transition"}, "422": {"description": "Invalid status or missing abnormal detail"}}}
+        },
+        "/api/v1/studies/{study_uid}/qc/events": {
+            "get": {"summary": "List append-only Study QC events", "security": [{"userAccessToken": []}], "responses": {"200": {"description": "Study QC event list"}}}
         }
     }) else {
         unreachable!()

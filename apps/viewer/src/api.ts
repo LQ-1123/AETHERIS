@@ -50,6 +50,7 @@ import type {
   SharedAnnotationRecord,
   StructuredPayload,
   StudySummary,
+  StudyQcQueueRow,
   TagRuleInput,
   TransformJob,
   TransformPreviewResponse,
@@ -331,6 +332,32 @@ export async function listReports(studyUid: string): Promise<DiagnosticReport[]>
   return invoke<DiagnosticReport[]>('list_reports', { studyUid });
 }
 
+export async function listStudyQc(
+  status: string | null,
+  limit = 50,
+  offset = 0,
+): Promise<StudyQcQueueRow[]> {
+  const invoke = await getInvoke();
+  return invoke<StudyQcQueueRow[]>('list_study_qc', { status, limit, offset });
+}
+
+export async function updateStudyQc(
+  studyUid: string,
+  revision: number,
+  status: string,
+  errorType: string | null,
+  comment: string | null,
+): Promise<StudyQcQueueRow> {
+  const invoke = await getInvoke();
+  return invoke<StudyQcQueueRow>('update_study_qc', {
+    studyUid,
+    revision,
+    status,
+    errorType,
+    comment,
+  });
+}
+
 export async function createReport(
   studyUid: string,
   seriesUids: string[],
@@ -401,6 +428,11 @@ export async function approveReport(
     recommendation: content?.recommendation ?? null,
     reviewComment,
   });
+}
+
+export async function returnReport(reportId: string, revision: number, reason: string): Promise<void> {
+  const invoke = await getInvoke();
+  await invoke('return_report', { reportId, revision, reason });
 }
 
 export async function listReportReviewEvents(reportId: string): Promise<ReportReviewEvent[]> {
@@ -522,6 +554,11 @@ export interface ReportWindowContext {
 export async function openReportWindow(context: ReportWindowContext): Promise<void> {
   const invoke = await getInvoke();
   await invoke('open_report_window', { context });
+}
+
+export async function openQcWindow(): Promise<void> {
+  const invoke = await getInvoke();
+  await invoke('open_qc_window');
 }
 
 export async function updateReportContext(context: ReportWindowContext): Promise<void> {

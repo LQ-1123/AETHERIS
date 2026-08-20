@@ -10,6 +10,7 @@ import {
   listReportReviewEvents,
   listReportVersions,
   listStudySeries,
+  returnReport,
   startReportReview,
   submitReport,
   updateReportDraft,
@@ -30,6 +31,7 @@ const STATUS_LABEL: Record<string, { text: string; status: string }> = {
   locked: { text: '已锁定', status: 'locked' },
   submitted: { text: '待审核', status: 'submitted' },
   under_review: { text: '审核中', status: 'under_review' },
+  returned: { text: '已退回', status: 'returned' },
   signed: { text: '已签发', status: 'signed' },
 };
 
@@ -62,6 +64,7 @@ export class ReportWindow {
     el<HTMLButtonElement>('rw-review-start').addEventListener('click', () => void this.startReview());
     el<HTMLButtonElement>('rw-approve').addEventListener('click', () => void this.approve(false));
     el<HTMLButtonElement>('rw-modify').addEventListener('click', () => void this.modifyOrApprove());
+    el<HTMLButtonElement>('rw-return').addEventListener('click', () => void this.returnToAuthor());
     el<HTMLButtonElement>('rw-amend').addEventListener('click', () => void this.amend());
     el<HTMLButtonElement>('rw-create').addEventListener('click', () => void this.create());
     el<HTMLButtonElement>('rw-template-btn').addEventListener('click', () => this.openTemplates());
@@ -191,6 +194,7 @@ export class ReportWindow {
       if (report.status === 'signed') key = 'signed';
       else if (report.status === 'submitted') key = 'submitted';
       else if (report.status === 'under_review') key = 'under_review';
+      else if (report.status === 'returned') key = 'returned';
       else if (report.author_id === this.context?.user.id) key = 'writing';
       else key = 'locked';
     }
@@ -219,6 +223,11 @@ export class ReportWindow {
         : canStart
           ? '报告已提交，可开始审核'
           : '当前账号未授予审核权限，请管理员在账号管理中勾选“可审核报告”';
+    } else if (report?.status === 'returned') {
+      workItemRow.hidden = false;
+      el('rw-workitem-text').textContent = sameAuthor
+        ? `审核退回，请修改后重新提交。原因：${report.review_comment ?? '未记录'}`
+        : `报告已退回作者修改。原因：${report.review_comment ?? '未记录'}`;
     } else if (report?.status === 'submitted' || report?.status === 'under_review') {
       workItemRow.hidden = false;
       el('rw-workitem-text').textContent = report.status === 'submitted'
@@ -243,12 +252,13 @@ export class ReportWindow {
     el<HTMLButtonElement>('rw-submit').hidden = true;
     el<HTMLButtonElement>('rw-approve').hidden = true;
     el<HTMLButtonElement>('rw-modify').hidden = true;
+    el<HTMLButtonElement>('rw-return').hidden = true;
     el('rw-review-comment-row').hidden = true;
   }
 
   private renderDocument(report: DiagnosticReport): void {
     // 草稿即锁：只有作者本人能编辑 draft/amending。
-    const isAuthorDraft = (report.status === 'draft' || report.status === 'amending')
+    const isAuthorDraft = (report.status === 'draft' || report.status === 'returned' || report.status === 'amending')
       && report.author_id === this.context?.user.id;
     const isAssignedReviewer = report.status === 'under_review'
       && report.reviewer_id === this.context?.user.id && report.can_review;
@@ -267,6 +277,7 @@ export class ReportWindow {
     modify.hidden = !isAssignedReviewer;
     modify.textContent = this.reviewEditing ? '确认修改并签发' : '修改后签发';
     el('rw-review-comment-row').hidden = !isAssignedReviewer;
+    el<HTMLButtonElement>('rw-return').hidden = !isAssignedReviewer;
     if (!isAssignedReviewer) el<HTMLTextAreaElement>('rw-review-comment').value = report.review_comment ?? '';
     el<HTMLButtonElement>('rw-save').disabled = true;
   }
@@ -326,7 +337,7 @@ export class ReportWindow {
     } else {
       const actionText: Record<string, string> = {
         submitted: '提交送审', review_started: '开始审核', reviewer_modified: '审核人修改',
-        approved: '审核通过并签发', rejected: '退回',
+        approved: '审核通过并签发', rejected: '历史退回', returned: '退回作者修改',
       };
       for (const event of this.reviewEvents) {
         const item = document.createElement('div');
@@ -385,7 +396,7 @@ export class ReportWindow {
 
   private async save(): Promise<void> {
     const report = this.report;
-    if (!report || (report.status !== 'draft' && report.status !== 'amending')) return;
+    if (!report || !['draft', 'returned', 'amending'].includes(report.status)) return;
     const { findings, impression, isPositive } = this.collect();
     if (!htmlToText(findings) || !htmlToText(impression)) {
       this.showError('影像所见和意见不能为空');
@@ -409,7 +420,7 @@ export class ReportWindow {
   private async submit(): Promise<void> {
     await this.save();
     const report = this.report;
-    if (!report || (report.status !== 'draft' && report.status !== 'amending')) return;
+    if (!report || !['draft', 'returned', 'amending'].includes(report.status)) return;
     if (!window.confirm('确认提交送审？提交后在审核完成前报告为只读。')) return;
     try {
       await submitReport(report.id, report.revision);
@@ -440,6 +451,26 @@ export class ReportWindow {
       return;
     }
     await this.approve(true);
+  }
+
+  private async returnToAuthor(): Promise<void> {
+    const report = this.report;
+    if (!report || report.status !== 'under_review') return;
+    const textarea = el<HTMLTextAreaElement>('rw-review-comment');
+    const reason = textarea.value.trim();
+    if (!reason) {
+      this.showError('退回原因不能为空，请先填写审核意见');
+      textarea.focus();
+      return;
+    }
+    if (!window.confirm('确认退回原作者修改？作者修改后必须重新提交审核。')) return;
+    try {
+      await returnReport(report.id, report.revision, reason);
+      await this.refresh();
+    } catch (error) {
+      this.showError(errorMessage(error));
+      await this.refresh();
+    }
   }
 
   private async approve(modified: boolean): Promise<void> {

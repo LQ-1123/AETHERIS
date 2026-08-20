@@ -193,6 +193,63 @@ pub async fn select_transform_sources(
     Ok(sources)
 }
 
+/// Check that the current database user may edit every Series expanded for a transform.
+///
+/// Transform targets expand to a whole Study UID graph, so checking only the requested leaf is
+/// insufficient. Administrators retain institution-wide maintenance access; technicians must
+/// still be active and hold a grant for every trusted, active source device.
+pub async fn can_edit_transform_sources(
+    pool: &PgPool,
+    institution_id: i64,
+    user_id: i64,
+    series_ids: &[i64],
+) -> Result<bool, DbError> {
+    if series_ids.is_empty() {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        r#"
+        WITH requested AS (
+            SELECT DISTINCT unnest($3::bigint[]) AS series_fk
+        ), actor AS (
+            SELECT role FROM users
+            WHERE id = $2 AND institution_id = $1 AND is_active
+              AND role IN ('admin', 'technician')
+        )
+        SELECT EXISTS (
+            SELECT 1 FROM actor u
+            WHERE NOT EXISTS (
+                SELECT 1 FROM requested r
+                LEFT JOIN series se ON se.id = r.series_fk
+                LEFT JOIN studies st ON st.id = se.study_fk
+                WHERE st.id IS NULL OR st.institution_id <> $1
+            )
+              AND (
+                u.role = 'admin'
+                OR NOT EXISTS (
+                    SELECT 1 FROM requested r
+                    JOIN series se ON se.id = r.series_fk
+                    LEFT JOIN dicom_devices d
+                      ON d.id = se.source_device_fk AND d.status = 'active'
+                     AND d.institution_id = $1
+                    WHERE se.source_status <> 'trusted'
+                       OR d.id IS NULL
+                       OR NOT EXISTS (
+                           SELECT 1 FROM user_device_grants g
+                           WHERE g.user_fk = $2 AND g.device_fk = d.id
+                       )
+                )
+              )
+        )
+        "#,
+    )
+    .bind(institution_id)
+    .bind(user_id)
+    .bind(series_ids)
+    .fetch_one(pool)
+    .await?)
+}
+
 /// Return every historical UID belonging to the selected logical instances. This lets a new
 /// revision repair references which still point at an older revision of the same Study graph.
 pub async fn list_uid_aliases(
@@ -368,6 +425,44 @@ pub async fn queue_preview_job(
           AND j.status = 'previewed'
           AND j.confirmation_hash = $4
           AND j.confirmation_expires_at > now()
+          AND EXISTS (
+              SELECT 1 FROM users u
+              WHERE u.id = $3 AND u.institution_id = j.institution_id AND u.is_active
+                AND u.role IN ('admin', 'technician')
+                AND EXISTS (
+                    SELECT 1 FROM dicom_transform_items present
+                    WHERE present.job_fk = j.id
+                )
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM dicom_transform_items access_item
+                    LEFT JOIN instances access_i ON access_i.id = access_item.instance_fk
+                    LEFT JOIN series access_se ON access_se.id = access_i.series_fk
+                    LEFT JOIN studies access_st ON access_st.id = access_se.study_fk
+                    LEFT JOIN dicom_devices access_d
+                      ON access_d.id = access_se.source_device_fk
+                     AND access_d.status = 'active'
+                     AND access_d.institution_id = j.institution_id
+                    WHERE access_item.job_fk = j.id
+                      AND (
+                        access_i.id IS NULL
+                        OR access_st.id IS NULL
+                        OR access_st.institution_id <> j.institution_id
+                        OR (
+                          u.role <> 'admin'
+                          AND (
+                            access_se.source_status <> 'trusted'
+                            OR access_d.id IS NULL
+                            OR NOT EXISTS (
+                                SELECT 1 FROM user_device_grants access_g
+                                WHERE access_g.user_fk = u.id
+                                  AND access_g.device_fk = access_d.id
+                            )
+                          )
+                        )
+                      )
+                )
+          )
           AND NOT EXISTS (
               SELECT 1
               FROM dicom_transform_items item
@@ -384,7 +479,7 @@ pub async fn queue_preview_job(
     .await?;
     if result.rows_affected() != 1 {
         return Err(DbError::Conflict(
-            "预览已过期、确认 token 无效或基础修订已变化，请重新预览".to_owned(),
+            "预览已过期、权限已变化、确认 token 无效或基础修订已变化，请重新预览".to_owned(),
         ));
     }
     sqlx::query(
@@ -475,14 +570,42 @@ const JOB_COLUMNS: &str = r#"
 pub async fn get_job(
     pool: &PgPool,
     institution_id: i64,
+    user_id: i64,
     job_id: Uuid,
 ) -> Result<JobRecord, DbError> {
     let sql = format!(
-        "SELECT {JOB_COLUMNS} FROM dicom_transform_jobs WHERE id = $1 AND institution_id = $2"
+        r#"SELECT {JOB_COLUMNS} FROM dicom_transform_jobs j
+           WHERE j.id = $1 AND j.institution_id = $2
+             AND EXISTS (
+               SELECT 1 FROM users u
+               WHERE u.id = $3 AND u.institution_id = j.institution_id AND u.is_active
+                 AND u.role IN ('admin', 'technician')
+                 AND EXISTS (
+                   SELECT 1 FROM dicom_transform_items present WHERE present.job_fk = j.id
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM dicom_transform_items item
+                   LEFT JOIN instances i ON i.id = item.instance_fk
+                   LEFT JOIN series se ON se.id = i.series_fk
+                   LEFT JOIN studies st ON st.id = se.study_fk
+                   LEFT JOIN dicom_devices d
+                     ON d.id = se.source_device_fk
+                    AND d.status = 'active'
+                    AND d.institution_id = j.institution_id
+                   WHERE item.job_fk = j.id
+                     AND (i.id IS NULL OR st.id IS NULL OR st.institution_id <> j.institution_id
+                       OR (u.role <> 'admin' AND (se.source_status <> 'trusted' OR d.id IS NULL
+                         OR NOT EXISTS (
+                           SELECT 1 FROM user_device_grants g
+                           WHERE g.user_fk = u.id AND g.device_fk = d.id
+                         ))))
+                 )
+             )"#
     );
     let row = sqlx::query_as::<_, JobRow>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(job_id)
         .bind(institution_id)
+        .bind(user_id)
         .fetch_optional(pool)
         .await?
         .ok_or(DbError::NotFound)?;
@@ -492,14 +615,42 @@ pub async fn get_job(
 pub async fn list_jobs(
     pool: &PgPool,
     institution_id: i64,
+    user_id: i64,
     limit: i64,
 ) -> Result<Vec<JobRecord>, DbError> {
     let sql = format!(
-        "SELECT {JOB_COLUMNS} FROM dicom_transform_jobs
-         WHERE institution_id = $1 ORDER BY created_at DESC LIMIT $2"
+        r#"SELECT {JOB_COLUMNS} FROM dicom_transform_jobs j
+         WHERE j.institution_id = $1
+           AND EXISTS (
+             SELECT 1 FROM users u
+             WHERE u.id = $2 AND u.institution_id = j.institution_id AND u.is_active
+               AND u.role IN ('admin', 'technician')
+               AND EXISTS (
+                 SELECT 1 FROM dicom_transform_items present WHERE present.job_fk = j.id
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM dicom_transform_items item
+                 LEFT JOIN instances i ON i.id = item.instance_fk
+                 LEFT JOIN series se ON se.id = i.series_fk
+                 LEFT JOIN studies st ON st.id = se.study_fk
+                 LEFT JOIN dicom_devices d
+                   ON d.id = se.source_device_fk
+                  AND d.status = 'active'
+                  AND d.institution_id = j.institution_id
+                 WHERE item.job_fk = j.id
+                   AND (i.id IS NULL OR st.id IS NULL OR st.institution_id <> j.institution_id
+                     OR (u.role <> 'admin' AND (se.source_status <> 'trusted' OR d.id IS NULL
+                       OR NOT EXISTS (
+                         SELECT 1 FROM user_device_grants g
+                         WHERE g.user_fk = u.id AND g.device_fk = d.id
+                       ))))
+               )
+           )
+         ORDER BY j.created_at DESC LIMIT $3"#
     );
     sqlx::query_as::<_, JobRow>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(institution_id)
+        .bind(user_id)
         .bind(limit.clamp(1, 200))
         .fetch_all(pool)
         .await?
@@ -963,6 +1114,7 @@ pub struct RevisionRecord {
 pub async fn list_revisions(
     pool: &PgPool,
     institution_id: i64,
+    user_id: i64,
     logical_instance_id: Uuid,
 ) -> Result<Vec<RevisionRecord>, DbError> {
     let rows = sqlx::query_as::<_, RevisionRecord>(
@@ -981,11 +1133,42 @@ pub async fn list_revisions(
         JOIN patients p ON st.patient_fk = p.id
         WHERE v.logical_instance_id = $1
           AND p.institution_id = $2 AND st.institution_id = $2
+          AND EXISTS (
+              SELECT 1 FROM users u
+              WHERE u.id = $3 AND u.institution_id = $2 AND u.is_active
+                AND u.role IN ('admin', 'radiologist', 'technician')
+                AND (
+                  u.role = 'admin'
+                  OR (
+                    se.source_status = 'trusted'
+                    AND EXISTS (
+                      SELECT 1 FROM dicom_devices d
+                      JOIN user_device_grants g
+                        ON g.device_fk = d.id AND g.user_fk = u.id
+                      WHERE d.id = se.source_device_fk AND d.status = 'active'
+                        AND d.institution_id = st.institution_id
+                    )
+                    AND (
+                      NOT EXISTS (
+                        SELECT 1 FROM study_qc q
+                        WHERE q.institution_id = st.institution_id AND q.study_fk = st.id
+                          AND q.status IN ('qc_failed','waiting_resend','needs_manual_review')
+                      )
+                      OR u.role = 'technician'
+                      OR (u.role = 'radiologist' AND EXISTS (
+                        SELECT 1 FROM user_permission_grants pg
+                        WHERE pg.user_fk = u.id AND pg.permission = 'view_abnormal_studies'
+                      ))
+                    )
+                  )
+                )
+          )
         ORDER BY v.version_number DESC
         "#,
     )
     .bind(logical_instance_id)
     .bind(institution_id)
+    .bind(user_id)
     .fetch_all(pool)
     .await?;
     if rows.is_empty() {
@@ -997,6 +1180,7 @@ pub async fn list_revisions(
 pub async fn logical_instance_id_for_current_sop(
     pool: &PgPool,
     institution_id: i64,
+    user_id: i64,
     sop_instance_uid: &str,
 ) -> Result<Uuid, DbError> {
     sqlx::query_scalar(
@@ -1009,10 +1193,41 @@ pub async fn logical_instance_id_for_current_sop(
         JOIN patients p ON p.id = st.patient_fk
         WHERE v.sop_instance_uid = $1
           AND p.institution_id = $2 AND st.institution_id = $2
+          AND EXISTS (
+              SELECT 1 FROM users u
+              WHERE u.id = $3 AND u.institution_id = $2 AND u.is_active
+                AND u.role IN ('admin', 'radiologist', 'technician')
+                AND (
+                  u.role = 'admin'
+                  OR (
+                    se.source_status = 'trusted'
+                    AND EXISTS (
+                      SELECT 1 FROM dicom_devices d
+                      JOIN user_device_grants g
+                        ON g.device_fk = d.id AND g.user_fk = u.id
+                      WHERE d.id = se.source_device_fk AND d.status = 'active'
+                        AND d.institution_id = st.institution_id
+                    )
+                    AND (
+                      NOT EXISTS (
+                        SELECT 1 FROM study_qc q
+                        WHERE q.institution_id = st.institution_id AND q.study_fk = st.id
+                          AND q.status IN ('qc_failed','waiting_resend','needs_manual_review')
+                      )
+                      OR u.role = 'technician'
+                      OR (u.role = 'radiologist' AND EXISTS (
+                        SELECT 1 FROM user_permission_grants pg
+                        WHERE pg.user_fk = u.id AND pg.permission = 'view_abnormal_studies'
+                      ))
+                    )
+                  )
+                )
+          )
         "#,
     )
     .bind(sop_instance_uid)
     .bind(institution_id)
+    .bind(user_id)
     .fetch_optional(pool)
     .await?
     .ok_or(DbError::NotFound)

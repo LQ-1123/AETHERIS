@@ -88,8 +88,8 @@ async fn radiologist_token(pool: &PgPool, secret: &[u8], prefix: &str) -> (Strin
     (token, user_id)
 }
 
-/// 只建 patient + study，返回 study_fk（供直接 SQL 插入 draft 报告用）。
-async fn insert_study(pool: &PgPool, prefix: &str) -> i64 {
+/// 建立带可信来源序列和设备范围的 Study，供直接 SQL 插入 draft 报告用。
+async fn insert_study(pool: &PgPool, prefix: &str, user_id: i64) -> (i64, i64) {
     let suffix = Uuid::new_v4();
     let patient_id: i64 = sqlx::query_scalar(
         "INSERT INTO patients (institution_id, patient_id) VALUES (1, $1) RETURNING id",
@@ -99,7 +99,7 @@ async fn insert_study(pool: &PgPool, prefix: &str) -> i64 {
     .await
     .unwrap();
     let study_uid = format!("1.2.826.0.1.3680043.9.7450.{suffix}");
-    sqlx::query_scalar(
+    let study_id: i64 = sqlx::query_scalar(
         "INSERT INTO studies (institution_id, patient_fk, study_instance_uid)
          VALUES (1, $1, $2) RETURNING id",
     )
@@ -107,7 +107,55 @@ async fn insert_study(pool: &PgPool, prefix: &str) -> i64 {
     .bind(&study_uid)
     .fetch_one(pool)
     .await
-    .unwrap()
+    .unwrap();
+    let device_id = Uuid::new_v4();
+    let ae_title = format!(
+        "{}{}AE",
+        prefix.to_uppercase(),
+        &suffix.simple().to_string()[..8]
+    );
+    let bytes = suffix.as_bytes();
+    let source_ip = format!("10.{}.{}.{}", bytes[0], bytes[1], bytes[2]);
+    sqlx::query(
+        r#"INSERT INTO dicom_devices
+           (id,institution_id,name,calling_ae_title,source_ip,status,approved_by,approved_at)
+           VALUES($1,1,$2,$3,$5,'active',$4,now())"#,
+    )
+    .bind(device_id)
+    .bind(format!("{prefix}-device"))
+    .bind(ae_title)
+    .bind(user_id)
+    .bind(source_ip)
+    .execute(pool)
+    .await
+    .unwrap();
+    let series_id: i64 = sqlx::query_scalar(
+        "INSERT INTO series (study_fk,series_instance_uid,source_device_fk,source_status)
+         VALUES ($1,$2,$3,'trusted') RETURNING id",
+    )
+    .bind(study_id)
+    .bind(format!("{study_uid}.1"))
+    .bind(device_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"INSERT INTO instances
+           (series_fk,sop_instance_uid,transfer_syntax_uid,storage_path,file_size,file_sha256,logical_instance_id)
+           VALUES($1,$2,'1.2.840.10008.1.2.1','/test/report-workspace.dcm',1,'\x00',gen_random_uuid())"#,
+    )
+    .bind(series_id)
+    .bind(format!("{study_uid}.1.1"))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO user_device_grants(user_fk,device_fk,granted_by) VALUES($1,$2,$1)")
+        .bind(user_id)
+        .bind(device_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    (study_id, series_id)
 }
 
 /// 完整链路：注册设备 → 批准 → 授权医生 → SQL 建 patient/study/series/instance →
@@ -470,7 +518,7 @@ async fn structured_draft_requires_payload_unless_cleared() {
     let app = pacs_web::clinical_routes(pacs_web::WebState::new(pool.clone()), auth);
     let bearer = format!("Bearer {token}");
 
-    let study_id = insert_study(&pool, "clear").await;
+    let (study_id, series_id) = insert_study(&pool, "clear", user_id).await;
     let report_id = Uuid::new_v4();
     sqlx::query(
         r#"INSERT INTO diagnostic_reports
@@ -483,6 +531,12 @@ async fn structured_draft_requires_payload_unless_cleared() {
     .execute(&pool)
     .await
     .unwrap();
+    sqlx::query("INSERT INTO diagnostic_report_series(report_fk,series_fk) VALUES($1,$2)")
+        .bind(report_id)
+        .bind(series_id)
+        .execute(&pool)
+        .await
+        .unwrap();
 
     // 不带 payload、不带 clear → 422（I2 仍生效）
     let denied = app
@@ -555,7 +609,7 @@ async fn clear_flag_only_affects_payload_not_text() {
     let app = pacs_web::clinical_routes(pacs_web::WebState::new(pool.clone()), auth);
     let bearer = format!("Bearer {token}");
 
-    let study_id = insert_study(&pool, "clear2").await;
+    let (study_id, series_id) = insert_study(&pool, "clear2", user_id).await;
     let report_id = Uuid::new_v4();
     sqlx::query(
         r#"INSERT INTO diagnostic_reports
@@ -568,6 +622,12 @@ async fn clear_flag_only_affects_payload_not_text() {
     .execute(&pool)
     .await
     .unwrap();
+    sqlx::query("INSERT INTO diagnostic_report_series(report_fk,series_fk) VALUES($1,$2)")
+        .bind(report_id)
+        .bind(series_id)
+        .execute(&pool)
+        .await
+        .unwrap();
 
     let updated = app
         .clone()
@@ -861,6 +921,47 @@ async fn review_workflow_requires_grant_and_snapshots_reviewer_changes() {
     .execute(&pool)
     .await
     .unwrap();
+    let device_id = Uuid::new_v4();
+    sqlx::query(
+        r#"INSERT INTO dicom_devices
+           (id,institution_id,name,calling_ae_title,source_ip,status,approved_by,approved_at)
+           VALUES($1,$2,'审核测试设备',$3,'127.0.0.1','active',$4,now())"#,
+    )
+    .bind(device_id)
+    .bind(institution_id)
+    .bind("REVIEWTEST")
+    .bind(admin_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let series_id: i64 = sqlx::query_scalar(
+        r#"INSERT INTO series
+           (study_fk,series_instance_uid,source_device_fk,source_status)
+           VALUES($1,$2,$3,'trusted') RETURNING id"#,
+    )
+    .bind(study_id)
+    .bind(format!("{study_uid}.1"))
+    .bind(device_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO diagnostic_report_series(report_fk,series_fk) VALUES($1,$2)")
+        .bind(report_id)
+        .bind(series_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for user_id in [author_id, reviewer_id] {
+        sqlx::query(
+            "INSERT INTO user_device_grants(user_fk,device_fk,granted_by) VALUES($1,$2,$3)",
+        )
+        .bind(user_id)
+        .bind(device_id)
+        .bind(admin_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
 
     let auth = Arc::new(AuthService::new(pool.clone(), secret).unwrap());
     let app = pacs_web::clinical_routes(pacs_web::WebState::new(pool.clone()), auth);

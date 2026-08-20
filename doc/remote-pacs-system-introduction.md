@@ -4,9 +4,9 @@
 >
 > 研究对象：`remote_pacs` 当前工作区源码
 >
-> 基线日期：2026-08-09
+> 基线日期：2026-08-20
 >
-> 系统版本：0.1.0
+> 系统版本：0.5.0 Phase 1
 >
 > 说明：本文严格区分“已实现能力”和“后续规划”，文中功能均以当前代码、数据库迁移 `0001`—`0020`、服务端 API 和 Viewer 实现为依据。
 
@@ -755,7 +755,7 @@ cargo run --release -p pacsd --example bench_ingest -- 200 8 512
 
 参数分别表示实例数、并发数和像素边长。基准必须使用 Release 构建，因为 Debug 下 DICOM 解析性能与生产行为差异显著。Viewer 性能主要通过有界缓存、二进制帧协议、预取、请求版本和 MPR 资源上限控制；当前仓库没有给出跨硬件统一的临床帧率指标，因此本文不虚构固定吞吐量或延迟结论。
 
-本次 v0.4.0 验收中，Viewer 的 15 个 Vitest 测试文件、78 项测试全部通过，`npm run build` 生产构建通过；Rust 侧已实际执行 `cargo fmt --all -- --check`、`cargo check --workspace`、严格 Clippy 和全 Workspace 测试，并覆盖真实 PostgreSQL 集成测试。DCMTK 互操作验收也已实际执行 `echoscu`、`storescu`、`findscu`、`movescu`、`getscu` 和 `storescp`，包括双实例 C-MOVE、Pending/Success 计数、未知目的 AE 拒绝及 C-GET Storage 角色反转。构建产物中的体渲染模块压缩前约 530 KiB，触发 Vite 的 500 KiB Chunk 提示但不导致构建失败；后续可通过按模式动态加载或手工分包降低首次加载成本。
+v0.5.0 Phase 1 在上述基线之上新增 Study 级 QC、异常查看权限和报告退回作者修改。当前工作区已实际通过 `cargo fmt --all -- --check`、`cargo check --workspace`、严格 Clippy、全 Workspace 测试、Viewer 15 个 Vitest 文件/78 项测试、生产构建、Tauri Rust 检查和 `git diff --check`；PostgreSQL 集成测试覆盖 QC 自动创建/重开、来源设备校验、revision 并发和报告退回竞争。质控独立窗口的 Playwright 视觉验收脚本输出到 `temp/qc-acceptance/`，并检查桌面与 640px 窄视口无页面横向溢出。真实医院、厂商设备、安装包、备份恢复和法规验证不由仓库测试代替。
 
 ---
 

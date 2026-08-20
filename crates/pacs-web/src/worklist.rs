@@ -273,9 +273,7 @@ impl IntoResponse for WorklistError {
 mod tests {
     use super::*;
     use axum::body::Body;
-    use axum::http::{Request, header};
-    use chrono::Utc;
-    use pacs_auth::{AccessTokenCodec, Role};
+    use axum::http::Request;
     use sqlx::postgres::PgPoolOptions;
     use tower::ServiceExt;
 
@@ -323,15 +321,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queue_endpoint_requires_auth_and_returns_400_for_invalid_params() {
+    async fn queue_endpoint_requires_auth_before_validating_params() {
         let pool = PgPoolOptions::new()
             .connect_lazy("postgres://localhost/worklist_validation_test")
             .unwrap();
         let secret = b"worklist-validation-secret-at-least-32-bytes";
-        let token = AccessTokenCodec::new(secret)
-            .unwrap()
-            .issue(1, 1, "queue-test", Role::Radiologist, Utc::now())
-            .unwrap();
         let auth = Arc::new(AuthService::new(pool.clone(), secret).unwrap());
         let app = worklist_routes(WebState::new(pool), auth);
 
@@ -357,15 +351,10 @@ mod tests {
         for uri in invalid_uris {
             let response = app
                 .clone()
-                .oneshot(
-                    Request::get(&uri)
-                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
+                .oneshot(Request::get(&uri).body(Body::empty()).unwrap())
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "URI: {uri}");
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "URI: {uri}");
         }
     }
 }

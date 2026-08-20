@@ -58,6 +58,7 @@ import {
   upsertSegmentationMasks,
   localStackInfo,
   openReportWindow,
+  openQcWindow,
   updateReportContext,
   type ReportWindowContext,
 } from './api';
@@ -3958,6 +3959,9 @@ export class App {
       if (this.examRequestPage.isOpen()) this.examRequestPage.close();
       this.queuePage.open();
     });
+    requiredElement<HTMLButtonElement>('qc-btn').addEventListener('click', () => {
+      void openQcWindow();
+    });
     requiredElement<HTMLButtonElement>('refresh-worklist').addEventListener('click', () => {
       void this.refreshPatientContext();
     });
@@ -7048,6 +7052,7 @@ export class App {
     requiredElement<HTMLButtonElement>('admin-console-btn').hidden = this.remoteUser?.role !== 'admin';
     const canManageExamRequests = this.canManageExamRequests();
     requiredElement<HTMLButtonElement>('exam-request-btn').hidden = !canManageExamRequests;
+    requiredElement<HTMLButtonElement>('qc-btn').hidden = !matchesQcRole(this.remoteUser?.role);
     if (!canManageExamRequests && this.examRequestPage.isOpen()) this.examRequestPage.close();
     if (this.remoteUser?.role !== 'admin') this.adminConsole.close();
     const workspaceHasSeries = this.panes.some((pane) => pane.state != null);
@@ -7964,7 +7969,11 @@ function mprSeriesScore(entry: RemoteSeriesSummary): number {
 }
 
 function isMaskTool(tool: ToolMode | null | undefined): tool is MaskTool {
-  return tool === 'mask_brush' || tool === 'mask_eraser';
+    return tool === 'mask_brush' || tool === 'mask_eraser';
+}
+
+function matchesQcRole(role: string | null | undefined): boolean {
+  return role === 'admin' || role === 'technician';
 }
 
 function localSegmentationSegment(): SegmentationSegment {

@@ -19,6 +19,7 @@ pub mod find;
 pub mod ingest;
 mod jobs;
 mod lifecycle;
+mod qc;
 pub mod retrieve;
 mod router;
 mod segmentations;
@@ -62,6 +63,10 @@ pub use lifecycle::{
     record_purge_error, record_study_access, reject_purge_request, release_legal_hold,
     switch_study_storage_tier, update_lifecycle_policy,
 };
+pub use qc::{
+    StudyQcEvent, StudyQcQueueRow, get_study_qc, is_abnormal_qc_status, is_known_qc_status,
+    list_study_qc_events, list_study_qc_queue, set_study_qc,
+};
 pub use retrieve::{
     RetrievalInstance, StoredInstance, find_instance, find_instance_for_institution,
     list_series_instances, list_study_retrieval_instances,
@@ -93,9 +98,9 @@ pub use transfers::{
 pub use transformations::{
     ActivatedVersion, JobRecord, NewPreviewJob, RevisionRecord, RunnableJob, TargetType,
     TransformMode, TransformSource, TransformTarget, UidAlias, VersionSource,
-    activate_clinical_job, claim_job, create_preview_job, get_job, get_version_source, job_sources,
-    list_jobs, list_revisions, list_runnable_jobs, list_uid_aliases,
-    logical_instance_id_for_current_sop, mark_job_failed, queue_preview_job,
+    activate_clinical_job, can_edit_transform_sources, claim_job, create_preview_job, get_job,
+    get_version_source, job_sources, list_jobs, list_revisions, list_runnable_jobs,
+    list_uid_aliases, logical_instance_id_for_current_sop, mark_job_failed, queue_preview_job,
     recover_interrupted_jobs, select_transform_sources, update_job_progress,
 };
 pub use window_presets::{
@@ -151,14 +156,15 @@ pub use annotations::{
 pub use clinical::{
     ApproveDevice, ClinicalWorkItem, DiagnosticReport, DicomDevice, ReportReviewEvent,
     ReportTemplate, ReportVersion, SeriesSourceEntry, approve_device, approve_report,
-    assign_work_item, begin_report_amendment, can_access_series, can_access_study, claim_study,
-    claim_work_item, configure_retrieval_source, create_report, institution_today,
-    is_authorized_dimse_peer, list_clinical_work, list_devices, list_report_review_events,
-    list_report_templates, list_report_versions, list_reports, list_retrieval_sources,
-    list_series_sources, move_destination_by_ae, observe_device, record_dimse_origin,
-    register_device, release_study, release_work_item, replace_user_device_grants,
-    resolve_series_source, retrieval_source, set_device_status, sign_report, start_report_review,
-    study_work_items, submit_report, update_report_draft, user_device_grants, work_item_for_series,
+    assign_work_item, begin_report_amendment, can_access_report, can_access_series,
+    can_access_study, can_diagnose_report, can_diagnose_study, claim_study, claim_work_item,
+    configure_retrieval_source, create_report, institution_today, is_authorized_dimse_peer,
+    list_clinical_work, list_devices, list_report_review_events, list_report_templates,
+    list_report_versions, list_reports, list_retrieval_sources, list_series_sources,
+    move_destination_by_ae, observe_device, record_dimse_origin, register_device, release_study,
+    release_work_item, replace_user_device_grants, resolve_series_source, retrieval_source,
+    return_report, set_device_status, sign_report, start_report_review, study_work_items,
+    submit_report, update_report_draft, user_device_grants, work_item_for_series,
 };
 pub use exam_requests::{
     ExamRequest, ExamRequestInput, ExamRequestStudyCandidate, ExistingStudyExamRequestInput,

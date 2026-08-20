@@ -54,8 +54,10 @@ pub enum Action {
     ExamRequestUpdated,
     ExamRequestBound,
     ReportDrafted,
+    ReportReturned,
     ReportSigned,
     ReportAmendmentStarted,
+    StudyQcChanged,
 }
 
 impl Action {
@@ -93,8 +95,10 @@ impl Action {
             Self::ExamRequestUpdated => "exam_request_updated",
             Self::ExamRequestBound => "exam_request_bound",
             Self::ReportDrafted => "report_drafted",
+            Self::ReportReturned => "report_returned",
             Self::ReportSigned => "report_signed",
             Self::ReportAmendmentStarted => "report_amendment_started",
+            Self::StudyQcChanged => "study_qc_changed",
         }
     }
 }
@@ -258,6 +262,11 @@ mod tests {
             Action::SegmentationTagsUpdated,
             Action::SegmentationMaskUpdated,
             Action::InstitutionSettingsChanged,
+            Action::ReportDrafted,
+            Action::ReportReturned,
+            Action::ReportSigned,
+            Action::ReportAmendmentStarted,
+            Action::StudyQcChanged,
         ];
         let unique: std::collections::HashSet<_> = actions.iter().map(|a| a.as_str()).collect();
         assert_eq!(unique.len(), actions.len(), "动作名有重复,统计会串");

@@ -7,11 +7,10 @@
 //! 很难看出来(少一行,不是多一行)。挂在路由层上则相反:新路由默认继承保护,
 //! 想要放行必须显式挂到另一棵子树上。
 //!
-//! # 只验签,不查库
+//! # 验签后核对当前账号
 //!
-//! access token 是 JWT,15 分钟有效期,验签不需要数据库。这条热路径上每请求
-//! 一次查库会成为瓶颈,而 15 分钟的吊销延迟已经由短 TTL 兜住(见 [`crate::token`])。
-//! 需要完整 [`User`](crate::User) 的 handler 自己调 [`AuthService::load_user`]。
+//! access token 是短期 JWT，但医疗系统的账号停用和角色降级必须立即生效。中间件
+//! 因此在验签后加载当前账号，拒绝停用账号、跨机构令牌和角色已变化的旧令牌。
 
 use std::sync::Arc;
 
@@ -75,6 +74,24 @@ pub async fn require(
             return unauthorized("令牌无效或已过期");
         }
     };
+
+    match auth.load_user(&claims).await {
+        Ok(user)
+            if user.is_active
+                && user.institution_id == claims.institution_id
+                && user.role.as_str() == claims.role => {}
+        Ok(_) => {
+            tracing::info!(
+                user_id = claims.sub,
+                "账号状态或角色已变化，拒绝旧 access token"
+            );
+            return unauthorized("令牌无效或已过期");
+        }
+        Err(error) => {
+            tracing::warn!(%error, user_id = claims.sub, "加载 access token 对应账号失败");
+            return unauthorized("令牌无效或已过期");
+        }
+    }
 
     let Some(identity) = Identity::from_claims(&claims) else {
         // 角色字段无法识别:令牌是我们自己签的,出现这种情况说明角色枚举

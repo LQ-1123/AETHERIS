@@ -758,9 +758,18 @@ export class AdminConsole {
       review.checked = permissions.includes('review_report');
       review.disabled = !['admin', 'radiologist'].includes(user.role);
       reviewLabel.append(review, document.createTextNode('可审核报告'));
-      const save = actionButton('保存', () => void this.saveAccount(user, display.value, selectedRole.value, review.checked));
+      const abnormalLabel = document.createElement('label');
+      abnormalLabel.className = 'admin-review-permission';
+      const abnormal = document.createElement('input');
+      abnormal.type = 'checkbox';
+      abnormal.checked = permissions.includes('view_abnormal_studies');
+      abnormal.disabled = !['admin', 'radiologist', 'technician'].includes(user.role);
+      abnormalLabel.append(abnormal, document.createTextNode('可查看异常 Study'));
+      const save = actionButton('保存', () => void this.saveAccount(
+        user, display.value, selectedRole.value, review.checked, abnormal.checked,
+      ));
       const toggle = actionButton(user.is_active ? '停用' : '启用', () => void this.toggleAccount(user));
-      controls.append(display, selectedRole, reviewLabel, save, toggle);
+      controls.append(display, selectedRole, reviewLabel, abnormalLabel, save, toggle);
       row.append(info, controls);
       list.append(row);
     }
@@ -796,12 +805,16 @@ export class AdminConsole {
     displayName: string,
     role: string,
     reviewReport: boolean,
+    viewAbnormalStudies: boolean,
   ): Promise<void> {
     try {
       await updateUser(user.id, { displayName: displayName.trim() || null, role });
       const canReview = ['admin', 'radiologist'].includes(role) && reviewReport;
-      await replaceUserPermissions(user.id, canReview ? ['review_report'] : []);
-      this.showSuccess(`已保存 ${user.username} 的角色与审核权限。`);
+      const canViewAbnormal = ['admin', 'radiologist', 'technician'].includes(role) && viewAbnormalStudies;
+      const permissions = [canReview ? 'review_report' : null, canViewAbnormal ? 'view_abnormal_studies' : null]
+        .filter((value): value is string => value != null);
+      await replaceUserPermissions(user.id, permissions);
+      this.showSuccess(`已保存 ${user.username} 的角色与临床权限。`);
       this.users = await listUsers();
       await this.renderAccounts();
     } catch (error) { this.showError(errorMessage(error)); }

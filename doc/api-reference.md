@@ -199,7 +199,7 @@ API Key 只在创建时完整返回一次，应立即存入密钥管理系统。
 
 ## 6. 检查申请、医生工作列表与报告
 
-Base URL 为 `/api/v1`。申请单由 `technician` 或 `admin` 创建、编辑和绑定；`radiologist` 只读，且按 Study 查询时仍受设备授权限制。领取、释放和写报告要求 `radiologist`；报告必须由作者提交，再由具备 `ReviewReport` 权限且不是作者本人的审核人签发。
+Base URL 为 `/api/v1`。申请单由 `technician` 或 `admin` 创建、编辑和绑定；`radiologist` 只读，且按 Study 查询时仍受设备授权限制。领取、释放和写报告要求 `radiologist`；报告必须由作者提交，再由具备 `review_report` 显式权限、拥有对应设备范围且不是作者本人的审核人签发。
 
 ### 6.1 检查申请单
 
@@ -268,7 +268,29 @@ Base URL 为 `/api/v1`。申请单由 `technician` 或 `admin` 创建、编辑�
 
 领取是排他的。两位医生提交相同旧 `revision` 时只有一位成功，另一位收到冲突响应。建议医生端进入病人后先领取，并在离开未完成任务时释放。
 
-### 6.3 报告
+### 6.3 Study 影像质控
+
+| 方法与路径 | 请求/查询 | 说明 |
+| --- | --- | --- |
+| `GET /study-qc` | `status`, `limit`, `offset` 可选 | 技师/管理员质控队列；无记录的兼容状态显示为 `received` |
+| `GET /studies/{study_uid}/qc` | — | 获取当前质控状态和 `revision` |
+| `PUT /studies/{study_uid}/qc` | `revision`, `status`, `error_type`, `comment` | 技师或管理员执行质控状态转移 |
+| `GET /studies/{study_uid}/qc/events` | — | 获取不可变质控事件轨迹 |
+
+第一阶段兼容策略是：历史或尚无 `study_qc` 行的 Study 继续进入普通队列；`qc_pending` 和 `qc_passed` 也不拦截；只有 `qc_failed`、`waiting_resend`、`needs_manual_review` 明确异常状态退出普通医生队列。医生即使获得 `view_abnormal_studies` 也只有异常影像查看权，不获得领取、创建报告或签发权限。
+
+异常状态必须同时提供 `error_type` 与 `comment`。所有写操作使用 `revision` 乐观锁，非法状态跳转或过期版本返回 `409`。
+
+```json
+{
+  "revision": 1,
+  "status": "qc_failed",
+  "error_type": "missing_series",
+  "comment": "缺少薄层序列，已联系设备补传"
+}
+```
+
+### 6.4 报告
 
 | 方法与路径 | 请求/查询 | 说明 |
 | --- | --- | --- |
@@ -278,6 +300,7 @@ Base URL 为 `/api/v1`。申请单由 `technician` 或 `admin` 创建、编辑�
 | `POST /reports/{report_id}/submit` | `revision` | 作者提交审核 |
 | `POST /reports/{report_id}/review/start` | `revision` | 非作者审核人领取审核 |
 | `POST /reports/{report_id}/review/approve` | `revision`, `modified`, `content`, `review_comment` | 审核通过并签发；可记录审核人修正 |
+| `POST /reports/{report_id}/review/return` | `revision`, `reason` | 当前审核人退回原作者修改；原因必填 |
 | `GET /reports/{report_id}/review-events` | — | 查询审核事件轨迹 |
 | `POST /reports/{report_id}/sign` | `revision` | 旧客户端兼容端点，固定拒绝作者直签 |
 | `POST /reports/{report_id}/amendments` | `reason` | 对已签发报告发起修订 |
@@ -303,7 +326,7 @@ Base URL 为 `/api/v1`。申请单由 `technician` 或 `admin` 创建、编辑�
 }
 ```
 
-标准状态流为 `draft → submitted → under_review → signed`。作者只能保存草稿和提交审核，不能审核自己的报告；审核人可不修改直接签发，也可提交完整的修正后正文并签发。签发后正文不应直接覆盖；需先以 `{"reason":"补充临床信息后修订"}` 发起 amendment，再保存新版本。第三方系统应保留版本关系，而不是只缓存最新文本。
+标准状态流为 `draft → submitted → under_review → signed`，或 `under_review → returned → submitted`。作者只能保存草稿和提交审核，不能审核自己的报告；审核人可不修改直接签发、提交完整修正后签发，或填写原因退回作者。`returned` 期间仅原作者可编辑，工作项不能释放或转派，作者修改后必须重新送审，旧 `/sign` 端点不能绕过审核。签发后正文不应直接覆盖；需先以 `{"reason":"补充临床信息后修订"}` 发起 amendment，再保存新版本。第三方系统应保留版本关系，而不是只缓存最新文本。
 
 ## 7. Viewer 数据 API
 

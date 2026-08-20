@@ -89,6 +89,9 @@
         <button id="exam-request-btn" class="icon-button" type="button" title="检查申请单" aria-label="打开检查申请单" hidden>
           <i data-lucide="list-checks"></i>
         </button>
+        <button id="qc-btn" class="icon-button" type="button" title="影像质控工作台" aria-label="打开影像质控工作台" hidden>
+          <i data-lucide="shield-check"></i>
+        </button>
         <button id="open-btn" class="command-button" type="button" title="打开本地 DICOM 文件，仅用于阅片且不会上传服务器">
           <i data-lucide="folder-open"></i>
           <span>本地打开</span>
@@ -1166,6 +1169,7 @@
         <button id="rw-submit" class="command-button" type="button" hidden>提交审核</button>
         <button id="rw-approve" class="command-button" type="button" hidden>无需修改，直接签发</button>
         <button id="rw-modify" class="command-button" type="button" hidden>修改后签发</button>
+        <button id="rw-return" class="command-button" type="button" hidden>退回作者修改</button>
         <button id="rw-amend" class="command-button" type="button" hidden>修订</button>
         <button id="rw-versions-btn" class="icon-button" type="button" title="修改记录" aria-label="修改记录"><i data-lucide="history"></i></button>
       </footer>
@@ -1176,6 +1180,29 @@
         </div>
         <div id="rw-drawer-body" class="rw-drawer-body"></div>
       </aside>
+    </div>
+
+    <div id="qc-window-root" class="qc-window" hidden>
+      <header class="qc-window-header">
+        <div><h1>影像质控工作台</h1><p>技师处理来源、完整性和补传异常；质控页面独立于 Viewer。</p></div>
+        <div class="qc-window-actions">
+          <select id="qc-filter" aria-label="质控状态">
+            <option value="">全部</option><option value="received">已接收</option>
+            <option value="qc_pending">待质控</option><option value="qc_failed">质控失败</option>
+            <option value="waiting_resend">等待补传</option><option value="needs_manual_review">需人工处理</option>
+            <option value="qc_passed">质控通过</option>
+          </select>
+          <button id="qc-refresh" class="command-button" type="button">刷新</button>
+          <button id="qc-close" class="command-button" type="button">关闭</button>
+        </div>
+      </header>
+      <div id="qc-status" class="qc-status" aria-live="polite"></div>
+      <div class="qc-table-wrap">
+        <table class="qc-table">
+          <thead><tr><th>患者</th><th>Study UID</th><th>模态</th><th>序列/实例</th><th>状态</th><th>异常与备注</th><th>处理人</th><th>操作</th></tr></thead>
+          <tbody id="qc-body"></tbody>
+        </table>
+      </div>
     </div>
 
     <script type="module" src="/src/main.ts"></script>

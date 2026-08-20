@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://github.com/LQ-1123/AETHERIS/releases">Download</a>
   ·
-  <a href="doc/releases/v0.3.0.md">Release notes</a>
+  <a href="doc/releases/v0.5.0.md">Release notes</a>
   ·
   <a href="doc/api-reference.md">API reference</a>
   ·
@@ -21,7 +21,7 @@
 
 <p align="center">
 
-![Release](https://img.shields.io/badge/Release-v0.3.0-58b8c7)
+![Release](https://img.shields.io/badge/Release-v0.5.0-58b8c7)
 ![Rust](https://img.shields.io/badge/Rust-1.97%2B-e7e9eb?logo=rust&logoColor=white)
 ![Tauri](https://img.shields.io/badge/Tauri-2-58b8c7?logo=tauri&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-14%2B-336791?logo=postgresql&logoColor=white)
@@ -43,20 +43,20 @@
 | --- | --- |
 | **PACS core** | DIMSE and DICOMweb ingestion, metadata indexing, durable object storage, authentication, audit, routing, lifecycle jobs, and clinical APIs |
 | **Desktop viewer** | Patient worklist, local DICOM open, 2D reading, multi-series layouts, GPU oblique MPR, MIP/MinIP, volume rendering, measurement, annotation, masks, and local AI segmentation |
-| **Clinical workspace** | Exam requests, study matching, separate report windows, draft submission, independent review, immutable signed versions, account administration, and workload reporting |
+| **Clinical workspace** | Exam requests, study matching, separate QC and report windows, draft submission, returned-report review, immutable signed versions, account administration, and workload reporting |
 
 The platform keeps the Viewer focused on imaging while workflow state and permissions remain server-owned, auditable, and institution-scoped.
 
-## Release v0.3.0
+## Release v0.5.0 Phase 1
 
-v0.3.0 connects the worklist, exam request, image review, reporting, independent review, account administration, and workload reporting into a complete desktop workflow.
+v0.5.0 Phase 1 adds Study-level image QC and returned-report review on top of the v0.4.x baseline. Source, migrations, APIs, permissions, engineering checks, and the desktop QC-window acceptance are synchronized; macOS/Windows packages still require platform-pipeline generation and installation verification.
 
-| Platform | Package | SHA-256 |
+| Deliverable | Status |
 | --- | --- | --- |
-| macOS Apple Silicon | [AETHERIS_0.3.0_aarch64.dmg](https://github.com/LQ-1123/AETHERIS/releases/download/v0.3.0/AETHERIS_0.3.0_aarch64.dmg) | `f454761759d07acca4bccaf9d0a1af447425a9edaaebbf12c98719d8782dfa78` |
-| Windows 10/11 x64 | [AETHERIS-Setup-0.3.0-x64.exe](https://github.com/LQ-1123/AETHERIS/releases/download/v0.3.0/AETHERIS-Setup-0.3.0-x64.exe) | `a926a5c479071f6b9d41722fa3a9c6915047e3b733ce98e86e198df4b614ea67` |
+| Source, migrations, APIs, permissions, and engineering checks | Complete; see [v0.5.0 release notes](doc/releases/v0.5.0.md) |
+| macOS/Windows packages, signatures, and SHA-256 | Pending platform-pipeline generation and installation verification |
 
-Both desktop packages include the Viewer, `pacsd`, and a local PostgreSQL runtime. See the [v0.3.0 release notes](doc/releases/v0.3.0.md) for the complete change and validation record.
+Phase 1 must still run alongside the hospital core PACS; it is not a replacement or the sole formal diagnostic system.
 
 ## Clinical workflow
 
@@ -123,6 +123,8 @@ The native Viewer supports local files and remote PACS studies with a shared rea
 Reports open in a separate desktop window so image interaction stays uninterrupted. A report is attached to one study and includes structured findings, impression, recommendation, positive-result marking, templates, linked request information, and a complete review timeline.
 
 When institution review is enabled, the author can **Save draft** or **Submit for review**. A user with `review_report` permission can start review and either sign the submitted report unchanged or modify it before signing. The system preserves author identity, reviewer identity, review comments, audit events, and immutable signed-version snapshots; authors cannot review their own reports.
+
+Reviewers can return a report to its author with a required reason. Only the original author can edit a returned report, and it must be resubmitted; the legacy author-sign endpoint cannot bypass review. Image QC lives in a separate technician window, and explicit abnormal Study visibility never grants claim, report-writing, or signing authority.
 
 <table>
   <tr>
@@ -266,7 +268,7 @@ The Windows all-in-one installer is built with the manually triggered [Build Win
 
 ## Engineering validation
 
-The repository CI runs formatting, linting, unit/integration tests, PostgreSQL-backed database tests, and DCMTK interoperability traffic. The v0.3.0 release also records the desktop frontend suite and package-integrity checks.
+The repository CI runs formatting, linting, unit/integration tests, PostgreSQL-backed database tests, and DCMTK interoperability traffic. The v0.5.0 Phase 1 release notes also record the Viewer frontend suite, Tauri checks, and QC-window visual acceptance; package integrity still requires the platform release pipelines.
 
 ```bash
 cargo fmt --all -- --check
@@ -281,7 +283,7 @@ npm test
 
 ## Documentation
 
-- [v0.3.0 release notes](doc/releases/v0.3.0.md)
+- [v0.5.0 release notes](doc/releases/v0.5.0.md)
 - [Clinical and administrative API reference](doc/api-reference.md)
 - [System introduction and engineering design](doc/remote-pacs-system-introduction.md)
 - [Implemented function summary](doc/system-function-summary.md)

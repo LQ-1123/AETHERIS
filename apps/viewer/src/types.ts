@@ -832,7 +832,7 @@ export interface DiagnosticReport {
   author_name: string;
   reviewer_id: number | null;
   reviewer_name: string | null;
-  status: 'draft' | 'submitted' | 'under_review' | 'signed' | 'amending';
+  status: 'draft' | 'submitted' | 'under_review' | 'returned' | 'signed' | 'amending';
   findings: string;
   impression: string;
   recommendation: string | null;
@@ -846,6 +846,43 @@ export interface DiagnosticReport {
   reviewer_modified: boolean;
   review_required: boolean;
   can_review: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export type StudyQcStatus =
+  | 'received'
+  | 'qc_pending'
+  | 'qc_passed'
+  | 'qc_failed'
+  | 'waiting_resend'
+  | 'needs_manual_review';
+
+export interface StudyQcQueueRow {
+  qc_id: string | null;
+  study_uid: string;
+  patient_id: string;
+  issuer_of_patient_id: string | null;
+  patient_name: string | null;
+  study_date: string | null;
+  study_time: string | null;
+  accession_number: string | null;
+  description: string | null;
+  modalities: string[];
+  source_devices: string[];
+  source_statuses: string[];
+  series_count: number;
+  instance_count: number;
+  first_received_at: string | null;
+  last_received_at: string | null;
+  has_exam_request: boolean;
+  status: StudyQcStatus;
+  error_type: string | null;
+  comment: string | null;
+  checked_by: number | null;
+  checked_by_name: string | null;
+  checked_at: string | null;
+  revision: number;
   created_at: string;
   updated_at: string;
 }
@@ -872,7 +909,7 @@ export interface ReportReviewEvent {
   report_id: string;
   actor_id: number;
   actor_name: string;
-  action: 'submitted' | 'review_started' | 'reviewer_modified' | 'approved' | 'rejected';
+  action: 'submitted' | 'review_started' | 'reviewer_modified' | 'approved' | 'rejected' | 'returned';
   comment: string | null;
   created_at: string;
 }

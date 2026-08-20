@@ -82,12 +82,19 @@ pub fn routes(state: WebState, auth: Arc<AuthService>) -> Router {
             "/studies/{study_uid}/clinical-context",
             get(clinical_context),
         )
+        .route("/study-qc", get(study_qc_queue))
+        .route(
+            "/studies/{study_uid}/qc",
+            get(study_qc).put(update_study_qc),
+        )
+        .route("/studies/{study_uid}/qc/events", get(study_qc_events))
         .route("/reports", get(list_reports).post(create_report))
         .route("/reports/{report_id}/draft", put(update_draft))
         .route("/reports/{report_id}/sign", post(sign_report))
         .route("/reports/{report_id}/submit", post(submit_report))
         .route("/reports/{report_id}/review/start", post(review_start))
         .route("/reports/{report_id}/review/approve", post(approve_report))
+        .route("/reports/{report_id}/review/return", post(return_report))
         .route(
             "/reports/{report_id}/review-events",
             get(report_review_events),
@@ -120,6 +127,7 @@ async fn roles() -> Json<Vec<RoleInfo>> {
         (Permission::EditDicomTags, "edit_dicom_tags"),
         (Permission::ViewDicomRevisions, "view_dicom_revisions"),
         (Permission::ReviewReport, "review_report"),
+        (Permission::ViewAbnormalStudies, "view_abnormal_studies"),
     ];
     Json(
         Role::ALL
@@ -174,11 +182,12 @@ async fn replace_user_permissions(
     Path(user_id): Path<i64>,
     Json(req): Json<PermissionGrantsRequest>,
 ) -> Result<Json<Vec<String>>, ApiError> {
-    if req
-        .permissions
-        .iter()
-        .any(|permission| permission != Permission::ReviewReport.as_str())
-    {
+    if req.permissions.iter().any(|permission| {
+        !matches!(
+            permission.as_str(),
+            "review_report" | "view_abnormal_studies"
+        )
+    }) {
         return Err(ApiError::bad("unknown_permission", "包含不支持的权限位"));
     }
     let user = pacs_auth::repository::find_by_id(&state.pool, user_id)
@@ -190,11 +199,25 @@ async fn replace_user_permissions(
         .permissions
         .iter()
         .any(|permission| permission == "review_report")
-        && !matches!(user.role, Role::Admin | Role::Radiologist)
+        && user.role != Role::Radiologist
     {
         return Err(ApiError::bad(
             "role_cannot_review",
-            "仅管理员或放射科医师可获得报告审核权限",
+            "仅放射科医师可获得报告审核权限",
+        ));
+    }
+    if req
+        .permissions
+        .iter()
+        .any(|permission| permission == "view_abnormal_studies")
+        && !matches!(
+            user.role,
+            Role::Admin | Role::Radiologist | Role::Technician
+        )
+    {
+        return Err(ApiError::bad(
+            "role_cannot_view_abnormal_studies",
+            "仅管理员、放射科医师或技师可获得异常 Study 查看权限",
         ));
     }
     Ok(Json(
@@ -283,12 +306,24 @@ async fn update_user(
         .ok_or_else(ApiError::not_found)?;
     let removes_admin = current.role == Role::Admin
         && (req.role.is_some_and(|role| role != Role::Admin) || req.is_active == Some(false));
+    let mut tx = state.pool.begin().await.map_err(|error| {
+        tracing::error!(%error, "开始账号更新事务失败");
+        ApiError::internal()
+    })?;
+    sqlx::query("SELECT id FROM institutions WHERE id=$1 FOR UPDATE")
+        .bind(identity.institution_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "锁定机构账号配置失败");
+            ApiError::internal()
+        })?;
     if removes_admin {
         let active_admins: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM users WHERE institution_id=$1 AND role='admin' AND is_active",
         )
         .bind(identity.institution_id)
-        .fetch_one(&state.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(|error| {
             tracing::error!(%error, "统计管理员账号失败");
@@ -312,17 +347,49 @@ async fn update_user(
     .bind(req.display_name.as_deref())
     .bind(req.role.map(Role::as_str))
     .bind(req.is_active)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await
     .map_err(|error| {
         tracing::error!(%error, "更新账号失败");
         ApiError::internal()
     })?;
-    if req.is_active == Some(false) {
-        pacs_auth::repository::revoke_all_for_user(&state.pool, user_id)
-            .await
-            .map_err(ApiError::auth_repo)?;
+    if let Some(role) = req.role {
+        match role {
+            Role::Viewer => {
+                sqlx::query("DELETE FROM user_permission_grants WHERE user_fk=$1")
+                    .bind(user_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|_| ApiError::internal())?;
+            }
+            Role::Admin | Role::Technician => {
+                sqlx::query(
+                    "DELETE FROM user_permission_grants WHERE user_fk=$1 AND permission='review_report'",
+                )
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| ApiError::internal())?;
+            }
+            Role::Radiologist => {}
+        }
     }
+    if req.is_active == Some(false) || req.role.is_some_and(|role| role != current.role) {
+        sqlx::query(
+            "UPDATE refresh_tokens SET revoked_at=now() WHERE user_fk=$1 AND revoked_at IS NULL",
+        )
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "吊销账号会话失败");
+            ApiError::internal()
+        })?;
+    }
+    tx.commit().await.map_err(|error| {
+        tracing::error!(%error, "提交账号更新事务失败");
+        ApiError::internal()
+    })?;
     let updated = pacs_auth::repository::find_by_id(&state.pool, user_id)
         .await
         .map_err(ApiError::auth_repo)?
@@ -1310,6 +1377,48 @@ async fn list_reports(
     ))
 }
 
+async fn require_report_access(
+    state: &WebState,
+    identity: &Identity,
+    report_id: Uuid,
+) -> Result<(), ApiError> {
+    if pacs_db::can_access_report(
+        &state.pool,
+        identity.institution_id,
+        identity.user_id,
+        identity.role == Role::Admin,
+        report_id,
+    )
+    .await
+    .map_err(ApiError::db)?
+    {
+        Ok(())
+    } else {
+        Err(ApiError::not_found())
+    }
+}
+
+async fn require_report_diagnosis(
+    state: &WebState,
+    identity: &Identity,
+    report_id: Uuid,
+) -> Result<(), ApiError> {
+    if pacs_db::can_diagnose_report(
+        &state.pool,
+        identity.institution_id,
+        identity.user_id,
+        identity.role == Role::Admin,
+        report_id,
+    )
+    .await
+    .map_err(ApiError::db)?
+    {
+        Ok(())
+    } else {
+        Err(ApiError::not_found())
+    }
+}
+
 async fn create_report(
     State(state): State<WebState>,
     Extension(identity): Extension<Identity>,
@@ -1317,6 +1426,18 @@ async fn create_report(
 ) -> Result<(StatusCode, Json<pacs_db::DiagnosticReport>), ApiError> {
     if identity.role != Role::Radiologist {
         return Err(ApiError::forbidden("radiologist_required"));
+    }
+    if !pacs_db::can_diagnose_study(
+        &state.pool,
+        identity.institution_id,
+        identity.user_id,
+        identity.role == Role::Admin,
+        &req.study_uid,
+    )
+    .await
+    .map_err(ApiError::db)?
+    {
+        return Err(ApiError::not_found());
     }
     validate_template_payload(&req.template_payload)?;
     let report = pacs_db::create_report(
@@ -1353,6 +1474,8 @@ async fn begin_amendment(
     if identity.role != Role::Radiologist {
         return Err(ApiError::forbidden("radiologist_required"));
     }
+    require_report_access(&state, &identity, report_id).await?;
+    require_report_diagnosis(&state, &identity, report_id).await?;
     let report = pacs_db::begin_report_amendment(
         &state.pool,
         identity.institution_id,
@@ -1377,6 +1500,7 @@ async fn report_versions(
     Extension(identity): Extension<Identity>,
     Path(report_id): Path<Uuid>,
 ) -> Result<Json<Vec<pacs_db::ReportVersion>>, ApiError> {
+    require_report_access(&state, &identity, report_id).await?;
     // Visibility is established by the report list/resource relationship; administrators can
     // always inspect institution history, while non-admin callers need at least report access.
     let versions = pacs_db::list_report_versions(
@@ -1410,6 +1534,7 @@ async fn update_draft(
     if identity.role != Role::Radiologist {
         return Err(ApiError::forbidden("radiologist_required"));
     }
+    require_report_access(&state, &identity, report_id).await?;
     validate_template_payload(&req.template_payload)?;
     Ok(Json(
         pacs_db::update_report_draft(
@@ -1439,6 +1564,8 @@ async fn sign_report(
     if identity.role != Role::Radiologist {
         return Err(ApiError::forbidden("radiologist_required"));
     }
+    require_report_access(&state, &identity, report_id).await?;
+    require_report_diagnosis(&state, &identity, report_id).await?;
     // 旧客户端仍可能调用该端点；数据层会明确拒绝作者直签，避免绕过审核流程。
     pacs_db::sign_report(
         &state.pool,
@@ -1461,6 +1588,8 @@ async fn submit_report(
     if identity.role != Role::Radiologist {
         return Err(ApiError::forbidden("radiologist_required"));
     }
+    require_report_access(&state, &identity, report_id).await?;
+    require_report_diagnosis(&state, &identity, report_id).await?;
     pacs_db::submit_report(
         &state.pool,
         identity.institution_id,
@@ -1474,19 +1603,136 @@ async fn submit_report(
 }
 
 async fn require_review_permission(state: &WebState, identity: &Identity) -> Result<(), ApiError> {
-    if identity.role.can(Permission::ReviewReport)
+    if identity.role == Role::Radiologist
+        && (identity.role.can(Permission::ReviewReport)
+            || pacs_auth::repository::has_permission_grant(
+                &state.pool,
+                identity.user_id,
+                Permission::ReviewReport,
+            )
+            .await
+            .map_err(ApiError::auth_repo)?)
+    {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("review_report_required"))
+    }
+}
+
+async fn require_abnormal_study_permission(
+    state: &WebState,
+    identity: &Identity,
+) -> Result<(), ApiError> {
+    if identity.role.can(Permission::ViewAbnormalStudies)
         || pacs_auth::repository::has_permission_grant(
             &state.pool,
             identity.user_id,
-            Permission::ReviewReport,
+            Permission::ViewAbnormalStudies,
         )
         .await
         .map_err(ApiError::auth_repo)?
     {
         Ok(())
     } else {
-        Err(ApiError::forbidden("review_report_required"))
+        Err(ApiError::forbidden("view_abnormal_studies_required"))
     }
+}
+
+#[derive(Deserialize)]
+struct StudyQcQueueQuery {
+    status: Option<String>,
+    limit: Option<u32>,
+    offset: Option<u64>,
+}
+
+async fn study_qc_queue(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+    Query(query): Query<StudyQcQueueQuery>,
+) -> Result<Json<Vec<pacs_db::StudyQcQueueRow>>, ApiError> {
+    require_abnormal_study_permission(&state, &identity).await?;
+    let limit = query.limit.unwrap_or(50);
+    if limit == 0 || limit > 100 {
+        return Err(ApiError::bad("invalid_limit", "limit 必须在 1..=100 之间"));
+    }
+    let offset = i64::try_from(query.offset.unwrap_or(0))
+        .map_err(|_| ApiError::bad("invalid_offset", "offset 超出范围"))?;
+    Ok(Json(
+        pacs_db::list_study_qc_queue(
+            &state.pool,
+            identity.institution_id,
+            query.status.as_deref(),
+            i64::from(limit),
+            offset,
+        )
+        .await
+        .map_err(ApiError::db)?,
+    ))
+}
+
+async fn study_qc(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+    Path(study_uid): Path<String>,
+) -> Result<Json<pacs_db::StudyQcQueueRow>, ApiError> {
+    require_abnormal_study_permission(&state, &identity).await?;
+    pacs_core::Uid::parse(&study_uid)
+        .map_err(|_| ApiError::bad("invalid_uid", "Study UID 无效"))?;
+    Ok(Json(
+        pacs_db::get_study_qc(&state.pool, identity.institution_id, &study_uid)
+            .await
+            .map_err(ApiError::db)?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct UpdateStudyQcRequest {
+    revision: i32,
+    status: String,
+    error_type: Option<String>,
+    comment: Option<String>,
+}
+
+async fn update_study_qc(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+    Path(study_uid): Path<String>,
+    Json(req): Json<UpdateStudyQcRequest>,
+) -> Result<Json<pacs_db::StudyQcQueueRow>, ApiError> {
+    if !matches!(identity.role, Role::Admin | Role::Technician) {
+        return Err(ApiError::forbidden("technician_required"));
+    }
+    pacs_core::Uid::parse(&study_uid)
+        .map_err(|_| ApiError::bad("invalid_uid", "Study UID 无效"))?;
+    Ok(Json(
+        pacs_db::set_study_qc(
+            &state.pool,
+            identity.institution_id,
+            &study_uid,
+            identity.user_id,
+            req.revision,
+            &req.status,
+            req.error_type.as_deref(),
+            req.comment.as_deref(),
+        )
+        .await
+        .map_err(ApiError::db)?,
+    ))
+}
+
+async fn study_qc_events(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+    Path(study_uid): Path<String>,
+) -> Result<Json<Vec<pacs_db::StudyQcEvent>>, ApiError> {
+    require_abnormal_study_permission(&state, &identity).await?;
+    pacs_core::Uid::parse(&study_uid)
+        .map_err(|_| ApiError::bad("invalid_uid", "Study UID 无效"))?;
+    Ok(Json(
+        pacs_db::list_study_qc_events(&state.pool, identity.institution_id, &study_uid)
+            .await
+            .map_err(ApiError::db)?,
+    ))
 }
 
 async fn review_start(
@@ -1496,6 +1742,8 @@ async fn review_start(
     Json(req): Json<RevisionRequest>,
 ) -> Result<StatusCode, ApiError> {
     require_review_permission(&state, &identity).await?;
+    require_report_access(&state, &identity, report_id).await?;
+    require_report_diagnosis(&state, &identity, report_id).await?;
     pacs_db::start_report_review(
         &state.pool,
         identity.institution_id,
@@ -1532,6 +1780,8 @@ async fn approve_report(
     Json(req): Json<ApproveReportRequest>,
 ) -> Result<StatusCode, ApiError> {
     require_review_permission(&state, &identity).await?;
+    require_report_access(&state, &identity, report_id).await?;
+    require_report_diagnosis(&state, &identity, report_id).await?;
     if req.modified && req.content.is_none() {
         return Err(ApiError::bad(
             "modified_content_required",
@@ -1556,11 +1806,38 @@ async fn approve_report(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+struct ReturnReportRequest {
+    revision: i32,
+    reason: String,
+}
+
+async fn return_report(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+    Path(report_id): Path<Uuid>,
+    Json(req): Json<ReturnReportRequest>,
+) -> Result<StatusCode, ApiError> {
+    require_review_permission(&state, &identity).await?;
+    pacs_db::return_report(
+        &state.pool,
+        identity.institution_id,
+        report_id,
+        identity.user_id,
+        req.revision,
+        &req.reason,
+    )
+    .await
+    .map_err(ApiError::db)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn report_review_events(
     State(state): State<WebState>,
     Extension(identity): Extension<Identity>,
     Path(report_id): Path<Uuid>,
 ) -> Result<Json<Vec<pacs_db::ReportReviewEvent>>, ApiError> {
+    require_report_access(&state, &identity, report_id).await?;
     Ok(Json(
         pacs_db::list_report_review_events(
             &state.pool,

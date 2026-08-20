@@ -1,6 +1,6 @@
 # Remote PACS 系统功能总结
 
-> 文档基线：2026-08-05，基于 `main` 分支当前代码（包含共享标注、CT 测量和 DICOM Tag 版本化修订）。本文只描述已经落地的能力；仅预留或尚未实现的项目统一列在文末。
+> 文档基线：2026-08-20，基于 `main` 分支当前 v0.5.0 Phase 1 工作区（包含 Study 影像质控、报告退回重审、共享标注、CT 测量和 DICOM Tag 版本化修订）。本文只描述已经落地的能力；仅预留或尚未实现的项目统一列在文末。
 
 ## 一、系统总体架构
 
@@ -159,3 +159,21 @@ Viewer 对创建、移动、缩放、删除以及清除标注提供有界 Undo/R
 | 桌面客户端 | Tauri 2、Rust、TypeScript、Vite、HTML Canvas、Lucide Icons |
 | 测量与 MPR | 患者空间几何、向量计算、三线性插值、Rayon、Canvas 覆盖层 |
 | 自动化验证 | Rust 单元/集成测试、真实 PostgreSQL、DCMTK 互操作、Vitest、Clippy |
+
+## 五、v0.5.0 Phase 1 临床工作流
+
+### 35. Study 影像质控
+
+服务端为每个 Study 维护 `study_qc` 当前状态、`revision` 乐观锁和不可变 `study_qc_events` 事件轨迹，并为 DIMSE C-STORE、DICOMweb STOW 和外部 PACS 拉取统一自动创建 QC 记录。状态包括 `qc_pending`、`qc_passed`、`qc_failed`、`waiting_resend` 和 `needs_manual_review`；历史 Study 没有 QC 行时以兼容状态 `received` 展示，不得当作已经通过质控。
+
+技师或管理员可以在独立 QC 窗口中开始质控、通过、失败、要求补传或转人工处理。通过前会检查 Study 是否有实例、来源设备是否可信且仍为 active；异常状态必须填写类型和备注。过期 revision、非法状态跳转和并发更新返回冲突，状态、事件与审计在同一事务提交。QC 通过后新增真实 SOP/Series 会由系统 actor 自动重开为待质控，相同 SOP 内容的重复传输保持幂等。
+
+明确异常状态会退出普通医生队列和诊断动作；`view_abnormal_studies` 只授予异常查看能力，不授予领取、写报告或签发权限。严格的“患者/订单匹配 + QC 通过后才可诊断”准入仍需在历史数据治理和试点流程验证后按机构策略启用。
+
+### 36. 报告退回原作者重审
+
+报告支持 `returned` 状态和带原因的 `POST /api/v1/reports/{report_id}/review/return`。只有当前领取报告、具备审核权限、通过机构和设备范围校验且不是原作者的审核人可以退回；退回期间报告仍锁定原工作项，只有原作者可以修改并重新提交。旧的作者直签入口不能绕过审核，退回、修改、重提和再次审核均写入 revision、审核事件和审计轨迹。
+
+### 37. Phase 1 验证边界
+
+当前工作区已通过 Rust 格式、Clippy、Workspace 测试、Viewer 测试与构建、Tauri 检查、QC/报告桌面视觉验收和差异检查；证据保留在 `temp/qc-acceptance/` 与 `temp/report-review-acceptance/`。这些检查不替代 Windows 安装包生成与安装/升级/回退验证，也不替代真实 `0033` 数据副本迁移、真实医院设备、备份恢复、网络证书、法规和临床试点验收。Phase 1 仍应与医院核心 PACS 并行运行。

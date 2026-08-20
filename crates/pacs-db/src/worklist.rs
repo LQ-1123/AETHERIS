@@ -242,6 +242,7 @@ pub async fn list_queue_studies(
         query.push_bind(user_id);
         query.push(" AND g.device_fk = d.id))");
     }
+    push_normal_queue_qc_gate(&mut query);
 
     query.push(
         r#" AND (
@@ -393,6 +394,21 @@ fn push_report_status_case(query: &mut QueryBuilder<Postgres>, user_id: i64) {
     query.push(" THEN 'writing' ELSE 'locked' END");
 }
 
+/// 兼容升级策略：无 QC 行、待质控和已通过继续可见；三个明确异常状态仅技师、
+/// 管理员或获得 `view_abnormal_studies` 显式权限的用户可见。
+fn push_normal_queue_qc_gate(query: &mut QueryBuilder<Postgres>) {
+    query.push(
+        r#" AND NOT EXISTS(
+               SELECT 1 FROM study_qc visibility_qc
+               WHERE visibility_qc.institution_id=st.institution_id
+                 AND visibility_qc.study_fk=st.id
+                 AND visibility_qc.status IN (
+                   'qc_failed','waiting_resend','needs_manual_review'
+                 )
+             )"#,
+    );
+}
+
 /// 搜索一个机构下的病人。搜索文本按字面量包含匹配，不把 `%`/`_` 当通配符。
 pub async fn list_patients(
     pool: &PgPool,
@@ -413,8 +429,8 @@ pub async fn list_patients(
                 COALESCE(SUM(se.number_of_instances), 0)::BIGINT,
                 MAX(st.study_date),
                 COUNT(DISTINCT st.id) FILTER (WHERE r.id IS NULL)::BIGINT,
-                COUNT(DISTINCT st.id) FILTER (WHERE r.status IN ('draft','amending') AND r.author_fk = $2)::BIGINT,
-                COUNT(DISTINCT st.id) FILTER (WHERE r.status IN ('draft','amending') AND r.author_fk <> $2)::BIGINT,
+                COUNT(DISTINCT st.id) FILTER (WHERE r.status IN ('draft','returned','amending') AND r.author_fk = $2)::BIGINT,
+                COUNT(DISTINCT st.id) FILTER (WHERE r.status IN ('draft','returned','amending') AND r.author_fk <> $2)::BIGINT,
                 COUNT(DISTINCT st.id) FILTER (WHERE r.status = 'signed')::BIGINT
          FROM patients p
          JOIN studies st ON st.patient_fk = p.id AND st.institution_id = $1
@@ -426,6 +442,11 @@ pub async fn list_patients(
            AND ($3 OR (d.status='active' AND se.source_status='trusted'
                 AND EXISTS(SELECT 1 FROM user_device_grants g
                            WHERE g.user_fk=$2 AND g.device_fk=d.id)))
+           AND NOT EXISTS(
+                SELECT 1 FROM study_qc q WHERE q.institution_id=st.institution_id
+                  AND q.study_fk=st.id
+                  AND q.status IN ('qc_failed','waiting_resend','needs_manual_review')
+           )
            AND ($4 = '' OR p.patient_id ILIKE $5 ESCAPE '\\'
                 OR p.name_normalized LIKE $6 ESCAPE '\\')
          GROUP BY p.id
@@ -508,6 +529,11 @@ pub async fn list_patient_studies(
                 JOIN dicom_devices d ON d.id=visible.source_device_fk AND d.status='active'
                 JOIN user_device_grants g ON g.device_fk=d.id AND g.user_fk=$3
                 WHERE visible.study_fk=st.id AND visible.source_status='trusted'))
+           AND NOT EXISTS(
+                SELECT 1 FROM study_qc q WHERE q.institution_id=st.institution_id
+                  AND q.study_fk=st.id
+                  AND q.status IN ('qc_failed','waiting_resend','needs_manual_review')
+           )
          ORDER BY st.study_date DESC NULLS LAST,
                   st.study_time DESC NULLS LAST,
                   st.study_instance_uid",
@@ -573,6 +599,17 @@ pub async fn list_study_series(
                 SELECT 1 FROM dicom_devices d WHERE d.id=se.source_device_fk
                   AND d.status='active' AND EXISTS(
                     SELECT 1 FROM user_device_grants g WHERE g.user_fk=$3 AND g.device_fk=d.id))))
+           AND (NOT EXISTS(
+                SELECT 1 FROM study_qc q WHERE q.institution_id=st.institution_id
+                  AND q.study_fk=st.id
+                  AND q.status IN ('qc_failed','waiting_resend','needs_manual_review')
+           ) OR $4 OR EXISTS(
+                SELECT 1 FROM users vu WHERE vu.id=$3 AND vu.institution_id=st.institution_id
+                  AND vu.is_active
+                  AND (vu.role='technician' OR (vu.role='radiologist' AND EXISTS(
+                    SELECT 1 FROM user_permission_grants pg
+                    WHERE pg.user_fk=vu.id AND pg.permission='view_abnormal_studies')))
+           ))
          ORDER BY se.series_number NULLS LAST, se.series_instance_uid",
     )
     .bind(study_uid)

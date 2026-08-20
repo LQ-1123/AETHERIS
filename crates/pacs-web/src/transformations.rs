@@ -138,6 +138,18 @@ async fn preview(
         pacs_db::select_transform_sources(&state.pool, identity.institution_id, &request.target)
             .await
             .map_err(TransformApiError::db)?;
+    let series_ids: Vec<i64> = sources.iter().map(|source| source.series_pk).collect();
+    if !pacs_db::can_edit_transform_sources(
+        &state.pool,
+        identity.institution_id,
+        identity.user_id,
+        &series_ids,
+    )
+    .await
+    .map_err(TransformApiError::db)?
+    {
+        return Err(TransformApiError::NotFound);
+    }
     ensure_hot_sources(&sources)?;
     let aliases = uid_aliases(&state, identity.institution_id, &sources).await?;
     let uid_map = build_uid_map(&sources, &aliases);
@@ -216,6 +228,18 @@ async fn rollback_preview(
     let sources = pacs_db::select_transform_sources(&state.pool, identity.institution_id, &target)
         .await
         .map_err(TransformApiError::db)?;
+    let series_ids: Vec<i64> = sources.iter().map(|source| source.series_pk).collect();
+    if !pacs_db::can_edit_transform_sources(
+        &state.pool,
+        identity.institution_id,
+        identity.user_id,
+        &series_ids,
+    )
+    .await
+    .map_err(TransformApiError::db)?
+    {
+        return Err(TransformApiError::NotFound);
+    }
     ensure_hot_sources(&sources)?;
     let historical = pacs_db::get_version_source(
         &state.pool,
@@ -775,7 +799,7 @@ async fn jobs(
 ) -> Result<Json<Vec<pacs_db::JobRecord>>, TransformApiError> {
     require(&identity, Permission::EditDicomTags)?;
     Ok(Json(
-        pacs_db::list_jobs(&state.pool, identity.institution_id, 100)
+        pacs_db::list_jobs(&state.pool, identity.institution_id, identity.user_id, 100)
             .await
             .map_err(TransformApiError::db)?,
     ))
@@ -788,9 +812,14 @@ async fn job(
 ) -> Result<Json<pacs_db::JobRecord>, TransformApiError> {
     require(&identity, Permission::EditDicomTags)?;
     Ok(Json(
-        pacs_db::get_job(&state.pool, identity.institution_id, job_id)
-            .await
-            .map_err(TransformApiError::db)?,
+        pacs_db::get_job(
+            &state.pool,
+            identity.institution_id,
+            identity.user_id,
+            job_id,
+        )
+        .await
+        .map_err(TransformApiError::db)?,
     ))
 }
 
@@ -801,9 +830,14 @@ async fn instance_revisions(
 ) -> Result<Json<Vec<pacs_db::RevisionRecord>>, TransformApiError> {
     require(&identity, Permission::ViewDicomRevisions)?;
     Ok(Json(
-        pacs_db::list_revisions(&state.pool, identity.institution_id, logical_id)
-            .await
-            .map_err(TransformApiError::db)?,
+        pacs_db::list_revisions(
+            &state.pool,
+            identity.institution_id,
+            identity.user_id,
+            logical_id,
+        )
+        .await
+        .map_err(TransformApiError::db)?,
     ))
 }
 
@@ -817,14 +851,20 @@ async fn instance_revisions_by_sop(
     let logical_id = pacs_db::logical_instance_id_for_current_sop(
         &state.pool,
         identity.institution_id,
+        identity.user_id,
         &sop_uid,
     )
     .await
     .map_err(TransformApiError::db)?;
     Ok(Json(
-        pacs_db::list_revisions(&state.pool, identity.institution_id, logical_id)
-            .await
-            .map_err(TransformApiError::db)?,
+        pacs_db::list_revisions(
+            &state.pool,
+            identity.institution_id,
+            identity.user_id,
+            logical_id,
+        )
+        .await
+        .map_err(TransformApiError::db)?,
     ))
 }
 

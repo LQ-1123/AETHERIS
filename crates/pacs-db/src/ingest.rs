@@ -138,6 +138,14 @@ pub async fn ingest_instance_for_institution(
     ensure_original_version(&mut tx, metadata, instance_id, storage).await?;
 
     refresh_counts(&mut tx, study_id, series_id).await?;
+    crate::qc::apply_ingest_qc(
+        &mut tx,
+        institution_id,
+        study_id,
+        metadata.study.uid.as_str(),
+        instance_created,
+    )
+    .await?;
 
     tx.commit().await?;
 

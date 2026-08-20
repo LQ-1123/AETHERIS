@@ -2,6 +2,20 @@
 
 本项目所有值得记录的变更。
 
+## [v0.5.0] — 2026-08-20
+
+### Phase 1 临床工作流
+
+- 新增 Study 级影像质控状态、不可变事件和机构级系统 actor；所有新入库路径自动创建或重开 QC，重复 SOP 内容保持幂等。
+- 新增 `view_abnormal_studies` 权限和独立质控工作台；明确异常 Study 从普通诊断队列退出，异常查看权不等于诊断权。
+- 新增报告 `returned` 状态和 `POST /api/v1/reports/{report_id}/review/return`，审核人可带原因退回原作者，作者修改后必须重新送审。
+- 补齐 QC revision 并发、来源设备检查、报告退回竞争和报告工作台测试隔离；新增质控窗口桌面视觉验收脚本与 `temp/qc-acceptance/` 证据。
+
+### 工程与边界
+
+- 版本号同步到 0.5.0，迁移保持 SQLx 追加式策略。
+- Phase 1 不包含 PDF/outbox/HL7、优先级/TAT、危急结果通知或真实医院/安装包/法规验收；详见 [v0.5.0 发布说明](doc/releases/v0.5.0.md)。
+
 ## [v0.4.0] — 2026-08-20
 
 ### DICOM Query/Retrieve

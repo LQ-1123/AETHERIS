@@ -43,6 +43,8 @@ pub enum Permission {
     ViewDicomRevisions,
     /// 审核并签发其他医师提交的报告（必须显式授予）。
     ReviewReport,
+    /// 查看未质控或异常 Study（放射科医师必须显式授予）。
+    ViewAbnormalStudies,
 }
 
 impl Permission {
@@ -57,6 +59,7 @@ impl Permission {
             Self::EditDicomTags => "edit_dicom_tags",
             Self::ViewDicomRevisions => "view_dicom_revisions",
             Self::ReviewReport => "review_report",
+            Self::ViewAbnormalStudies => "view_abnormal_studies",
         }
     }
 }
@@ -105,7 +108,11 @@ impl Role {
             // 技师负责把设备产出的影像送进来,不参与诊断
             Self::Technician => matches!(
                 permission,
-                ViewImages | UploadImages | EditDicomTags | ViewDicomRevisions
+                ViewImages
+                    | UploadImages
+                    | EditDicomTags
+                    | ViewDicomRevisions
+                    | ViewAbnormalStudies
             ),
             Self::Viewer => matches!(permission, ViewImages),
         }
@@ -226,6 +233,7 @@ mod tests {
             Permission::EditDicomTags,
             Permission::ViewDicomRevisions,
             Permission::ReviewReport,
+            Permission::ViewAbnormalStudies,
         ] {
             assert_eq!(
                 Role::Admin.can(permission),
@@ -240,6 +248,10 @@ mod tests {
             assert!(!role.can(Permission::ReviewReport));
         }
         assert_eq!(Permission::ReviewReport.as_str(), "review_report");
+        assert_eq!(
+            Permission::ViewAbnormalStudies.as_str(),
+            "view_abnormal_studies"
+        );
     }
 
     /// 账号管理和删影像只有管理员能做 —— 这两项写错的后果最重。
@@ -260,6 +272,14 @@ mod tests {
         for role in Role::ALL {
             assert!(role.can(Permission::ViewImages), "{role} 应能查看影像");
         }
+    }
+
+    #[test]
+    fn abnormal_study_visibility_is_not_a_default_doctor_permission() {
+        assert!(Role::Admin.can(Permission::ViewAbnormalStudies));
+        assert!(Role::Technician.can(Permission::ViewAbnormalStudies));
+        assert!(!Role::Radiologist.can(Permission::ViewAbnormalStudies));
+        assert!(!Role::Viewer.can(Permission::ViewAbnormalStudies));
     }
 
     #[test]

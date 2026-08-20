@@ -6,7 +6,8 @@ use crate::remote::{
     AdminUser, ClinicalWorkItem, DiagnosticReport, DicomDevice, DownloadProgress, ExamRequest,
     ExamRequestStudyCandidate, InstitutionSettings, PasswordResetRequest, PatientSummary,
     QueueStudyRow, RemoteState, RemoteUser, ReportReviewEvent, ReportTemplate, ReportVersion,
-    SeriesSourceEntry, SeriesSummary, StudySummary, UserWindowPreset, WorkloadRow,
+    SeriesSourceEntry, SeriesSummary, StudyQcQueueRow, StudySummary, UserWindowPreset,
+    WorkloadRow,
 };
 use crate::state::{SeriesMetadata, ViewerState};
 use pacs_ai::{SegmentationEngine, SegmentationRequest, SegmentationResult};
@@ -441,6 +442,40 @@ pub async fn list_reports(
 }
 
 #[tauri::command]
+pub async fn list_study_qc(
+    status: Option<String>,
+    limit: u32,
+    offset: u64,
+    state: State<'_, RemoteState>,
+) -> Result<Vec<StudyQcQueueRow>, String> {
+    state
+        .list_study_qc(status.as_deref(), limit, offset)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn update_study_qc(
+    study_uid: String,
+    revision: i32,
+    status: String,
+    error_type: Option<String>,
+    comment: Option<String>,
+    state: State<'_, RemoteState>,
+) -> Result<StudyQcQueueRow, String> {
+    state
+        .update_study_qc(
+            &study_uid,
+            revision,
+            &status,
+            error_type.as_deref(),
+            comment.as_deref(),
+        )
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 pub async fn create_report(
     study_uid: String,
     series_uids: Vec<String>,
@@ -539,6 +574,19 @@ pub async fn approve_report(
             recommendation.as_deref(),
             review_comment.as_deref(),
         )
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn return_report(
+    report_id: String,
+    revision: i32,
+    reason: String,
+    state: State<'_, RemoteState>,
+) -> Result<(), String> {
+    state
+        .return_report(&report_id, revision, &reason)
         .await
         .map_err(|error| error.to_string())
 }

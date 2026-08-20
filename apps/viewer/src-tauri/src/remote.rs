@@ -85,6 +85,36 @@ pub struct DiagnosticReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudyQcQueueRow {
+    pub qc_id: Option<String>,
+    pub study_uid: String,
+    pub patient_id: String,
+    pub issuer_of_patient_id: Option<String>,
+    pub patient_name: Option<String>,
+    pub study_date: Option<String>,
+    pub study_time: Option<String>,
+    pub accession_number: Option<String>,
+    pub description: Option<String>,
+    pub modalities: Vec<String>,
+    pub source_devices: Vec<String>,
+    pub source_statuses: Vec<String>,
+    pub series_count: i32,
+    pub instance_count: i32,
+    pub first_received_at: Option<String>,
+    pub last_received_at: Option<String>,
+    pub has_exam_request: bool,
+    pub status: String,
+    pub error_type: Option<String>,
+    pub comment: Option<String>,
+    pub checked_by: Option<i64>,
+    pub checked_by_name: Option<String>,
+    pub checked_at: Option<String>,
+    pub revision: i32,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReportVersion {
     pub id: String,
     pub report_id: String,
@@ -500,6 +530,43 @@ impl RemoteState {
         self.get_json(url).await
     }
 
+    pub async fn list_study_qc(
+        &self,
+        status: Option<&str>,
+        limit: u32,
+        offset: u64,
+    ) -> Result<Vec<StudyQcQueueRow>, RemoteError> {
+        let mut url = self.session_url("api/v1/study-qc").await?;
+        if let Some(status) = status.filter(|value| !value.is_empty()) {
+            url.query_pairs_mut().append_pair("status", status);
+        }
+        url.query_pairs_mut().append_pair("limit", &limit.to_string());
+        url.query_pairs_mut().append_pair("offset", &offset.to_string());
+        self.get_json(url).await
+    }
+
+    pub async fn update_study_qc(
+        &self,
+        study_uid: &str,
+        revision: i32,
+        status: &str,
+        error_type: Option<&str>,
+        comment: Option<&str>,
+    ) -> Result<StudyQcQueueRow, RemoteError> {
+        let url = self.session_url(&format!("api/v1/studies/{study_uid}/qc")).await?;
+        self.authorized_json(
+            Method::PUT,
+            url,
+            Some(serde_json::json!({
+                "revision": revision,
+                "status": status,
+                "error_type": error_type,
+                "comment": comment,
+            })),
+        )
+        .await
+    }
+
     pub async fn create_report(
         &self,
         study_uid: &str,
@@ -623,6 +690,27 @@ impl RemoteState {
                 "modified": modified,
                 "content": content,
                 "review_comment": review_comment,
+            })),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn return_report(
+        &self,
+        report_id: &str,
+        revision: i32,
+        reason: &str,
+    ) -> Result<(), RemoteError> {
+        let url = self
+            .session_url(&format!("api/v1/reports/{report_id}/review/return"))
+            .await?;
+        self.authorized_request(
+            Method::POST,
+            url,
+            Some(serde_json::json!({
+                "revision": revision,
+                "reason": reason,
             })),
         )
         .await?;

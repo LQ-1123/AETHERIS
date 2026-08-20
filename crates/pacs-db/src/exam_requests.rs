@@ -430,7 +430,7 @@ pub async fn workload_report(
              FROM institutions i WHERE i.id=$1
            )
            SELECT u.id user_id,u.username,u.display_name,u.role,
-             COUNT(DISTINCT r.id) FILTER (WHERE r.status='draft')::BIGINT draft_reports,
+             COUNT(DISTINCT r.id) FILTER (WHERE r.status IN ('draft','returned'))::BIGINT draft_reports,
              COUNT(DISTINCT r.id) FILTER (WHERE r.status='submitted')::BIGINT submitted_reports,
              COUNT(DISTINCT r.id) FILTER (WHERE r.status='under_review')::BIGINT under_review_reports,
              COUNT(DISTINCT r.id) FILTER (WHERE r.status='signed')::BIGINT signed_status_reports,

@@ -62,6 +62,7 @@ fn main() {
         .manage(ReportWindowState::default())
         .invoke_handler(tauri::generate_handler![
             report_window::open_report_window,
+            report_window::open_qc_window,
             report_window::update_report_context,
             report_window::get_report_context,
             commands::list_ai_models,
@@ -94,12 +95,15 @@ fn main() {
             commands::delete_window_preset,
             commands::list_report_templates,
             commands::list_reports,
+            commands::list_study_qc,
+            commands::update_study_qc,
             commands::create_report,
             commands::update_report_draft,
             commands::sign_report,
             commands::submit_report,
             commands::start_report_review,
             commands::approve_report,
+            commands::return_report,
             commands::list_report_review_events,
             commands::begin_report_amendment,
             commands::list_report_versions,

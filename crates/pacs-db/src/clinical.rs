@@ -3,7 +3,7 @@
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::DbError;
@@ -23,20 +23,29 @@ pub async fn can_access_series(
     is_admin: bool,
     series_uid: &str,
 ) -> Result<bool, DbError> {
-    if is_admin {
-        return Ok(true);
-    }
     Ok(sqlx::query_scalar(
         r#"SELECT EXISTS(
              SELECT 1 FROM series se JOIN studies st ON st.id=se.study_fk
-             JOIN dicom_devices d ON d.id=se.source_device_fk AND d.status='active'
-             JOIN user_device_grants g ON g.device_fk=d.id AND g.user_fk=$2
+             LEFT JOIN dicom_devices d ON d.id=se.source_device_fk AND d.status='active'
              WHERE st.institution_id=$1 AND se.series_instance_uid=$3
-               AND se.source_status='trusted')"#,
+               AND ($4 OR (se.source_status='trusted' AND EXISTS(
+                   SELECT 1 FROM user_device_grants g
+                   WHERE g.device_fk=d.id AND g.user_fk=$2)))
+               AND (NOT EXISTS(
+                   SELECT 1 FROM study_qc q WHERE q.institution_id=st.institution_id
+                     AND q.study_fk=st.id
+                     AND q.status IN ('qc_failed','waiting_resend','needs_manual_review')
+               ) OR $4 OR EXISTS(
+                   SELECT 1 FROM users vu WHERE vu.id=$2 AND vu.institution_id=$1 AND vu.is_active
+                     AND (vu.role='technician' OR (vu.role='radiologist' AND EXISTS(
+                       SELECT 1 FROM user_permission_grants pg
+                       WHERE pg.user_fk=vu.id AND pg.permission='view_abnormal_studies')))
+               )))"#,
     )
     .bind(institution_id)
     .bind(user_id)
     .bind(series_uid)
+    .bind(is_admin)
     .fetch_one(pool)
     .await?)
 }
@@ -48,8 +57,84 @@ pub async fn can_access_study(
     is_admin: bool,
     study_uid: &str,
 ) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar(
+        r#"SELECT EXISTS(
+             SELECT 1 FROM studies st JOIN series se ON se.study_fk=st.id
+             LEFT JOIN dicom_devices d ON d.id=se.source_device_fk AND d.status='active'
+             WHERE st.institution_id=$1 AND st.study_instance_uid=$3
+               AND ($4 OR (se.source_status='trusted' AND EXISTS(
+                   SELECT 1 FROM user_device_grants g
+                   WHERE g.device_fk=d.id AND g.user_fk=$2)))
+               AND (NOT EXISTS(
+                   SELECT 1 FROM study_qc q WHERE q.institution_id=st.institution_id
+                     AND q.study_fk=st.id
+                     AND q.status IN ('qc_failed','waiting_resend','needs_manual_review')
+               ) OR $4 OR EXISTS(
+                   SELECT 1 FROM users vu WHERE vu.id=$2 AND vu.institution_id=$1 AND vu.is_active
+                     AND (vu.role='technician' OR (vu.role='radiologist' AND EXISTS(
+                       SELECT 1 FROM user_permission_grants pg
+                       WHERE pg.user_fk=vu.id AND pg.permission='view_abnormal_studies')))
+               )))"#,
+    )
+    .bind(institution_id)
+    .bind(user_id)
+    .bind(study_uid)
+    .bind(is_admin)
+    .fetch_one(pool)
+    .await?)
+}
+
+pub async fn can_access_report(
+    pool: &PgPool,
+    institution_id: i64,
+    user_id: i64,
+    is_admin: bool,
+    report_id: Uuid,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar(
+        r#"SELECT EXISTS(
+             SELECT 1 FROM diagnostic_reports r JOIN studies st ON st.id=r.study_fk
+             WHERE r.id=$1 AND r.institution_id=$2 AND st.institution_id=$2
+               AND ($4 OR (
+                 EXISTS(SELECT 1 FROM diagnostic_report_series rs WHERE rs.report_fk=r.id)
+                 AND NOT EXISTS(
+                   SELECT 1 FROM diagnostic_report_series rs
+                   JOIN series se ON se.id=rs.series_fk
+                   LEFT JOIN dicom_devices d ON d.id=se.source_device_fk
+                     AND d.institution_id=$2 AND d.status='active'
+                   LEFT JOIN user_device_grants g ON g.device_fk=d.id AND g.user_fk=$3
+                   WHERE rs.report_fk=r.id
+                     AND (se.study_fk<>r.study_fk OR se.source_status<>'trusted'
+                          OR d.id IS NULL OR g.user_fk IS NULL))
+                 AND (NOT EXISTS(
+                   SELECT 1 FROM study_qc q WHERE q.institution_id=$2 AND q.study_fk=r.study_fk
+                     AND q.status IN ('qc_failed','waiting_resend','needs_manual_review')
+                 ) OR EXISTS(
+                   SELECT 1 FROM users u WHERE u.id=$3 AND u.institution_id=$2 AND u.is_active
+                     AND (u.role='technician' OR (u.role='radiologist' AND EXISTS(
+                       SELECT 1 FROM user_permission_grants pg WHERE pg.user_fk=u.id
+                         AND pg.permission='view_abnormal_studies')))))
+               ) OR (r.author_fk=$3 AND NOT EXISTS(
+                 SELECT 1 FROM diagnostic_report_series rs WHERE rs.report_fk=r.id))))"#,
+    )
+    .bind(report_id)
+    .bind(institution_id)
+    .bind(user_id)
+    .bind(is_admin)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// 诊断动作的准入与“查看异常影像”刻意分离：显式异常查看权不能领取、写作或签发。
+pub async fn can_diagnose_study(
+    pool: &PgPool,
+    institution_id: i64,
+    user_id: i64,
+    is_admin: bool,
+    study_uid: &str,
+) -> Result<bool, DbError> {
     if is_admin {
-        return Ok(true);
+        return Ok(false);
     }
     Ok(sqlx::query_scalar(
         r#"SELECT EXISTS(
@@ -57,13 +142,116 @@ pub async fn can_access_study(
              JOIN dicom_devices d ON d.id=se.source_device_fk AND d.status='active'
              JOIN user_device_grants g ON g.device_fk=d.id AND g.user_fk=$2
              WHERE st.institution_id=$1 AND st.study_instance_uid=$3
-               AND se.source_status='trusted')"#,
+               AND se.source_status='trusted'
+               AND EXISTS(SELECT 1 FROM users du WHERE du.id=$2 AND du.institution_id=$1
+                            AND du.role='radiologist' AND du.is_active)
+               AND NOT EXISTS(
+                 SELECT 1 FROM study_qc q WHERE q.institution_id=st.institution_id
+                   AND q.study_fk=st.id
+                   AND q.status IN ('qc_failed','waiting_resend','needs_manual_review')
+               ))"#,
     )
     .bind(institution_id)
     .bind(user_id)
     .bind(study_uid)
     .fetch_one(pool)
     .await?)
+}
+
+pub async fn can_diagnose_report(
+    pool: &PgPool,
+    institution_id: i64,
+    user_id: i64,
+    is_admin: bool,
+    report_id: Uuid,
+) -> Result<bool, DbError> {
+    if is_admin {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        r#"SELECT EXISTS(
+             SELECT 1 FROM diagnostic_reports r JOIN studies st ON st.id=r.study_fk
+             JOIN users u ON u.id=$3 AND u.institution_id=$2 AND u.role='radiologist' AND u.is_active
+             WHERE r.id=$1 AND r.institution_id=$2 AND st.institution_id=$2
+               AND EXISTS(SELECT 1 FROM diagnostic_report_series rs WHERE rs.report_fk=r.id)
+               AND NOT EXISTS(
+                 SELECT 1 FROM diagnostic_report_series rs
+                 JOIN series se ON se.id=rs.series_fk
+                 LEFT JOIN dicom_devices d ON d.id=se.source_device_fk
+                   AND d.institution_id=$2 AND d.status='active'
+                 LEFT JOIN user_device_grants g ON g.device_fk=d.id AND g.user_fk=$3
+                 WHERE rs.report_fk=r.id
+                   AND (se.study_fk<>r.study_fk OR se.source_status<>'trusted'
+                        OR d.id IS NULL OR g.user_fk IS NULL))
+               AND NOT EXISTS(
+                 SELECT 1 FROM study_qc q WHERE q.institution_id=$2 AND q.study_fk=r.study_fk
+                   AND q.status IN ('qc_failed','waiting_resend','needs_manual_review')))"#,
+    )
+    .bind(report_id)
+    .bind(institution_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?)
+}
+
+async fn ensure_report_admission(
+    tx: &mut Transaction<'_, Postgres>,
+    institution_id: i64,
+    user_id: i64,
+    report_id: Uuid,
+    require_normal_qc: bool,
+    require_review_grant: bool,
+) -> Result<(), DbError> {
+    let study_id: Option<i64> = sqlx::query_scalar(
+        r#"SELECT st.id FROM diagnostic_reports r
+           JOIN studies st ON st.id=r.study_fk AND st.institution_id=r.institution_id
+           JOIN users u ON u.id=$3 AND u.institution_id=$2
+             AND u.role='radiologist' AND u.is_active
+           WHERE r.id=$1 AND r.institution_id=$2
+             AND (NOT $4 OR EXISTS(
+               SELECT 1 FROM user_permission_grants pg
+               WHERE pg.user_fk=u.id AND pg.permission='review_report'))
+           FOR UPDATE OF r,st,u"#,
+    )
+    .bind(report_id)
+    .bind(institution_id)
+    .bind(user_id)
+    .bind(require_review_grant)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(study_id) = study_id else {
+        return Err(DbError::Conflict("报告当前不可执行诊断动作".to_owned()));
+    };
+    let allowed: bool = sqlx::query_scalar(
+        r#"SELECT EXISTS(
+               SELECT 1 FROM diagnostic_report_series rs WHERE rs.report_fk=$1)
+             AND NOT EXISTS(
+               SELECT 1 FROM diagnostic_report_series rs
+               JOIN series se ON se.id=rs.series_fk
+               LEFT JOIN dicom_devices d ON d.id=se.source_device_fk
+                 AND d.institution_id=$2 AND d.status='active'
+               LEFT JOIN user_device_grants g ON g.device_fk=d.id AND g.user_fk=$3
+               WHERE rs.report_fk=$1
+                 AND (se.study_fk<>$4 OR se.source_status<>'trusted'
+                      OR d.id IS NULL OR g.user_fk IS NULL))
+             AND (NOT $5 OR NOT EXISTS(
+               SELECT 1 FROM study_qc q WHERE q.institution_id=$2 AND q.study_fk=$4
+                 AND q.status IN ('qc_failed','waiting_resend','needs_manual_review')))"#,
+    )
+    .bind(report_id)
+    .bind(institution_id)
+    .bind(user_id)
+    .bind(study_id)
+    .bind(require_normal_qc)
+    .fetch_one(&mut **tx)
+    .await?;
+    if allowed {
+        Ok(())
+    } else {
+        Err(DbError::Conflict(
+            "报告覆盖序列未全部获权或 Study 当前不可诊断".to_owned(),
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -573,6 +761,11 @@ pub async fn list_clinical_work(
            WHERE w.institution_id=$1 AND se.source_status='trusted'
              AND ($3 OR EXISTS(SELECT 1 FROM user_device_grants g
                                WHERE g.user_fk=$2 AND g.device_fk=d.id))
+             AND NOT EXISTS(
+                    SELECT 1 FROM study_qc q WHERE q.institution_id=st.institution_id
+                      AND q.study_fk=st.id
+                      AND q.status IN ('qc_failed','waiting_resend','needs_manual_review')
+                  )
              AND ($5::TEXT IS NULL OR w.status=$5)
            GROUP BY w.id,se.id,st.id,p.id,d.id,u.id,ins.timezone
            HAVING (MIN(i.received_at) AT TIME ZONE ins.timezone)::date=$4
@@ -603,6 +796,11 @@ pub async fn work_item_for_series(
            WHERE w.institution_id=$1 AND se.series_instance_uid=$2 AND se.source_status='trusted'
              AND ($4 OR EXISTS(SELECT 1 FROM user_device_grants g
                                WHERE g.user_fk=$3 AND g.device_fk=d.id))
+             AND NOT EXISTS(
+                    SELECT 1 FROM study_qc q WHERE q.institution_id=st.institution_id
+                      AND q.study_fk=st.id
+                      AND q.status IN ('qc_failed','waiting_resend','needs_manual_review')
+                  )
            GROUP BY w.id,se.id,st.id,p.id,d.id,u.id,ins.timezone
            ORDER BY w.id"#,
     )
@@ -636,6 +834,11 @@ pub async fn study_work_items(
            WHERE w.institution_id=$1 AND st.study_instance_uid=$2 AND se.source_status='trusted'
              AND ($4 OR EXISTS(SELECT 1 FROM user_device_grants g
                                WHERE g.user_fk=$3 AND g.device_fk=d.id))
+             AND NOT EXISTS(
+                    SELECT 1 FROM study_qc q WHERE q.institution_id=st.institution_id
+                      AND q.study_fk=st.id
+                      AND q.status IN ('qc_failed','waiting_resend','needs_manual_review')
+                  )
            GROUP BY w.id,se.id,st.id,p.id,d.id,u.id,ins.timezone
            ORDER BY se.id"#,
     )
@@ -664,7 +867,12 @@ pub async fn claim_study(
              AND se.source_status='trusted' AND d.status='active'
              AND w.status='pending'
              AND EXISTS(SELECT 1 FROM user_device_grants g
-                        WHERE g.user_fk=$3 AND g.device_fk=d.id)"#,
+                        WHERE g.user_fk=$3 AND g.device_fk=d.id)
+             AND NOT EXISTS(
+                    SELECT 1 FROM study_qc q WHERE q.institution_id=st.institution_id
+                      AND q.study_fk=st.id
+                      AND q.status IN ('qc_failed','waiting_resend','needs_manual_review')
+                  )"#,
     )
     .bind(institution_id)
     .bind(study_uid)
@@ -690,7 +898,7 @@ pub async fn release_study(
              AND st.study_instance_uid=$2
              AND w.status IN ('claimed','reporting') AND w.assignee_fk=$3
              AND NOT EXISTS(SELECT 1 FROM diagnostic_reports r
-                            WHERE r.study_fk=st.id AND r.status IN ('draft','amending'))"#,
+                            WHERE r.study_fk=st.id AND r.status IN ('draft','returned','amending'))"#,
     )
     .bind(institution_id)
     .bind(study_uid)
@@ -717,12 +925,17 @@ pub async fn claim_work_item(
     let changed = sqlx::query(
         r#"UPDATE diagnostic_work_items w SET status='claimed',assignee_fk=$3,
                   claimed_at=now(),revision=revision+1
-           FROM series se,dicom_devices d
-           WHERE w.id=$2 AND w.institution_id=$1 AND w.series_fk=se.id
+           FROM series se,studies st,dicom_devices d
+           WHERE w.id=$2 AND w.institution_id=$1 AND w.series_fk=se.id AND se.study_fk=st.id
              AND se.source_device_fk=d.id AND se.source_status='trusted' AND d.status='active'
              AND w.status='pending' AND w.revision=$4
              AND EXISTS(SELECT 1 FROM user_device_grants g
-                        WHERE g.user_fk=$3 AND g.device_fk=d.id)"#,
+                        WHERE g.user_fk=$3 AND g.device_fk=d.id)
+             AND NOT EXISTS(
+                    SELECT 1 FROM study_qc q WHERE q.institution_id=st.institution_id
+                      AND q.study_fk=st.id
+                      AND q.status IN ('qc_failed','waiting_resend','needs_manual_review')
+                  )"#,
     )
     .bind(institution_id)
     .bind(work_id)
@@ -754,7 +967,7 @@ pub async fn release_work_item(
              AND NOT EXISTS(SELECT 1 FROM diagnostic_reports r
                             JOIN diagnostic_report_series rs ON rs.report_fk=r.id
                             WHERE rs.series_fk=diagnostic_work_items.series_fk
-                              AND r.status IN ('draft','amending'))"#,
+                              AND r.status IN ('draft','returned','amending'))"#,
     )
     .bind(work_id)
     .bind(institution_id)
@@ -783,14 +996,19 @@ pub async fn assign_work_item(
     let changed = sqlx::query(
         r#"UPDATE diagnostic_work_items w SET status='claimed',assignee_fk=$3,claimed_at=now(),
                   revision=revision+1
-           FROM series se,dicom_devices d,users u
+           FROM series se,studies st,dicom_devices d,users u
            WHERE w.id=$1 AND w.institution_id=$2 AND w.revision=$4 AND w.series_fk=se.id
+             AND se.study_fk=st.id AND st.institution_id=$2
              AND se.source_device_fk=d.id AND se.source_status='trusted' AND d.status='active'
              AND u.id=$3 AND u.institution_id=$2 AND u.role='radiologist' AND u.is_active
              AND EXISTS(SELECT 1 FROM user_device_grants g WHERE g.user_fk=u.id AND g.device_fk=d.id)
+             AND NOT EXISTS(
+                 SELECT 1 FROM study_qc q WHERE q.institution_id=st.institution_id
+                   AND q.study_fk=st.id
+                   AND q.status IN ('qc_failed','waiting_resend','needs_manual_review'))
              AND NOT EXISTS(SELECT 1 FROM diagnostic_reports r
                  JOIN diagnostic_report_series rs ON rs.report_fk=r.id
-                 WHERE rs.series_fk=se.id AND r.status IN ('draft','amending'))"#,
+                 WHERE rs.series_fk=se.id AND r.status IN ('draft','returned','amending'))"#,
     ).bind(work_id).bind(institution_id).bind(doctor_id).bind(expected_revision)
       .execute(pool).await?.rows_affected();
     if changed == 0 {
@@ -840,7 +1058,7 @@ pub async fn create_report(
     }
     let mut tx = pool.begin().await?;
     let study_id: i64 = sqlx::query_scalar(
-        "SELECT id FROM studies WHERE institution_id=$1 AND study_instance_uid=$2",
+        "SELECT id FROM studies WHERE institution_id=$1 AND study_instance_uid=$2 FOR UPDATE",
     )
     .bind(institution_id)
     .bind(study_uid)
@@ -852,8 +1070,13 @@ pub async fn create_report(
         r#"SELECT se.id FROM series se
            JOIN dicom_devices d ON d.id=se.source_device_fk AND d.status='active'
            JOIN user_device_grants g ON g.device_fk=d.id AND g.user_fk=$3
+           JOIN users u ON u.id=$3 AND u.institution_id=$1 AND u.role='radiologist' AND u.is_active
            WHERE se.study_fk=$2 AND se.series_instance_uid=ANY($4)
-             AND se.source_status='trusted'"#,
+             AND se.source_status='trusted'
+             AND NOT EXISTS(
+                    SELECT 1 FROM study_qc q WHERE q.institution_id=$1 AND q.study_fk=$2
+                      AND q.status IN ('qc_failed','waiting_resend','needs_manual_review')
+                  )"#,
     )
     .bind(institution_id)
     .bind(study_id)
@@ -926,23 +1149,38 @@ pub async fn list_reports(
                   EXISTS(SELECT 1 FROM report_review_events e
                          WHERE e.report_fk=r.id AND e.action='reviewer_modified') reviewer_modified,
                   inst.review_required,
-                  EXISTS(SELECT 1 FROM user_permission_grants pg
-                         WHERE pg.user_fk=$3 AND pg.permission='review_report') can_review,
+                  EXISTS(SELECT 1 FROM user_permission_grants pg JOIN users reviewer ON reviewer.id=pg.user_fk
+                         WHERE pg.user_fk=$3 AND pg.permission='review_report'
+                           AND reviewer.institution_id=$1 AND reviewer.role='radiologist'
+                           AND reviewer.is_active) can_review,
                   r.created_at,r.updated_at
            FROM diagnostic_reports r JOIN studies st ON st.id=r.study_fk
            JOIN institutions inst ON inst.id=r.institution_id
            JOIN users au ON au.id=r.author_fk LEFT JOIN users ru ON ru.id=r.reviewer_fk
            WHERE r.institution_id=$1 AND st.study_instance_uid=$2
-             AND ($4 OR r.author_fk=$3 OR (
-               r.status IN ('submitted','under_review') AND EXISTS(
-                 SELECT 1 FROM user_permission_grants pg
-                 WHERE pg.user_fk=$3 AND pg.permission='review_report'
-               )
-             ) OR EXISTS(
-               SELECT 1 FROM diagnostic_report_series rs JOIN series se ON se.id=rs.series_fk
-               JOIN dicom_devices d ON d.id=se.source_device_fk AND d.status='active'
-               JOIN user_device_grants g ON g.device_fk=d.id AND g.user_fk=$3
-               WHERE rs.report_fk=r.id))
+             AND (NOT EXISTS(
+                    SELECT 1 FROM study_qc q WHERE q.institution_id=st.institution_id
+                      AND q.study_fk=st.id
+                      AND q.status IN ('qc_failed','waiting_resend','needs_manual_review')
+                  ) OR $4 OR EXISTS(
+                    SELECT 1 FROM users vu WHERE vu.id=$3 AND vu.institution_id=st.institution_id
+                      AND vu.is_active
+                      AND (vu.role='technician' OR (vu.role='radiologist' AND EXISTS(
+                        SELECT 1 FROM user_permission_grants pg
+                        WHERE pg.user_fk=vu.id AND pg.permission='view_abnormal_studies')))
+                  ))
+             AND ($4 OR (EXISTS(
+               SELECT 1 FROM diagnostic_report_series rs WHERE rs.report_fk=r.id)
+               AND NOT EXISTS(
+                 SELECT 1 FROM diagnostic_report_series rs JOIN series se ON se.id=rs.series_fk
+                 LEFT JOIN dicom_devices d ON d.id=se.source_device_fk
+                   AND d.institution_id=$1 AND d.status='active'
+                 LEFT JOIN user_device_grants g ON g.device_fk=d.id AND g.user_fk=$3
+                 WHERE rs.report_fk=r.id
+                   AND (se.study_fk<>r.study_fk OR se.source_status<>'trusted'
+                        OR d.id IS NULL OR g.user_fk IS NULL)))
+               OR (r.author_fk=$3 AND NOT EXISTS(
+                 SELECT 1 FROM diagnostic_report_series rs WHERE rs.report_fk=r.id)))
            ORDER BY r.updated_at DESC,r.id"#,
     )
     .bind(institution_id)
@@ -1144,7 +1382,7 @@ pub async fn update_report_draft(
                   is_positive=$9,
                   revision=revision+1
            FROM studies st WHERE r.id=$2 AND r.institution_id=$1 AND r.author_fk=$3
-             AND r.revision=$4 AND r.status IN ('draft','amending') AND st.id=r.study_fk
+             AND r.revision=$4 AND r.status IN ('draft','returned','amending') AND st.id=r.study_fk
            RETURNING r.id,st.study_instance_uid study_uid,r.author_fk author_id,
                      (SELECT COALESCE(display_name,username) FROM users WHERE id=r.author_fk) author_name,
                      r.reviewer_fk reviewer_id,
@@ -1181,12 +1419,14 @@ pub async fn submit_report(
     revision: i32,
 ) -> Result<(), DbError> {
     let mut tx = pool.begin().await?;
+    ensure_report_admission(&mut tx, institution_id, author_id, report_id, true, false).await?;
     let updated = sqlx::query(
         r#"UPDATE diagnostic_reports r
            SET status='submitted',submitted_at=now(),reviewer_fk=NULL,reviewed_at=NULL,
                review_comment=NULL,revision=revision+1
            WHERE r.id=$1 AND r.institution_id=$2 AND r.author_fk=$3 AND r.revision=$4
-             AND r.status IN ('draft','amending')
+             AND r.status IN ('draft','returned','amending')
+             AND (r.status<>'returned' OR r.updated_at>r.reviewed_at)
              AND btrim(r.findings)<>'' AND btrim(r.impression)<>''"#,
     )
     .bind(report_id)
@@ -1220,6 +1460,7 @@ pub async fn start_report_review(
     revision: i32,
 ) -> Result<(), DbError> {
     let mut tx = pool.begin().await?;
+    ensure_report_admission(&mut tx, institution_id, reviewer_id, report_id, true, true).await?;
     let updated = sqlx::query(
         r#"UPDATE diagnostic_reports
            SET status='under_review',reviewer_fk=$3,revision=revision+1
@@ -1249,6 +1490,70 @@ pub async fn start_report_review(
     Ok(())
 }
 
+/// 当前审核人把报告退回原作者修改。原因、状态变化、审核事件和审计原子提交。
+pub async fn return_report(
+    pool: &PgPool,
+    institution_id: i64,
+    report_id: Uuid,
+    reviewer_id: i64,
+    revision: i32,
+    reason: &str,
+) -> Result<(), DbError> {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Err(DbError::Invalid("退回原因不能为空".to_owned()));
+    }
+    if reason.chars().count() > 1024 {
+        return Err(DbError::Invalid("退回原因不能超过 1024 个字符".to_owned()));
+    }
+
+    let mut tx = pool.begin().await?;
+    ensure_report_admission(&mut tx, institution_id, reviewer_id, report_id, false, true).await?;
+    let study_uid: Option<String> = sqlx::query_scalar(
+        r#"UPDATE diagnostic_reports r
+           SET status='returned',reviewed_at=now(),review_comment=$5,revision=revision+1
+           FROM studies st
+           WHERE r.id=$1 AND r.institution_id=$2 AND r.reviewer_fk=$3 AND r.revision=$4
+             AND r.status='under_review' AND r.author_fk<>$3 AND st.id=r.study_fk
+           RETURNING st.study_instance_uid"#,
+    )
+    .bind(report_id)
+    .bind(institution_id)
+    .bind(reviewer_id)
+    .bind(revision)
+    .bind(reason)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let study_uid = study_uid.ok_or_else(|| {
+        DbError::Conflict("报告版本已变化、未由当前审核人领取或不可退回".to_owned())
+    })?;
+
+    sqlx::query(
+        r#"INSERT INTO report_review_events(report_fk,actor_fk,action,comment)
+           VALUES($1,$2,'returned',$3)"#,
+    )
+    .bind(report_id)
+    .bind(reviewer_id)
+    .bind(reason)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        r#"INSERT INTO audit_log(user_fk,username,action,outcome,study_instance_uid,detail)
+           SELECT u.id,u.username,'report_returned','success',$3,
+                  jsonb_build_object('report_id',$1::TEXT,'reason',$4)
+           FROM users u WHERE u.id=$2 AND u.institution_id=$5"#,
+    )
+    .bind(report_id)
+    .bind(reviewer_id)
+    .bind(study_uid)
+    .bind(reason)
+    .bind(institution_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// 审核通过并签发。若审核人修改内容，则内容、版本快照、事件与签发状态原子落库。
 #[allow(clippy::too_many_arguments)]
 pub async fn approve_report(
@@ -1272,6 +1577,7 @@ pub async fn approve_report(
         ));
     }
     let mut tx = pool.begin().await?;
+    ensure_report_admission(&mut tx, institution_id, reviewer_id, report_id, true, true).await?;
     let row = sqlx::query(
         r#"SELECT r.author_fk,r.findings,r.impression,r.recommendation,r.access_incomplete,
                   r.is_positive,r.pending_amendment_reason,

@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://github.com/LQ-1123/AETHERIS/releases">下载安装</a>
   ·
-  <a href="doc/releases/v0.3.0.md">发布说明</a>
+  <a href="doc/releases/v0.5.0.md">发布说明</a>
   ·
   <a href="doc/api-reference.md">API 参考</a>
   ·
@@ -21,12 +21,12 @@
 
 <p align="center">
 
-![Release](https://img.shields.io/badge/Release-v0.3.0-58b8c7)
+![Release](https://img.shields.io/badge/Release-v0.5.0-58b8c7)
 ![Rust](https://img.shields.io/badge/Rust-1.97%2B-e7e9eb?logo=rust&logoColor=white)
 ![Tauri](https://img.shields.io/badge/Tauri-2-58b8c7?logo=tauri&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-14%2B-336791?logo=postgresql&logoColor=white)
-![DICOM](https://img.shields.io/badge/DICOM-DIMSE%20%7C%20DICOMweb-58b8c7)
-![Platform](https://img.shields.io/badge/Desktop-Windows%20%7C%20macOS-e7e9eb)
+![DICOM](<https://img.shields.io/badge/DICOM-DIMSE%20%7C%20DICOMweb-58b8c7>)
+![Platform](<https://img.shields.io/badge/Desktop-Windows%20%7C%20macOS-e7e9eb>)
 ![License](https://img.shields.io/badge/License-MIT-58b8c7)
 
 </p>
@@ -39,24 +39,24 @@
 
 **AETHERIS** 是一套以 Rust PACS 核心和 Tauri 原生桌面应用为基础的自托管医学影像平台。它把 DICOM 接入、持久存储、患者检查队列、诊断可视化、检查申请单、报告书写、独立审核、机构管理和本地 AI 集成在同一套机构级系统中。
 
-| 产品界面 | 已交付工作流 |
-| --- | --- |
-| **PACS 核心** | DIMSE / DICOMweb 接入、元数据索引、影像对象持久存储、认证、审计、路由、生命周期任务和临床 API |
+| 产品界面             | 已交付工作流                                                                                                     |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| **PACS 核心**  | DIMSE / DICOMweb 接入、元数据索引、影像对象持久存储、认证、审计、路由、生命周期任务和临床 API                    |
 | **桌面阅片器** | 患者队列、本地 DICOM 打开、2D 阅片、多序列分屏、GPU 斜切 MPR、MIP/MinIP、体渲染、测量、标注、Mask 和本地 AI 分割 |
-| **临床工作台** | 检查申请、Study 匹配、独立报告窗口、草稿提交、独立审核、不可变签发版本、账号管理和工作量统计 |
+| **临床工作台** | 检查申请、Study 匹配、独立质控窗口、独立报告窗口、草稿提交、报告退回重审、不可变签发版本、账号管理和工作量统计   |
 
 Viewer 专注影像显示与交互；工作流状态和权限由服务端统一管理，并在机构范围内隔离和审计。
 
-## 最新版本 v0.3.0
+## 最新版本 v0.5.0 Phase 1
 
-v0.3.0 将患者检查队列、检查申请、影像阅片、报告书写、独立审核、账号管理和工作量统计连成一套完整桌面工作流。
+v0.5.0 Phase 1 在 v0.4.x 基础上补齐 Study 影像质控和报告退回原作者修改两个临床断点。源码、迁移、API、工程测试和桌面质控窗口验收已同步；macOS/Windows 安装包仍需在对应发布流水线生成并完成安装验证。
 
-| 平台 | 安装包 | SHA-256 |
-| --- | --- | --- |
-| macOS Apple Silicon | [AETHERIS_0.3.0_aarch64.dmg](https://github.com/LQ-1123/AETHERIS/releases/download/v0.3.0/AETHERIS_0.3.0_aarch64.dmg) | `f454761759d07acca4bccaf9d0a1af447425a9edaaebbf12c98719d8782dfa78` |
-| Windows 10/11 x64 | [AETHERIS-Setup-0.3.0-x64.exe](https://github.com/LQ-1123/AETHERIS/releases/download/v0.3.0/AETHERIS-Setup-0.3.0-x64.exe) | `a926a5c479071f6b9d41722fa3a9c6915047e3b733ce98e86e198df4b614ea67` |
+| 交付物                               | 状态                                               |  |
+| ------------------------------------ | -------------------------------------------------- | - |
+| 源码、迁移、API、权限和工程检查      | 已完成，见[v0.5.0 发布说明](doc/releases/v0.5.0.md) |  |
+| macOS/Windows 安装包、签名和 SHA-256 | 待对应平台发布流水线生成与安装验证                 |  |
 
-两个桌面安装包都包含 Viewer、`pacsd` 和本地 PostgreSQL 运行环境。完整变更与验证记录见 [v0.3.0 发布说明](doc/releases/v0.3.0.md)。
+Phase 1 仍应与医院核心 PACS 并行运行，不能替代核心 PACS 或作为唯一正式诊断依据。
 
 ## 临床工作流
 
@@ -123,6 +123,8 @@ v0.3.0 将患者检查队列、检查申请、影像阅片、报告书写、独�
 报告在独立桌面窗口中打开，影像交互不会被报告表单打断。一份报告对应一次检查，包含结构化影像所见、意见、建议、阳性标记、报告模板、关联申请信息和完整审核时间线。
 
 机构开启审核闭环后，报告医生可以**保存草稿**或**提交审核**。拥有 `review_report` 权限的审核人开始审核后，可以直接签发原报告，也可以修改后签发。系统保留报告医生、审核医生、审核意见、审计事件和不可变签发版本；报告作者不能审核自己的报告。
+
+审核人可以填写原因将报告退回原作者修改。退回期间只有原作者可以编辑，修改后必须重新提交审核；旧的作者直签入口不能绕过审核。影像质控由独立技师窗口处理，明确异常 Study 会从普通医生诊断入口退出；异常查看权不会授予领取、写报告或签发权限。
 
 <table>
   <tr>
@@ -192,16 +194,16 @@ Rust 服务统一承载 DIMSE、DICOMweb、认证和临床 API。PostgreSQL 保�
 
 此处只列出已经交付的协议能力。
 
-| 协议族 | 服务 | 已交付行为 |
-| --- | --- | --- |
-| DIMSE | C-ECHO SCP | 连通性验证 |
-| DIMSE | C-STORE SCP | 持久接收 DICOM 对象并协商传输语法，包括 RLE Lossless |
-| DIMSE | C-FIND SCP | 患者、检查、序列和实例层级查询 |
-| DIMSE | C-MOVE SCP / SCU | Study Root 检索、目的 AE 白名单与 C-STORE 回传入库 |
-| DIMSE | C-GET SCP | 同一 association 内的 Study Root 检索与子操作计数 |
-| DICOMweb | QIDO-RS | 认证后按机构范围查询元数据 |
-| DICOMweb | WADO-RS | 认证后取回对象、实例、元数据和帧 |
-| DICOMweb | STOW-RS | Multipart DICOM Part 10 接入 |
+| 协议族   | 服务             | 已交付行为                                           |
+| -------- | ---------------- | ---------------------------------------------------- |
+| DIMSE    | C-ECHO SCP       | 连通性验证                                           |
+| DIMSE    | C-STORE SCP      | 持久接收 DICOM 对象并协商传输语法，包括 RLE Lossless |
+| DIMSE    | C-FIND SCP       | 患者、检查、序列和实例层级查询                       |
+| DIMSE    | C-MOVE SCP / SCU | Study Root 检索、目的 AE 白名单与 C-STORE 回传入库   |
+| DIMSE    | C-GET SCP        | 同一 association 内的 Study Root 检索与子操作计数    |
+| DICOMweb | QIDO-RS          | 认证后按机构范围查询元数据                           |
+| DICOMweb | WADO-RS          | 认证后取回对象、实例、元数据和帧                     |
+| DICOMweb | STOW-RS          | Multipart DICOM Part 10 接入                         |
 
 服务端保留原始 DICOM 字节，兼容常见字符集差异，执行幂等索引，并在持久存储路径成功后才确认 C-STORE 对象接收。
 
@@ -211,10 +213,10 @@ Rust 服务统一承载 DIMSE、DICOMweb、认证和临床 API。PostgreSQL 保�
 
 从 [GitHub Releases](https://github.com/LQ-1123/AETHERIS/releases) 下载当前 DMG 或 EXE。桌面安装包通过 AETHERIS 应用初始化并启动本地 PACS 运行栈：
 
-| 平台 | 应用数据 |
-| --- | --- |
-| macOS Apple Silicon | 应用程序包和随应用分发的本地服务运行栈 |
-| Windows 10/11 x64 | 程序位于 `C:\Program Files\AETHERIS`；数据库、影像、配置和日志位于 `C:\ProgramData\AETHERIS` |
+| 平台                | 应用数据                                                                                        |
+| ------------------- | ----------------------------------------------------------------------------------------------- |
+| macOS Apple Silicon | 应用程序包和随应用分发的本地服务运行栈                                                          |
+| Windows 10/11 x64   | 程序位于`C:\Program Files\AETHERIS`；数据库、影像、配置和日志位于 `C:\ProgramData\AETHERIS` |
 
 ### Docker 服务栈
 
@@ -266,7 +268,7 @@ Windows 一体化安装器可通过手动触发的 [Build Windows Installer](.gi
 
 ## 工程验证
 
-仓库 CI 执行格式检查、Lint、单元与集成测试、PostgreSQL 数据库测试和 DCMTK 真实互操作流量。v0.3.0 发布记录同时包含桌面前端测试和安装包完整性验证。
+仓库 CI 执行格式检查、Lint、单元与集成测试、PostgreSQL 数据库测试和 DCMTK 真实互操作流量。v0.5.0 Phase 1 发布记录同时包含 Viewer 前端、Tauri 检查和质控窗口视觉验收；安装包完整性仍需对应平台流水线验证。
 
 ```bash
 cargo fmt --all -- --check
@@ -281,7 +283,7 @@ npm test
 
 ## 文档
 
-- [v0.3.0 发布说明](doc/releases/v0.3.0.md)
+- [v0.5.0 发布说明](doc/releases/v0.5.0.md)
 - [临床与管理 API 参考](doc/api-reference.md)
 - [系统介绍与工程设计](doc/remote-pacs-system-introduction.md)
 - [已实现功能总结](doc/system-function-summary.md)

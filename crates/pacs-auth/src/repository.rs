@@ -114,7 +114,12 @@ pub async fn has_permission_grant(
     permission: Permission,
 ) -> Result<bool, RepoError> {
     Ok(sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM user_permission_grants WHERE user_fk=$1 AND permission=$2)",
+        r#"SELECT EXISTS(
+             SELECT 1 FROM user_permission_grants g JOIN users u ON u.id=g.user_fk
+             WHERE g.user_fk=$1 AND g.permission=$2 AND u.is_active
+               AND ((g.permission='review_report' AND u.role='radiologist')
+                 OR (g.permission='view_abnormal_studies'
+                     AND u.role IN ('admin','radiologist','technician'))))"#,
     )
     .bind(user_id)
     .bind(permission.as_str())
@@ -140,7 +145,7 @@ pub async fn list_permission_grants(
     .await?)
 }
 
-/// 原子替换用户的显式权限授予。当前仅开放报告审核权限。
+/// 原子替换用户的显式权限授予。
 pub async fn replace_permission_grants(
     pool: &PgPool,
     institution_id: i64,
@@ -163,9 +168,14 @@ pub async fn replace_permission_grants(
         .execute(&mut *tx)
         .await?;
     for permission in permissions {
-        if permission == Permission::ReviewReport.as_str()
-            && matches!(target_role.as_str(), "admin" | "radiologist")
-        {
+        let allowed = match permission.as_str() {
+            "review_report" => target_role == "radiologist",
+            "view_abnormal_studies" => {
+                matches!(target_role.as_str(), "admin" | "radiologist" | "technician")
+            }
+            _ => false,
+        };
+        if allowed {
             sqlx::query(
                 r#"INSERT INTO user_permission_grants(user_fk,permission,granted_by)
                    VALUES($1,$2,$3)"#,

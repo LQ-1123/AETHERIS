@@ -109,6 +109,7 @@ try {
     document.getElementById('rw-submit').hidden = true;
     document.getElementById('rw-approve').hidden = false;
     document.getElementById('rw-modify').hidden = false;
+    document.getElementById('rw-return').hidden = false;
     document.getElementById('rw-review-comment-row').hidden = false;
     document.getElementById('rw-review-comment').value = '影像所见表述可更精确';
     document.getElementById('rw-findings').contentEditable = 'false';
@@ -122,9 +123,34 @@ try {
   assert.equal(await page.locator('#rw-submit').isVisible(), false);
   assert.equal(await page.locator('#rw-approve').isVisible(), true);
   assert.equal(await page.locator('#rw-modify').isVisible(), true);
+  assert.equal(await page.locator('#rw-return').isVisible(), true);
   assert.equal(await page.locator('#rw-findings').getAttribute('contenteditable'), 'false');
   assert.equal(await page.locator('#rw-review-comment-row').isVisible(), true);
   await page.screenshot({ path: `${outputDirectory}/standalone-reviewer-report.png` });
+
+  await page.evaluate(() => {
+    const set = (id, value) => { document.getElementById(id).textContent = value; };
+    set('rw-title', '诊断报告 · 陈晓华 · 已退回');
+    set('rw-status', '已退回');
+    document.getElementById('rw-status').dataset.status = 'returned';
+    set('rw-workitem-text', '已退回作者修改');
+    document.getElementById('rw-approve').hidden = true;
+    document.getElementById('rw-modify').hidden = true;
+    document.getElementById('rw-return').hidden = true;
+    document.getElementById('rw-save').hidden = false;
+    document.getElementById('rw-submit').hidden = false;
+    document.getElementById('rw-findings').contentEditable = 'true';
+    document.getElementById('rw-impression').contentEditable = 'true';
+    document.getElementById('rw-review-comment-row').hidden = false;
+    document.getElementById('rw-review-comment').value = '请补充与既往检查的对比描述';
+  });
+  assert.equal(await page.locator('#rw-status').getAttribute('data-status'), 'returned');
+  assert.equal(await page.locator('#rw-save').isVisible(), true);
+  assert.equal(await page.locator('#rw-submit').isVisible(), true);
+  assert.equal(await page.locator('#rw-return').isVisible(), false);
+  assert.equal(await page.locator('#rw-findings').getAttribute('contenteditable'), 'true');
+  assert.equal(await page.locator('#rw-review-comment').evaluate((node) => node.value), '请补充与既往检查的对比描述');
+  await page.screenshot({ path: `${outputDirectory}/standalone-returned-report.png` });
 
   const metrics = await page.evaluate(() => ({
     viewportWidth: window.innerWidth,

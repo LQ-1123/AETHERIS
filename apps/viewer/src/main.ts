@@ -147,6 +147,14 @@ window.addEventListener('DOMContentLoaded', () => {
     void import('./report-window').then(({ ReportWindow }) => new ReportWindow().init());
     return;
   }
+  if (new URLSearchParams(window.location.search).get('mode') === 'qc') {
+    const login = document.getElementById('login-screen');
+    const shell = document.getElementById('app-shell');
+    if (login) login.hidden = true;
+    if (shell) shell.style.display = 'none';
+    void import('./qc-window').then(({ QcWindow }) => new QcWindow().init());
+    return;
+  }
   if (import.meta.env.DEV && import.meta.env.VITE_QUEUE_ACCEPTANCE === '1') {
     void import('./queue-acceptance').then(({ installQueueAcceptanceMock }) => {
       installQueueAcceptanceMock();

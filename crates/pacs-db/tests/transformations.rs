@@ -7,8 +7,9 @@ use pacs_core::fixture::{ct_instance, unique_uid};
 use pacs_core::{InstanceMetadata, Uid, extract_metadata, normalize_person_name};
 use pacs_db::{
     ActivatedVersion, DbError, NewPreviewJob, StorageRecord, TargetType, TransformMode,
-    TransformSource, TransformTarget, activate_clinical_job, claim_job, create_preview_job,
-    ingest_instance, list_revisions, queue_preview_job, select_transform_sources,
+    TransformSource, TransformTarget, activate_clinical_job, can_edit_transform_sources, claim_job,
+    create_preview_job, ingest_instance, list_revisions, queue_preview_job,
+    select_transform_sources,
 };
 use serde_json::Value;
 use sqlx::migrate::MigrateDatabase;
@@ -83,6 +84,53 @@ async fn user(pool: &PgPool) -> i64 {
     .expect("应能创建测试用户")
 }
 
+async fn technician(pool: &PgPool) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO users (institution_id, username, password_hash, role)
+         VALUES (1, $1, 'unused-test-hash', 'technician') RETURNING id",
+    )
+    .bind(format!("transform-tech-{}", Uuid::new_v4()))
+    .fetch_one(pool)
+    .await
+    .expect("应能创建技师用户")
+}
+
+async fn trusted_device_for_series(pool: &PgPool, series_id: i64, granted_to: Option<i64>) -> Uuid {
+    let device_id = Uuid::new_v4();
+    let device_suffix = device_id.simple().to_string();
+    sqlx::query(
+        "INSERT INTO dicom_devices
+            (id, institution_id, name, calling_ae_title, source_ip, status)
+         VALUES ($1, 1, $2, $3, '127.0.0.1', 'active')",
+    )
+    .bind(device_id)
+    .bind(format!("transform-device-{device_id}"))
+    .bind(format!("TR-{}", &device_suffix[..8]))
+    .execute(pool)
+    .await
+    .expect("应能创建测试设备");
+    sqlx::query("UPDATE series SET source_device_fk=$1, source_status='trusted' WHERE id=$2")
+        .bind(device_id)
+        .bind(series_id)
+        .execute(pool)
+        .await
+        .expect("应能标记测试序列来源");
+    if let Some(user_id) = granted_to {
+        let admin_id = user(pool).await;
+        sqlx::query(
+            "INSERT INTO user_device_grants (user_fk, device_fk, granted_by)
+             VALUES ($1, $2, $3)",
+        )
+        .bind(user_id)
+        .bind(device_id)
+        .bind(admin_id)
+        .execute(pool)
+        .await
+        .expect("应能授予测试设备权限");
+    }
+    device_id
+}
+
 async fn running_job(
     pool: &PgPool,
     user_id: i64,
@@ -119,6 +167,115 @@ async fn running_job(
         .expect("基础修订未变化时应能确认");
     claim_job(pool, 1, id).await.expect("应能领取任务");
     id
+}
+
+#[tokio::test]
+async fn technician_transform_requires_a_grant_for_every_source_series() {
+    let pool = require_db!();
+    let metadata = fresh_metadata();
+    let ingested = ingest(&pool, &metadata, 0x91).await;
+    let technician_id = technician(&pool).await;
+    let source = select_transform_sources(
+        &pool,
+        1,
+        &TransformTarget {
+            target_type: TargetType::Patient,
+            key: ingested.patient_id.to_string(),
+        },
+    )
+    .await
+    .unwrap()
+    .remove(0);
+    trusted_device_for_series(&pool, source.series_pk, None).await;
+
+    assert!(
+        !can_edit_transform_sources(&pool, 1, technician_id, &[source.series_pk])
+            .await
+            .unwrap()
+    );
+
+    let device_id =
+        sqlx::query_scalar::<_, Uuid>("SELECT source_device_fk FROM series WHERE id=$1")
+            .bind(source.series_pk)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let admin_id = user(&pool).await;
+    sqlx::query(
+        "INSERT INTO user_device_grants (user_fk, device_fk, granted_by)
+         VALUES ($1, $2, $3)",
+    )
+    .bind(technician_id)
+    .bind(device_id)
+    .bind(admin_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        can_edit_transform_sources(&pool, 1, technician_id, &[source.series_pk])
+            .await
+            .unwrap()
+    );
+
+    sqlx::query("DELETE FROM user_device_grants WHERE user_fk=$1 AND device_fk=$2")
+        .bind(technician_id)
+        .bind(device_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        !can_edit_transform_sources(&pool, 1, technician_id, &[source.series_pk])
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn confirm_rechecks_device_grant_after_preview() {
+    let pool = require_db!();
+    let metadata = fresh_metadata();
+    let ingested = ingest(&pool, &metadata, 0xA1).await;
+    let technician_id = technician(&pool).await;
+    let target = TransformTarget {
+        target_type: TargetType::Patient,
+        key: ingested.patient_id.to_string(),
+    };
+    let sources = select_transform_sources(&pool, 1, &target).await.unwrap();
+    let device_id =
+        trusted_device_for_series(&pool, sources[0].series_pk, Some(technician_id)).await;
+    let job_id = Uuid::new_v4();
+    let token = [0xA2; 32];
+    create_preview_job(
+        &pool,
+        NewPreviewJob {
+            id: job_id,
+            institution_id: 1,
+            user_id: technician_id,
+            username: "transform-tech",
+            mode: TransformMode::ClinicalCorrection,
+            target: &target,
+            rules: &Value::Array(Vec::new()),
+            reason: "confirm authorization test",
+            confirmation_hash: &token,
+            confirmation_expires_at: Utc::now() + Duration::minutes(5),
+            preview: &serde_json::json!({}),
+            pixel_risk: "safe",
+        },
+        &sources,
+    )
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM user_device_grants WHERE user_fk=$1 AND device_fk=$2")
+        .bind(technician_id)
+        .bind(device_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let error = queue_preview_job(&pool, 1, technician_id, job_id, &token)
+        .await
+        .expect_err("撤销设备授权后不能确认旧预览");
+    assert!(matches!(error, DbError::Conflict(_)));
 }
 
 fn revised(
@@ -184,7 +341,7 @@ async fn activation_creates_a_revision_and_preserves_original_digest() {
     .await
     .expect("应原子激活新修订");
 
-    let revisions = list_revisions(&pool, 1, source.logical_instance_id)
+    let revisions = list_revisions(&pool, 1, user_id, source.logical_instance_id)
         .await
         .unwrap();
     assert_eq!(revisions.len(), 2);
@@ -410,7 +567,7 @@ async fn rollback_derives_version_three_from_selected_history() {
     )
     .await
     .unwrap();
-    let revisions = list_revisions(&pool, 1, logical_id).await.unwrap();
+    let revisions = list_revisions(&pool, 1, user_id, logical_id).await.unwrap();
     assert_eq!(revisions[0].version_number, 3);
     assert_eq!(revisions[0].source_version_id, Some(original_version));
     assert_eq!(revisions[0].derivation_kind, "rollback");
