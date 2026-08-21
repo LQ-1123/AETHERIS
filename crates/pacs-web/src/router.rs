@@ -14,7 +14,7 @@ use chrono::{Duration, Utc};
 use pacs_auth::service_accounts::{ApiScope, ServiceIdentity};
 use pacs_auth::{AuthService, Identity, Permission};
 use pacs_db::{BackgroundJob, JobKind, RouteDestination, RouteProtocol};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -37,6 +37,7 @@ pub fn routes(state: WebState, auth: Arc<AuthService>) -> Router {
             post(approve_destination),
         )
         .route("/router/peers", get(list_observed_peers))
+        .route("/router/peers/{id}/adopt", post(adopt_observed_peer))
         .route("/router/series", get(list_routable_series))
         .route("/router/rules", get(list_rules).post(create_rule))
         .route("/router/rules/{id}", put(update_rule).delete(delete_rule))
@@ -95,9 +96,43 @@ fn actor(user: Option<&Extension<Identity>>) -> Option<i64> {
     user.map(|Extension(value)| value.user_id)
 }
 
+fn audit_entry(
+    user: Option<&Extension<Identity>>,
+    service: Option<&Extension<ServiceIdentity>>,
+) -> Option<pacs_auth::audit::Entry> {
+    user.map(|Extension(value)| {
+        pacs_auth::audit::Entry::for_user(value.user_id, &value.username, value.role)
+    })
+    .or_else(|| {
+        service.map(|Extension(value)| pacs_auth::audit::Entry::for_attempted_username(&value.name))
+    })
+}
+
+async fn audit_router_configuration(
+    state: &WebState,
+    user: Option<&Extension<Identity>>,
+    service: Option<&Extension<ServiceIdentity>>,
+    operation: &str,
+    detail: Value,
+) {
+    let Some(entry) = audit_entry(user, service) else {
+        return;
+    };
+    pacs_auth::audit::record(
+        &state.pool,
+        pacs_auth::audit::Action::RouterConfigurationChanged,
+        pacs_auth::audit::Outcome::Success,
+        entry.with_detail(json!({"operation": operation, "router": detail})),
+    )
+    .await;
+}
+
 #[derive(Debug, Deserialize)]
 struct DestinationInput {
     name: String,
+    /// None = omitted (preserve on update), Some(None) = explicitly unlink.
+    #[serde(default, deserialize_with = "deserialize_optional_device_id")]
+    device_id: Option<Option<Uuid>>,
     protocol: RouteProtocol,
     #[serde(default = "default_true")]
     enabled: bool,
@@ -112,15 +147,23 @@ struct DestinationInput {
     ca_pem: Option<String>,
 }
 
+fn deserialize_optional_device_id<'de, D>(deserializer: D) -> Result<Option<Option<Uuid>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<Uuid>::deserialize(deserializer).map(Some)
+}
+
 fn default_true() -> bool {
     true
 }
 
 impl DestinationInput {
-    fn as_db(&self) -> pacs_db::RouteDestinationInput<'_> {
+    fn as_db(&self, device_id: Option<Uuid>) -> pacs_db::RouteDestinationInput<'_> {
         let dimse = self.protocol == RouteProtocol::Dimse;
         pacs_db::RouteDestinationInput {
             name: &self.name,
+            device_id,
             protocol: self.protocol,
             enabled: self.enabled,
             host: dimse.then_some(self.host.as_deref()).flatten(),
@@ -155,12 +198,21 @@ async fn create_destination(
     service: Option<Extension<ServiceIdentity>>,
     Json(input): Json<DestinationInput>,
 ) -> Result<(StatusCode, Json<RouteDestination>), RouterError> {
+    let institution_id = institution(user.as_ref(), service.as_ref())?;
     let destination = pacs_db::create_route_destination(
         &state.pool,
-        institution(user.as_ref(), service.as_ref())?,
-        input.as_db(),
+        institution_id,
+        input.as_db(input.device_id.flatten()),
     )
     .await?;
+    audit_router_configuration(
+        &state,
+        user.as_ref(),
+        service.as_ref(),
+        "destination_created",
+        json!({"institution_id": institution_id, "destination_id": destination.id, "device_id": destination.device_id}),
+    )
+    .await;
     Ok((StatusCode::CREATED, Json(destination)))
 }
 
@@ -171,15 +223,31 @@ async fn update_destination(
     service: Option<Extension<ServiceIdentity>>,
     Json(input): Json<DestinationInput>,
 ) -> Result<Json<RouteDestination>, RouterError> {
-    Ok(Json(
-        pacs_db::update_route_destination(
-            &state.pool,
-            institution(user.as_ref(), service.as_ref())?,
-            id,
-            input.as_db(),
-        )
-        .await?,
-    ))
+    let institution_id = institution(user.as_ref(), service.as_ref())?;
+    let resolved_device_id = match input.device_id {
+        Some(value) => value,
+        None => {
+            pacs_db::get_route_destination(&state.pool, institution_id, id)
+                .await?
+                .device_id
+        }
+    };
+    let destination = pacs_db::update_route_destination(
+        &state.pool,
+        institution_id,
+        id,
+        input.as_db(resolved_device_id),
+    )
+    .await?;
+    audit_router_configuration(
+        &state,
+        user.as_ref(),
+        service.as_ref(),
+        "destination_updated",
+        json!({"institution_id": institution_id, "destination_id": destination.id, "device_id": destination.device_id}),
+    )
+    .await;
+    Ok(Json(destination))
 }
 
 async fn delete_destination(
@@ -188,13 +256,16 @@ async fn delete_destination(
     user: Option<Extension<Identity>>,
     service: Option<Extension<ServiceIdentity>>,
 ) -> Result<StatusCode, RouterError> {
-    if pacs_db::delete_route_destination(
-        &state.pool,
-        institution(user.as_ref(), service.as_ref())?,
-        id,
-    )
-    .await?
-    {
+    let institution_id = institution(user.as_ref(), service.as_ref())?;
+    if pacs_db::delete_route_destination(&state.pool, institution_id, id).await? {
+        audit_router_configuration(
+            &state,
+            user.as_ref(),
+            service.as_ref(),
+            "destination_deleted",
+            json!({"institution_id": institution_id, "destination_id": id}),
+        )
+        .await;
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(RouterError::NotFound)
@@ -224,6 +295,14 @@ async fn test_destination(
         result.as_ref().err().map(String::as_str),
     )
     .await?;
+    audit_router_configuration(
+        &state,
+        user.as_ref(),
+        service.as_ref(),
+        "destination_tested",
+        json!({"institution_id": institution_id, "destination_id": id, "status": updated.status}),
+    )
+    .await;
     Ok(Json(updated))
 }
 
@@ -238,17 +317,24 @@ async fn approve_destination(
     let started = Instant::now();
     let result = check_destination(&destination).await;
     let latency = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
-    Ok(Json(
-        pacs_db::record_destination_health(
-            &state.pool,
-            institution_id,
-            id,
-            result.is_ok(),
-            latency,
-            result.as_ref().err().map(String::as_str),
-        )
-        .await?,
-    ))
+    let updated = pacs_db::record_destination_health(
+        &state.pool,
+        institution_id,
+        id,
+        result.is_ok(),
+        latency,
+        result.as_ref().err().map(String::as_str),
+    )
+    .await?;
+    audit_router_configuration(
+        &state,
+        Some(&user),
+        None,
+        "destination_approved",
+        json!({"institution_id": institution_id, "destination_id": id, "status": updated.status}),
+    )
+    .await;
+    Ok(Json(updated))
 }
 
 #[derive(Debug, Deserialize)]
@@ -270,6 +356,39 @@ async fn list_observed_peers(
         )
         .await?,
     ))
+}
+
+#[derive(Debug, Deserialize)]
+struct AdoptPeerInput {
+    name: Option<String>,
+    modality_hint: Option<String>,
+}
+
+async fn adopt_observed_peer(
+    State(state): State<WebState>,
+    Path(peer_id): Path<i64>,
+    user: Option<Extension<Identity>>,
+    Json(input): Json<AdoptPeerInput>,
+) -> Result<Json<pacs_db::DicomDevice>, RouterError> {
+    let user = user.ok_or(RouterError::Forbidden)?;
+    let device = pacs_db::adopt_observed_dicom_peer(
+        &state.pool,
+        user.institution_id,
+        peer_id,
+        input.name.as_deref().unwrap_or_default(),
+        input.modality_hint.as_deref(),
+    )
+    .await?;
+    pacs_auth::audit::record(
+        &state.pool,
+        pacs_auth::audit::Action::DeviceRegistered,
+        pacs_auth::audit::Outcome::Success,
+        pacs_auth::audit::Entry::for_user(user.user_id, &user.username, user.role).with_detail(
+            json!({"device_id": device.id, "peer_id": peer_id, "source": "observed_peer"}),
+        ),
+    )
+    .await;
+    Ok(Json(device))
 }
 
 async fn list_routable_series(
@@ -617,9 +736,11 @@ async fn run_delivery(state: &WebState, job: &BackgroundJob) -> Result<Value, Ro
 
 async fn check_destination(destination: &RouteDestination) -> Result<(), String> {
     match destination.protocol {
-        RouteProtocol::Dimse => pacs_dimse::c_echo(&dimse_config(destination)?)
-            .await
-            .map_err(|e| e.to_string()),
+        RouteProtocol::Dimse => {
+            let mut config = dimse_config(destination)?;
+            config.timeout = StdDuration::from_secs(5);
+            pacs_dimse::c_echo(&config).await.map_err(|e| e.to_string())
+        }
         RouteProtocol::Stow => {
             let client = stow_client(destination)?;
             let mut request = client.request(
@@ -674,7 +795,7 @@ fn dimse_config(destination: &RouteDestination) -> Result<pacs_dimse::DimseClien
 fn stow_client(destination: &RouteDestination) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(StdDuration::from_secs(10))
-        .timeout(StdDuration::from_secs(120));
+        .timeout(StdDuration::from_secs(5));
     if let Some(pem) = &destination.ca_pem {
         let cert = reqwest::Certificate::from_pem(pem.as_bytes())
             .map_err(|e| format!("CA 证书无效: {e}"))?;
@@ -790,6 +911,9 @@ mod tests {
             id: Uuid::nil(),
             institution_id: 1,
             name: "STOW test".to_owned(),
+            device_id: None,
+            device_name: None,
+            device_status: None,
             protocol: RouteProtocol::Stow,
             enabled: true,
             approval_status: "approved".to_owned(),

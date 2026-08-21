@@ -47,6 +47,7 @@ async fn destinations_rules_and_deliveries_are_institution_scoped_and_idempotent
         1,
         RouteDestinationInput {
             name: &format!("DCMTK-{}", uuid::Uuid::new_v4()),
+            device_id: None,
             protocol: RouteProtocol::Dimse,
             enabled: true,
             host: Some("127.0.0.1"),
@@ -62,11 +63,113 @@ async fn destinations_rules_and_deliveries_are_institution_scoped_and_idempotent
     .await
     .unwrap();
     assert_eq!(destination.approval_status, "pending");
+    let linked_ae =
+        format!("LINK_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]).to_uppercase();
+    let linked_device = pacs_db::register_device(
+        &pool,
+        1,
+        "Linked Router Device",
+        &linked_ae,
+        "10.0.0.42",
+        Some("CT"),
+    )
+    .await
+    .unwrap();
+    let linked_device = pacs_db::approve_device(
+        &pool,
+        1,
+        linked_device.id,
+        pacs_db::ApproveDevice {
+            name: "Linked Router Device",
+            modality_hint: Some("CT"),
+        },
+        1,
+    )
+    .await
+    .unwrap();
+    let linked_destination = pacs_db::create_route_destination(
+        &pool,
+        1,
+        RouteDestinationInput {
+            name: &format!("LINKED-{}", uuid::Uuid::new_v4()),
+            device_id: Some(linked_device.id),
+            protocol: RouteProtocol::Dimse,
+            enabled: true,
+            host: None,
+            port: Some(11112),
+            called_ae_title: None,
+            calling_ae_title: Some("REMOTE_PACS"),
+            use_tls: false,
+            stow_url: None,
+            auth_token: None,
+            ca_pem: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(linked_destination.device_id, Some(linked_device.id));
+    assert_eq!(linked_destination.device_status.as_deref(), Some("active"));
+    assert_eq!(linked_destination.host.as_deref(), Some("10.0.0.42"));
+    assert_eq!(
+        linked_destination.called_ae_title.as_deref(),
+        Some(linked_ae.as_str())
+    );
+    assert_eq!(
+        linked_destination.calling_ae_title.as_deref(),
+        Some("REMOTE_PACS")
+    );
+    let cross_institution_link = pacs_db::create_route_destination(
+        &pool,
+        institution_two,
+        RouteDestinationInput {
+            name: "CROSS-INSTITUTION",
+            device_id: Some(linked_device.id),
+            protocol: RouteProtocol::Dimse,
+            enabled: true,
+            host: None,
+            port: Some(11112),
+            called_ae_title: None,
+            calling_ae_title: Some("REMOTE_PACS"),
+            use_tls: false,
+            stow_url: None,
+            auth_token: None,
+            ca_pem: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        cross_institution_link,
+        Err(pacs_db::DbError::NotFound)
+    ));
+    let linked_delete = sqlx::query("DELETE FROM dicom_devices WHERE institution_id=$1 AND id=$2")
+        .bind(1_i64)
+        .bind(linked_device.id)
+        .execute(&pool)
+        .await;
+    assert!(
+        linked_delete.is_err(),
+        "关联 Router 目的地时必须拒绝物理删除设备"
+    );
+    let approved_linked = pacs_db::approve_route_destination(&pool, 1, linked_destination.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        approved_linked.device_name.as_deref(),
+        Some("Linked Router Device")
+    );
+    assert_eq!(approved_linked.device_status.as_deref(), Some("active"));
+    let checked_linked =
+        pacs_db::record_destination_health(&pool, 1, linked_destination.id, true, 12, None)
+            .await
+            .unwrap();
+    assert_eq!(checked_linked.device_id, Some(linked_device.id));
+    assert_eq!(checked_linked.device_status.as_deref(), Some("active"));
     pacs_db::create_route_destination(
         &pool,
         institution_two,
         RouteDestinationInput {
             name: "OTHER",
+            device_id: None,
             protocol: RouteProtocol::Stow,
             enabled: true,
             host: None,
@@ -201,6 +304,15 @@ async fn destinations_rules_and_deliveries_are_institution_scoped_and_idempotent
     pacs_db::delete_route_destination(&pool, 1, destination.id)
         .await
         .unwrap();
+    pacs_db::delete_route_destination(&pool, 1, linked_destination.id)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM dicom_devices WHERE institution_id=$1 AND id=$2")
+        .bind(1_i64)
+        .bind(linked_device.id)
+        .execute(&pool)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -277,4 +389,22 @@ async fn observed_peers_track_associations_and_remain_institution_scoped() {
             .active_associations,
         0
     );
+
+    let adopted =
+        pacs_db::adopt_observed_dicom_peer(&pool, 1, peer.id, "采纳的观测设备", Some("CT"))
+            .await
+            .unwrap();
+    assert_eq!(adopted.status, "pending");
+    let adopted_again =
+        pacs_db::adopt_observed_dicom_peer(&pool, 1, peer.id, "忽略的重复名称", None)
+            .await
+            .unwrap();
+    assert_eq!(adopted_again.id, adopted.id);
+    let cross_institution_adoption =
+        pacs_db::adopt_observed_dicom_peer(&pool, institution_two, peer.id, "不应跨机构采纳", None)
+            .await;
+    assert!(matches!(
+        cross_institution_adoption,
+        Err(pacs_db::DbError::NotFound)
+    ));
 }

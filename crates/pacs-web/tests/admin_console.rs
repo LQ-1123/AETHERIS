@@ -60,6 +60,154 @@ async fn admin_token(pool: &PgPool, secret: &[u8], prefix: &str) -> (String, i64
     (token, user_id)
 }
 
+#[tokio::test]
+async fn router_destination_can_link_and_unlink_an_active_device_via_http() {
+    let Some(pool) = pool().await else { return };
+    let secret = b"admin-router-link-secret-at-least-32";
+    let (token, admin_id) = admin_token(&pool, secret, "admin-router-link").await;
+    let auth = Arc::new(AuthService::new(pool.clone(), secret).unwrap());
+    let app = pacs_web::router_routes(pacs_web::WebState::new(pool.clone()), auth);
+
+    let suffix = Uuid::new_v4().simple().to_string();
+    let ae_title = format!("HTTP{}", &suffix[..8]).to_uppercase();
+    let device = pacs_db::register_device(
+        &pool,
+        1,
+        "HTTP Router Device",
+        &ae_title,
+        "10.0.0.61",
+        Some("CT"),
+    )
+    .await
+    .unwrap();
+    let device = pacs_db::approve_device(
+        &pool,
+        1,
+        device.id,
+        pacs_db::ApproveDevice {
+            name: "HTTP Router Device",
+            modality_hint: Some("CT"),
+        },
+        admin_id,
+    )
+    .await
+    .unwrap();
+    let bearer = format!("Bearer {token}");
+
+    let created = app
+        .clone()
+        .oneshot(
+            Request::post("/router/destinations")
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": format!("HTTP linked {suffix}"),
+                        "device_id": device.id,
+                        "protocol": "dimse",
+                        "enabled": true,
+                        "host": null,
+                        "port": 11112,
+                        "called_ae_title": null,
+                        "calling_ae_title": "REMOTE_PACS",
+                        "use_tls": false,
+                        "stow_url": null,
+                        "auth_token": null,
+                        "ca_pem": null
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = response_json(created).await;
+    assert_eq!(created["device_id"], device.id.to_string());
+    assert_eq!(created["device_name"], "HTTP Router Device");
+    assert_eq!(created["host"], "10.0.0.61");
+    assert_eq!(created["called_ae_title"], ae_title);
+    let destination_id = created["id"].as_str().unwrap();
+
+    let preserved = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/router/destinations/{destination_id}"))
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": format!("HTTP preserved {suffix}"),
+                        "protocol": "dimse",
+                        "enabled": true,
+                        "host": "10.0.0.61",
+                        "port": 11112,
+                        "called_ae_title": ae_title,
+                        "calling_ae_title": "REMOTE_PACS",
+                        "use_tls": false,
+                        "stow_url": null,
+                        "auth_token": null,
+                        "ca_pem": null
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preserved.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(preserved).await["device_id"],
+        device.id.to_string()
+    );
+
+    let unlinked = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/router/destinations/{destination_id}"))
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": format!("HTTP unlinked {suffix}"),
+                        "device_id": null,
+                        "protocol": "dimse",
+                        "enabled": true,
+                        "host": "10.0.0.61",
+                        "port": 11112,
+                        "called_ae_title": ae_title,
+                        "calling_ae_title": "REMOTE_PACS",
+                        "use_tls": false,
+                        "stow_url": null,
+                        "auth_token": null,
+                        "ca_pem": null
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unlinked.status(), StatusCode::OK);
+    assert_eq!(response_json(unlinked).await["device_id"], Value::Null);
+
+    let deleted = app
+        .oneshot(
+            Request::delete(format!("/router/destinations/{destination_id}"))
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    sqlx::query("DELETE FROM dicom_devices WHERE institution_id=1 AND id=$1")
+        .bind(device.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
 /// 注册 → 批准 → 归属 → 列表过滤，全链路走真实 API。
 #[tokio::test]
 async fn device_registration_approval_and_series_attribution() {

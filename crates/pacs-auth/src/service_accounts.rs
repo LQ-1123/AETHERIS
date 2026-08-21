@@ -417,8 +417,12 @@ async fn openapi_document() -> Json<serde_json::Value> {
                 "post": {"summary": "Deprecated direct-sign endpoint; always rejects and requires review", "deprecated": true, "security": [{"userAccessToken": []}], "responses": {"409": {"description": "Report must be submitted for independent review"}}}
             },
             "/api/v1/router/destinations": {
-                "get": {"summary": "List DICOM route destinations", "security": [{"serviceApiKey": []}, {"userAccessToken": []}], "responses": {"200": {"description": "Destination list and connection state"}}},
-                "post": {"summary": "Register a station connection request", "security": [{"serviceApiKey": []}, {"userAccessToken": []}], "responses": {"201": {"description": "Pending station request created"}}}
+                "get": {"summary": "List DICOM route destinations, optional linked device identity, and connection state", "security": [{"serviceApiKey": []}, {"userAccessToken": []}], "responses": {"200": {"description": "Destination list and connection state"}}},
+                "post": {"summary": "Register a station connection request; optional device_id must reference an active device in the same institution", "security": [{"serviceApiKey": []}, {"userAccessToken": []}], "responses": {"201": {"description": "Pending station request created"}, "409": {"description": "Linked device is not active"}}}
+            },
+            "/api/v1/router/destinations/{id}": {
+                "put": {"summary": "Update destination configuration or explicitly unlink its device_id", "security": [{"serviceApiKey": []}, {"userAccessToken": []}], "responses": {"200": {"description": "Updated destination"}}},
+                "delete": {"summary": "Delete a route destination", "security": [{"serviceApiKey": []}, {"userAccessToken": []}], "responses": {"204": {"description": "Deleted"}}}
             },
             "/api/v1/router/destinations/{id}/approve": {
                 "post": {"summary": "Approve a station request and test connectivity", "security": [{"userAccessToken": []}], "responses": {"200": {"description": "Approved station and connection state"}}}
@@ -431,6 +435,9 @@ async fn openapi_document() -> Json<serde_json::Value> {
             },
             "/api/v1/router/peers": {
                 "get": {"summary": "List inbound DIMSE peers observed by Calling AE and source IP", "security": [{"serviceApiKey": []}, {"userAccessToken": []}], "responses": {"200": {"description": "Observed inbound device list"}}}
+            },
+            "/api/v1/router/peers/{id}/adopt": {
+                "post": {"summary": "Adopt an observed peer as a pending institution device; human JWT only", "security": [{"userAccessToken": []}], "responses": {"200": {"description": "Pending device"}, "403": {"description": "Service accounts cannot adopt peers"}}}
             },
             "/api/v1/router/series": {
                 "get": {"summary": "List routable Study and Series selections", "security": [{"serviceApiKey": []}, {"userAccessToken": []}], "responses": {"200": {"description": "Recent routable series, scoped to the caller institution"}}}
@@ -897,7 +904,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn openapi_includes_clinical_and_retrieval_workflows() {
+    async fn openapi_includes_clinical_retrieval_and_router_workflows() {
         let Json(document) = openapi_document().await;
         let paths = document["paths"].as_object().expect("OpenAPI paths");
         for path in [
@@ -909,6 +916,9 @@ mod tests {
             "/api/v1/retrieval/sources/{device_id}/query",
             "/api/v1/retrieval/sources/{device_id}/move",
             "/api/v1/retrieval/jobs/{job_id}/cancel",
+            "/api/v1/router/destinations",
+            "/api/v1/router/destinations/{id}",
+            "/api/v1/router/peers/{id}/adopt",
         ] {
             assert!(paths.contains_key(path), "missing OpenAPI path {path}");
         }

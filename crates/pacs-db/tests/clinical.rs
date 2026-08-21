@@ -80,6 +80,7 @@ async fn device_scope_claim_and_signed_report_are_enforced() {
         .into_iter()
         .find(|d| d.calling_ae_title == "CT1" && d.source_ip == "10.0.0.1")
         .unwrap();
+    assert!(device.linked_series_count >= 1);
     pacs_db::approve_device(
         &pool,
         1,

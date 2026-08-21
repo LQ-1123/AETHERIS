@@ -37,6 +37,9 @@ pub struct RouteDestination {
     pub id: Uuid,
     pub institution_id: i64,
     pub name: String,
+    pub device_id: Option<Uuid>,
+    pub device_name: Option<String>,
+    pub device_status: Option<String>,
     pub protocol: RouteProtocol,
     pub enabled: bool,
     pub approval_status: String,
@@ -65,6 +68,7 @@ pub struct RouteDestination {
 #[derive(Debug, Clone)]
 pub struct RouteDestinationInput<'a> {
     pub name: &'a str,
+    pub device_id: Option<Uuid>,
     pub protocol: RouteProtocol,
     pub enabled: bool,
     pub host: Option<&'a str>,
@@ -246,6 +250,48 @@ pub async fn list_observed_dicom_peers(
     rows.iter().map(decode_observed_peer).collect()
 }
 
+/// Convert an observed inbound peer into the institution-scoped device identity.
+/// The unique AE/IP key makes repeated adoption idempotent and never changes an
+/// existing device's approval or disabled state.
+pub async fn adopt_observed_dicom_peer(
+    pool: &PgPool,
+    institution_id: i64,
+    peer_id: i64,
+    name: &str,
+    modality_hint: Option<&str>,
+) -> Result<crate::clinical::DicomDevice, DbError> {
+    let mut tx = pool.begin().await?;
+    let peer = sqlx::query(
+        "SELECT calling_ae_title,remote_host FROM dicom_observed_peers WHERE institution_id=$1 AND id=$2",
+    )
+    .bind(institution_id)
+    .bind(peer_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(DbError::NotFound)?;
+    let ae: String = peer.try_get("calling_ae_title")?;
+    let host: String = peer.try_get("remote_host")?;
+    let device: crate::clinical::DicomDevice = sqlx::query_as(
+        r#"INSERT INTO dicom_devices(id,institution_id,name,calling_ae_title,source_ip,modality_hint)
+           VALUES($1,$2,$3,$4,$5,$6)
+           ON CONFLICT (institution_id,calling_ae_title,source_ip) DO UPDATE
+             SET last_seen_at=now()
+           RETURNING id,institution_id,name,calling_ae_title,source_ip,modality_hint,status,
+                     is_retrieval_source,retrieval_port,retrieval_use_tls,retrieval_ca_pem,
+                     first_seen_at,last_seen_at,approved_at"#,
+    )
+    .bind(Uuid::new_v4())
+    .bind(institution_id)
+    .bind(if name.trim().is_empty() { format!("设备 {ae}") } else { name.trim().to_owned() })
+    .bind(ae.trim())
+    .bind(host.trim())
+    .bind(modality_hint.map(str::trim).filter(|v| !v.is_empty()))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(device)
+}
+
 pub async fn list_routable_series(
     pool: &PgPool,
     institution_id: i64,
@@ -296,7 +342,10 @@ pub async fn list_route_destinations(
     institution_id: i64,
 ) -> Result<Vec<RouteDestination>, DbError> {
     let rows = sqlx::query(
-        "SELECT * FROM dicom_route_destinations WHERE institution_id = $1 ORDER BY name, id",
+        "SELECT d.*,src.name AS linked_device_name,src.status AS linked_device_status
+         FROM dicom_route_destinations d
+         LEFT JOIN dicom_devices src ON src.institution_id=d.institution_id AND src.id=d.device_fk
+         WHERE d.institution_id = $1 ORDER BY d.name, d.id",
     )
     .bind(institution_id)
     .fetch_all(pool)
@@ -310,7 +359,10 @@ pub async fn get_route_destination(
     id: Uuid,
 ) -> Result<RouteDestination, DbError> {
     let row =
-        sqlx::query("SELECT * FROM dicom_route_destinations WHERE institution_id = $1 AND id = $2")
+        sqlx::query("SELECT d.*,src.name AS linked_device_name,src.status AS linked_device_status
+                     FROM dicom_route_destinations d
+                     LEFT JOIN dicom_devices src ON src.institution_id=d.institution_id AND src.id=d.device_fk
+                     WHERE d.institution_id = $1 AND d.id = $2")
             .bind(institution_id)
             .bind(id)
             .fetch_optional(pool)
@@ -324,28 +376,41 @@ pub async fn create_route_destination(
     institution_id: i64,
     input: RouteDestinationInput<'_>,
 ) -> Result<RouteDestination, DbError> {
-    validate_destination(&input)?;
+    let linked = linked_device(pool, institution_id, input.device_id).await?;
+    let linked_host = linked.as_ref().map(|device| device.source_ip.as_str());
+    let linked_ae = linked
+        .as_ref()
+        .map(|device| device.calling_ae_title.as_str());
+    let effective = RouteDestinationInput {
+        host: trim(input.host).or(linked_host),
+        called_ae_title: trim(input.called_ae_title).or(linked_ae),
+        calling_ae_title: trim(input.calling_ae_title),
+        ..input
+    };
+    validate_destination(&effective)?;
     let row = sqlx::query(
         r#"INSERT INTO dicom_route_destinations
-           (id,institution_id,name,protocol,enabled,host,port,called_ae_title,calling_ae_title,use_tls,stow_url,auth_token,ca_pem)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *"#,
+           (id,institution_id,name,device_fk,protocol,enabled,host,port,called_ae_title,calling_ae_title,use_tls,stow_url,auth_token,ca_pem)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *"#,
     )
     .bind(Uuid::new_v4())
     .bind(institution_id)
     .bind(input.name.trim())
+    .bind(input.device_id)
     .bind(input.protocol.as_str())
     .bind(input.enabled)
-    .bind(trim(input.host))
-    .bind(input.port)
-    .bind(trim(input.called_ae_title))
-    .bind(trim(input.calling_ae_title))
-    .bind(input.use_tls)
-    .bind(trim(input.stow_url))
-    .bind(trim(input.auth_token))
-    .bind(trim(input.ca_pem))
+    .bind(effective.host)
+    .bind(effective.port)
+    .bind(effective.called_ae_title)
+    .bind(effective.calling_ae_title)
+    .bind(effective.use_tls)
+    .bind(effective.stow_url)
+    .bind(effective.auth_token)
+    .bind(effective.ca_pem)
     .fetch_one(pool)
     .await?;
-    decode_destination(&row)
+    let id: Uuid = row.try_get("id")?;
+    get_route_destination(pool, institution_id, id).await
 }
 
 pub async fn update_route_destination(
@@ -354,32 +419,69 @@ pub async fn update_route_destination(
     id: Uuid,
     input: RouteDestinationInput<'_>,
 ) -> Result<RouteDestination, DbError> {
-    validate_destination(&input)?;
-    let row = sqlx::query(
-        r#"UPDATE dicom_route_destinations SET name=$3,protocol=$4,enabled=$5,host=$6,port=$7,
-           called_ae_title=$8,calling_ae_title=$9,use_tls=$10,stow_url=$11,
-           auth_token=CASE WHEN $4='dimse' THEN NULL ELSE COALESCE($12,auth_token) END,
-           ca_pem=COALESCE($13,ca_pem),
+    let linked = linked_device(pool, institution_id, input.device_id).await?;
+    let linked_host = linked.as_ref().map(|device| device.source_ip.as_str());
+    let linked_ae = linked
+        .as_ref()
+        .map(|device| device.calling_ae_title.as_str());
+    let effective = RouteDestinationInput {
+        host: trim(input.host).or(linked_host),
+        called_ae_title: trim(input.called_ae_title).or(linked_ae),
+        calling_ae_title: trim(input.calling_ae_title),
+        ..input
+    };
+    validate_destination(&effective)?;
+    let _row = sqlx::query(
+        r#"UPDATE dicom_route_destinations SET name=$3,device_fk=$4,protocol=$5,enabled=$6,host=$7,port=$8,
+           called_ae_title=$9,calling_ae_title=$10,use_tls=$11,stow_url=$12,
+           auth_token=CASE WHEN $5='dimse' THEN NULL ELSE COALESCE($13,auth_token) END,
+           ca_pem=COALESCE($14,ca_pem),
            status='unknown',last_error=NULL
            WHERE institution_id=$1 AND id=$2 RETURNING *"#,
     )
     .bind(institution_id)
     .bind(id)
     .bind(input.name.trim())
+    .bind(input.device_id)
     .bind(input.protocol.as_str())
     .bind(input.enabled)
-    .bind(trim(input.host))
-    .bind(input.port)
-    .bind(trim(input.called_ae_title))
-    .bind(trim(input.calling_ae_title))
-    .bind(input.use_tls)
-    .bind(trim(input.stow_url))
-    .bind(trim(input.auth_token))
-    .bind(trim(input.ca_pem))
+    .bind(effective.host)
+    .bind(effective.port)
+    .bind(effective.called_ae_title)
+    .bind(effective.calling_ae_title)
+    .bind(effective.use_tls)
+    .bind(effective.stow_url)
+    .bind(effective.auth_token)
+    .bind(effective.ca_pem)
     .fetch_optional(pool)
     .await?
     .ok_or(DbError::NotFound)?;
-    decode_destination(&row)
+    get_route_destination(pool, institution_id, id).await
+}
+
+async fn linked_device(
+    pool: &PgPool,
+    institution_id: i64,
+    device_id: Option<Uuid>,
+) -> Result<Option<crate::clinical::DicomDevice>, DbError> {
+    let Some(device_id) = device_id else {
+        return Ok(None);
+    };
+    let device: Option<crate::clinical::DicomDevice> = sqlx::query_as(
+        r#"SELECT id,institution_id,name,calling_ae_title,source_ip,modality_hint,status,
+                  is_retrieval_source,retrieval_port,retrieval_use_tls,retrieval_ca_pem,
+                  first_seen_at,last_seen_at,approved_at
+           FROM dicom_devices WHERE institution_id=$1 AND id=$2"#,
+    )
+    .bind(institution_id)
+    .bind(device_id)
+    .fetch_optional(pool)
+    .await?;
+    match device {
+        Some(device) if device.status == "active" => Ok(Some(device)),
+        Some(_) => Err(DbError::Conflict("只能关联已启用的设备".to_owned())),
+        None => Err(DbError::NotFound),
+    }
 }
 
 pub async fn delete_route_destination(
@@ -407,14 +509,15 @@ pub async fn approve_route_destination(
         r#"UPDATE dicom_route_destinations SET
              approval_status='approved',approved_at=COALESCE(approved_at,now()),enabled=true,
              status='unknown',last_error=NULL
-           WHERE institution_id=$1 AND id=$2 RETURNING *"#,
+           WHERE institution_id=$1 AND id=$2 RETURNING id"#,
     )
     .bind(institution_id)
     .bind(id)
     .fetch_optional(pool)
     .await?
     .ok_or(DbError::NotFound)?;
-    decode_destination(&row)
+    let id: Uuid = row.try_get("id")?;
+    get_route_destination(pool, institution_id, id).await
 }
 
 pub async fn record_destination_health(
@@ -428,7 +531,7 @@ pub async fn record_destination_health(
     let row = sqlx::query(
         r#"UPDATE dicom_route_destinations SET status=$3,last_checked_at=now(),
            last_success_at=CASE WHEN $4 THEN now() ELSE last_success_at END,last_latency_ms=$5,last_error=$6
-           WHERE institution_id=$1 AND id=$2 RETURNING *"#,
+           WHERE institution_id=$1 AND id=$2 RETURNING id"#,
     )
     .bind(institution_id)
     .bind(id)
@@ -439,7 +542,8 @@ pub async fn record_destination_health(
     .fetch_optional(pool)
     .await?
     .ok_or(DbError::NotFound)?;
-    decode_destination(&row)
+    let id: Uuid = row.try_get("id")?;
+    get_route_destination(pool, institution_id, id).await
 }
 
 pub async fn list_route_rules(
@@ -808,6 +912,9 @@ fn decode_destination(row: &sqlx::postgres::PgRow) -> Result<RouteDestination, D
         id: row.try_get("id")?,
         institution_id: row.try_get("institution_id")?,
         name: row.try_get("name")?,
+        device_id: row.try_get("device_fk").ok(),
+        device_name: row.try_get("linked_device_name").ok(),
+        device_status: row.try_get("linked_device_status").ok(),
         protocol: RouteProtocol::parse(row.try_get("protocol")?)?,
         enabled: row.try_get("enabled")?,
         approval_status: row.try_get("approval_status")?,

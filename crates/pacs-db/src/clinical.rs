@@ -271,6 +271,8 @@ pub struct DicomDevice {
     pub first_seen_at: DateTime<Utc>,
     pub last_seen_at: DateTime<Utc>,
     pub approved_at: Option<DateTime<Utc>>,
+    #[sqlx(default)]
+    pub linked_series_count: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -310,11 +312,13 @@ pub async fn list_devices(
     status: Option<&str>,
 ) -> Result<Vec<DicomDevice>, DbError> {
     Ok(sqlx::query_as(
-        r#"SELECT id,institution_id,name,calling_ae_title,source_ip,modality_hint,status,
-                  is_retrieval_source,retrieval_port,retrieval_use_tls,retrieval_ca_pem,
-                  first_seen_at,last_seen_at,approved_at
-           FROM dicom_devices WHERE institution_id=$1 AND ($2::TEXT IS NULL OR status=$2)
-           ORDER BY status,name,calling_ae_title,source_ip"#,
+        r#"SELECT d.id,d.institution_id,d.name,d.calling_ae_title,d.source_ip,d.modality_hint,d.status,
+                  d.is_retrieval_source,d.retrieval_port,d.retrieval_use_tls,d.retrieval_ca_pem,
+                  d.first_seen_at,d.last_seen_at,d.approved_at,
+                  (SELECT count(*) FROM series se WHERE se.source_device_fk=d.id) linked_series_count
+           FROM dicom_devices d
+           WHERE d.institution_id=$1 AND ($2::TEXT IS NULL OR d.status=$2)
+           ORDER BY d.status,d.name,d.calling_ae_title,d.source_ip"#,
     )
     .bind(institution_id)
     .bind(status)
