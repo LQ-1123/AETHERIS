@@ -32,7 +32,6 @@ import {
   listSegmentationVolume,
   listStudySeries,
   listSharedAnnotations,
-  listTransformJobs,
   listWindowPresets,
   loadFrame,
   loadVolume,
@@ -93,7 +92,6 @@ import {
   type MaskVolume,
 } from './masks';
 import { ByteLruCache } from './lru';
-import { LifecyclePanel } from './lifecycle-panel';
 import {
   applyMat4,
   computePlaneStackGeometry,
@@ -102,7 +100,6 @@ import {
 } from './patient-space';
 import { imageGeometry, Renderer, type CrossReferenceLine } from './renderer';
 import { RequestVersion } from './request-version';
-import { RouterPanel } from './router-panel';
 import { QueuePage } from './queue-page';
 import { ExamRequestPage } from './exam-request-page';
 
@@ -171,7 +168,6 @@ import type {
   TransferProgress,
   TagRuleInput,
   ToolMode,
-  TransformJob,
   TransformPreviewResponse,
   TransformSchema,
   TransformScope,
@@ -489,17 +485,13 @@ export class App {
   private transformSchema: TransformSchema | null = null;
   private tagEditorContext: TagEditorContext | null = null;
   private transformPreview: TransformPreviewResponse | null = null;
-  private transformTaskTimer: number | null = null;
-  private observedCompletedTransformJobs = new Set<string>();
   private revisions: DicomRevision[] = [];
   private selectedRollbackRevision: DicomRevision | null = null;
   private rollbackPreview: TransformPreviewResponse | null = null;
-  private routerPanel: RouterPanel;
   private queuePage: QueuePage;
   private examRequestPage: ExamRequestPage;
 
   private adminConsole: AdminConsole;
-  private lifecyclePanel: LifecyclePanel;
   private shareStudyUid: string | null = null;
   private syncScrollEnabled = true;
   private syncWindowEnabled = true;
@@ -638,16 +630,13 @@ export class App {
   private mprSlabThickness = requiredElement<HTMLInputElement>('mpr-slab-thickness');
   private errorBanner = requiredElement<HTMLElement>('error-banner');
   private tagEditorDialog = requiredElement<HTMLDialogElement>('tag-editor-dialog');
-  private transformTasksDialog = requiredElement<HTMLDialogElement>('transform-tasks-dialog');
   private revisionHistoryDialog = requiredElement<HTMLDialogElement>('revision-history-dialog');
 
   constructor() {
-    this.routerPanel = new RouterPanel((message) => this.showError(message));
     requiredElement<HTMLButtonElement>('report-panel-btn').addEventListener('click', () => {
       void this.openReportWindow();
     });
     this.adminConsole = new AdminConsole((message) => this.showError(message));
-    this.lifecyclePanel = new LifecyclePanel((message) => this.showError(message));
     this.queuePage = new QueuePage({
       openStudy: (row, seriesUid, series) => this.openQueueStudy(row, seriesUid, series),
       recommendSeries: recommendMprSeries,
@@ -4137,16 +4126,6 @@ export class App {
     requiredElement<HTMLButtonElement>('tag-confirm-btn').addEventListener('click', () => {
       void this.confirmTagEdit();
     });
-    requiredElement<HTMLButtonElement>('transform-tasks-btn').addEventListener('click', () => {
-      void this.openTransformTasks();
-    });
-    requiredElement<HTMLButtonElement>('transform-tasks-refresh').addEventListener('click', () => {
-      void this.loadTransformTasks();
-    });
-    requiredElement<HTMLButtonElement>('transform-tasks-close').addEventListener('click', () => {
-      this.closeTransformTasks();
-    });
-    this.transformTasksDialog.addEventListener('close', () => this.stopTransformTaskPolling());
     requiredElement<HTMLButtonElement>('revision-history-btn').addEventListener('click', () => {
       void this.openRevisionHistory();
     });
@@ -4364,8 +4343,6 @@ export class App {
       localStorage.setItem('remote-pacs.server-url', serverUrl);
       localStorage.setItem('remote-pacs.ca-cert-path', caCertPath);
       setText('current-user', user.display_name?.trim() || user.username);
-      this.routerPanel.setAvailable(user.role === 'admin');
-      this.lifecyclePanel.setAvailable(user.role === 'admin');
       // 角色相关入口不能等到打开检查后才刷新；首次登录成功时立即同步。
       this.updateUi();
       requiredElement<HTMLElement>('login-screen').hidden = true;
@@ -4422,13 +4399,9 @@ export class App {
       this.transformSchema = null;
       this.tagEditorContext = null;
       this.transformPreview = null;
-      this.observedCompletedTransformJobs.clear();
       this.closeTagEditor();
-      this.closeTransformTasks();
       this.closeRevisionHistory();
-      this.routerPanel.setAvailable(false);
-      this.lifecyclePanel.setAvailable(false);
-      requiredElement<HTMLButtonElement>('transform-tasks-btn').hidden = true;
+      this.adminConsole.close();
       setText('worklist-status', '');
       this.renderPatients();
       requiredElement<HTMLElement>('login-screen').hidden = false;
@@ -4660,7 +4633,6 @@ export class App {
 
   private async initializeTransformTools(): Promise<void> {
     const available = this.canEditDicomTags();
-    requiredElement<HTMLButtonElement>('transform-tasks-btn').hidden = !available;
     if (!available) return;
     try {
       this.transformSchema = await getTransformSchema();
@@ -4843,24 +4815,13 @@ export class App {
     try {
       await confirmTransform(preview.job_id, preview.confirmation_token);
       this.closeTagEditor();
-      await this.openTransformTasks();
+      if (this.remoteUser?.role === 'admin') await this.adminConsole.openWorkspace('transform-tasks');
     } catch (error) {
       errorElement.textContent = errorMessage(error);
       errorElement.hidden = false;
     } finally {
       this.setTagEditorBusy(false);
     }
-  }
-
-  private async openTransformTasks(): Promise<void> {
-    if (!this.canEditDicomTags()) return;
-    if (!this.transformTasksDialog.open) this.transformTasksDialog.showModal();
-    await this.loadTransformTasks();
-  }
-
-  private closeTransformTasks(): void {
-    this.stopTransformTaskPolling();
-    if (this.transformTasksDialog.open) this.transformTasksDialog.close();
   }
 
   private canViewDicomRevisions(): boolean {
@@ -5004,87 +4965,12 @@ export class App {
     try {
       await confirmTransform(preview.job_id, preview.confirmation_token);
       this.closeRevisionHistory();
-      await this.openTransformTasks();
+      if (this.remoteUser?.role === 'admin') await this.adminConsole.openWorkspace('transform-tasks');
     } catch (cause) {
       error.textContent = errorMessage(cause);
       error.hidden = false;
     } finally {
       this.setRollbackBusy(false);
-    }
-  }
-
-  private stopTransformTaskPolling(): void {
-    if (this.transformTaskTimer !== null) {
-      window.clearTimeout(this.transformTaskTimer);
-      this.transformTaskTimer = null;
-    }
-  }
-
-  private async loadTransformTasks(): Promise<void> {
-    this.stopTransformTaskPolling();
-    const status = requiredElement<HTMLElement>('transform-tasks-status');
-    status.textContent = '正在刷新';
-    try {
-      const jobs = await listTransformJobs();
-      this.renderTransformTasks(jobs);
-      const active = jobs.some((job) => job.status === 'queued' || job.status === 'running');
-      const newlyCompleted = jobs.filter(
-        (job) => job.status === 'succeeded' &&
-          !this.observedCompletedTransformJobs.has(job.id),
-      );
-      for (const job of jobs) {
-        if (job.status === 'succeeded') this.observedCompletedTransformJobs.add(job.id);
-      }
-      status.textContent = `${jobs.length} 项`;
-      if (active && this.transformTasksDialog.open) {
-        this.transformTaskTimer = window.setTimeout(() => void this.loadTransformTasks(), 1500);
-      }
-      if (newlyCompleted.length > 0) {
-        this.studies.clear();
-        this.series.clear();
-        this.expandedStudyUid = null;
-        this.queuePage.refresh();
-      }
-    } catch (error) {
-      status.textContent = errorMessage(error);
-    }
-  }
-
-  private renderTransformTasks(jobs: TransformJob[]): void {
-    const container = requiredElement<HTMLElement>('transform-task-list');
-    container.replaceChildren();
-    if (!jobs.length) {
-      container.append(emptyWorklistMessage('没有 DICOM 转换任务'));
-      return;
-    }
-    for (const job of jobs) {
-      const row = document.createElement('section');
-      row.className = 'transform-task-row';
-      row.dataset.status = job.status;
-      const mode = document.createElement('strong');
-      mode.textContent = transformModeLabel(job.mode);
-      const detail = document.createElement('div');
-      detail.className = 'transform-task-detail';
-      const reason = document.createElement('span');
-      reason.textContent = job.reason;
-      const time = document.createElement('small');
-      time.textContent = new Date(job.created_at).toLocaleString('zh-CN');
-      detail.append(reason, time);
-      if (job.error_message) {
-        const failure = document.createElement('small');
-        failure.textContent = job.error_message;
-        detail.append(failure);
-      }
-      const state = document.createElement('div');
-      state.className = 'transform-task-state';
-      const stateLabel = document.createElement('span');
-      stateLabel.textContent = transformStatusLabel(job.status);
-      const progress = document.createElement('progress');
-      progress.max = Math.max(1, job.progress_total);
-      progress.value = Math.min(job.progress_completed, progress.max);
-      state.append(stateLabel, progress);
-      row.append(mode, detail, state);
-      container.append(row);
     }
   }
 
@@ -7625,24 +7511,6 @@ function editorInputValue(keyword: string, value: string): string {
 
 function displayTagValue(value: string | null): string {
   return value?.trim() ? value : '（空）';
-}
-
-function transformModeLabel(mode: TransformJob['mode']): string {
-  if (mode === 'clinical_correction') return '临床修订';
-  return '版本回滚';
-}
-
-function transformStatusLabel(status: TransformJob['status']): string {
-  const labels: Record<TransformJob['status'], string> = {
-    previewed: '等待确认',
-    queued: '等待处理',
-    running: '处理中',
-    succeeded: '已完成',
-    failed: '失败',
-    blocked: '已阻止',
-    expired: '已过期',
-  };
-  return labels[status];
 }
 
 function revisionKindLabel(kind: DicomRevision['derivation_kind']): string {

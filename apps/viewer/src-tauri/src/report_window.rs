@@ -7,6 +7,7 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder
 
 pub const REPORT_WINDOW_LABEL: &str = "report";
 pub const QC_WINDOW_LABEL: &str = "study-qc";
+pub const ADMIN_WINDOW_LABEL: &str = "admin-console";
 
 /// 主窗 ↔ 报告窗共享的上下文快照（当前检查/序列 + 患者 + 当前用户）。
 #[derive(Default)]
@@ -80,6 +81,27 @@ pub async fn open_qc_window(app: AppHandle) -> Result<(), String> {
     .title("影像质控工作台")
     .inner_size(1180.0, 760.0)
     .min_inner_size(900.0, 560.0)
+    .resizable(true)
+    .build()
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// 管理员独立工作台，避免把机构运维流程继续堆进阅片器模态框。
+#[tauri::command]
+pub async fn open_admin_window(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window(ADMIN_WINDOW_LABEL) {
+        let _ = window.set_focus();
+        return Ok(());
+    }
+    WebviewWindowBuilder::new(
+        &app,
+        ADMIN_WINDOW_LABEL,
+        WebviewUrl::App("index.html?mode=admin".into()),
+    )
+    .title("管理员工作台")
+    .inner_size(1240.0, 820.0)
+    .min_inner_size(920.0, 620.0)
     .resizable(true)
     .build()
     .map_err(|error| error.to_string())?;

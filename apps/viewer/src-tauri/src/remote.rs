@@ -13,11 +13,13 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct RemoteState {
     session: Arc<Mutex<Option<Session>>>,
+    refresh_lock: Arc<Mutex<()>>,
     download_active: Arc<AtomicBool>,
     download_cancelled: Arc<AtomicBool>,
     transfer_job: Arc<Mutex<Option<Uuid>>>,
 }
 
+#[derive(Clone)]
 struct Session {
     client: Client,
     base_url: Url,
@@ -219,6 +221,8 @@ pub struct DicomDevice {
     pub modality_hint: Option<String>,
     pub status: String,
     pub approved_at: Option<String>,
+    #[serde(default)]
+    pub linked_series_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -383,6 +387,7 @@ impl RemoteState {
     pub fn new() -> Self {
         Self {
             session: Arc::new(Mutex::new(None)),
+            refresh_lock: Arc::new(Mutex::new(())),
             download_active: Arc::new(AtomicBool::new(false)),
             download_cancelled: Arc::new(AtomicBool::new(false)),
             transfer_job: Arc::new(Mutex::new(None)),
@@ -1869,8 +1874,16 @@ impl RemoteState {
         url: Url,
         body: Option<serde_json::Value>,
     ) -> Result<Response, RemoteError> {
-        let mut guard = self.session.lock().await;
-        let session = guard.as_mut().ok_or(RemoteError::NotLoggedIn)?;
+        // Snapshot credentials before sending. Holding the session mutex across
+        // network I/O meant a slow Router health check blocked every other
+        // admin-console request, making navigation appear frozen.
+        let session = self
+            .session
+            .lock()
+            .await
+            .as_ref()
+            .cloned()
+            .ok_or(RemoteError::NotLoggedIn)?;
         let send = |session: &Session| {
             let mut request = session
                 .client
@@ -1881,15 +1894,41 @@ impl RemoteState {
             }
             request.send()
         };
-        let mut response = send(session).await.map_err(request_error)?;
+        let mut response = send(&session).await.map_err(request_error)?;
         if response.status() == StatusCode::UNAUTHORIZED {
-            if let Err(error) = refresh(session).await {
-                *guard = None;
-                return Err(error);
-            }
-            response = send(session).await.map_err(request_error)?;
+            // Serialize token refreshes only. Normal requests never wait on
+            // this lock, and a slow Router request still cannot block them.
+            let _refresh_guard = self.refresh_lock.lock().await;
+            let retry_session = {
+                let current = self
+                    .session
+                    .lock()
+                    .await
+                    .as_ref()
+                    .cloned()
+                    .ok_or(RemoteError::NotLoggedIn)?;
+                if current.access_token != session.access_token {
+                    current
+                } else {
+                    let refreshed = refresh_session(&session).await?;
+                    let mut guard = self.session.lock().await;
+                    let current = guard.as_mut().ok_or(RemoteError::NotLoggedIn)?;
+                    current.access_token = refreshed.access_token.clone();
+                    current.refresh_token = refreshed.refresh_token.clone();
+                    refreshed
+                }
+            };
+            response = send(&retry_session).await.map_err(request_error)?;
             if response.status() == StatusCode::UNAUTHORIZED {
-                *guard = None;
+                let mut guard = self.session.lock().await;
+                // Do not clear a newer session that may have been established
+                // by a concurrent login or refresh.
+                if guard
+                    .as_ref()
+                    .is_some_and(|current| current.access_token == retry_session.access_token)
+                {
+                    *guard = None;
+                }
                 return Err(RemoteError::NotLoggedIn);
             }
         }
@@ -1914,7 +1953,7 @@ impl Drop for DownloadGuard {
     }
 }
 
-async fn refresh(session: &mut Session) -> Result<(), RemoteError> {
+async fn refresh_session(session: &Session) -> Result<Session, RemoteError> {
     let response = session
         .client
         .post(endpoint(&session.base_url, "auth/refresh")?)
@@ -1927,9 +1966,12 @@ async fn refresh(session: &mut Session) -> Result<(), RemoteError> {
         .json()
         .await
         .map_err(|error| RemoteError::InvalidResponse(error.to_string()))?;
-    session.access_token = refreshed.access_token;
-    session.refresh_token = refreshed.refresh_token;
-    Ok(())
+    Ok(Session {
+        client: session.client.clone(),
+        base_url: session.base_url.clone(),
+        access_token: refreshed.access_token,
+        refresh_token: refreshed.refresh_token,
+    })
 }
 
 fn normalized_base_url(raw: &str) -> Result<Url, RemoteError> {
@@ -1962,7 +2004,9 @@ fn client_for(server_url: &str, ca_cert_path: &Path) -> Result<(Client, Url), Re
         .https_only(true)
         .add_root_certificate(certificate)
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(120))
+        // Control-plane requests must fail fast so a slow Router destination
+        // cannot make the administrator workbench appear frozen.
+        .timeout(Duration::from_secs(15))
         .build()
         .map_err(|error| RemoteError::Request(error.to_string()))?;
     Ok((client, base_url))

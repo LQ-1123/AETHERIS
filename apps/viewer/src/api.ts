@@ -143,6 +143,8 @@ export const cancelRetrievalJob = (jobId: string): Promise<RetrievalJob> =>
 export const listRouteDestinations = (): Promise<RouteDestination[]> => routerGet('destinations');
 export const getLocalDicomNode = (): Promise<LocalDicomNode> => routerGet('node');
 export const listObservedDicomPeers = (): Promise<ObservedDicomPeer[]> => routerGet('peers?limit=200');
+export const adoptObservedDicomPeer = (peerId: number, input: { name?: string; modality_hint?: string }): Promise<DicomDevice> =>
+  routerWrite('POST', `peers/${peerId}/adopt`, input);
 export const listRoutableSeries = (): Promise<RoutableSeries[]> => routerGet('series?limit=300');
 export const saveRouteDestination = (input: RouteDestinationInput, id?: string): Promise<RouteDestination> =>
   routerWrite(id ? 'PUT' : 'POST', id ? `destinations/${id}` : 'destinations', input);
@@ -559,6 +561,11 @@ export async function openReportWindow(context: ReportWindowContext): Promise<vo
 export async function openQcWindow(): Promise<void> {
   const invoke = await getInvoke();
   await invoke('open_qc_window');
+}
+
+export async function openAdminWindow(): Promise<void> {
+  const invoke = await getInvoke();
+  await invoke('open_admin_window');
 }
 
 export async function updateReportContext(context: ReportWindowContext): Promise<void> {

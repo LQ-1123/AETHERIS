@@ -9,7 +9,7 @@ import { RouterTopologyCanvas, type RouterTopologyNode } from './router-topology
 import type { LocalDicomNode, RouteDestination } from './types';
 
 export class RouterPanel {
-  private readonly dialog = element<HTMLDialogElement>('dicom-router-dialog');
+  private readonly root = element<HTMLElement>('dicom-router-panel');
   private readonly topology = new RouterTopologyCanvas(
     element<HTMLCanvasElement>('router-topology-canvas'),
     element<HTMLElement>('router-topology-detail'),
@@ -17,31 +17,33 @@ export class RouterPanel {
   private localNode: LocalDicomNode | null = null;
   private destinations: RouteDestination[] = [];
   private busy = false;
+  private active = false;
   private pollingTimer: number | null = null;
+  private activationGeneration = 0;
+  private pendingRefresh = false;
 
   constructor(private readonly reportError: (message: string) => void) {
-    element<HTMLButtonElement>('dicom-router-btn').addEventListener('click', () => void this.open());
-    element<HTMLButtonElement>('router-close').addEventListener('click', () => this.dialog.close());
-    element<HTMLButtonElement>('router-refresh').addEventListener('click', () => void this.refresh());
-    this.dialog.addEventListener('close', () => this.stopPolling());
   }
 
-  setAvailable(available: boolean): void {
-    element<HTMLButtonElement>('dicom-router-btn').hidden = !available;
-    if (!available) {
-      this.stopPolling();
-      if (this.dialog.open) this.dialog.close();
-    }
-  }
-
-  async open(): Promise<void> {
-    if (!this.dialog.open) this.dialog.showModal();
+  async activate(): Promise<void> {
+    this.active = true;
+    const generation = ++this.activationGeneration;
     this.startPolling();
-    await this.refresh();
+    await this.refresh(false, generation);
   }
 
-  private async refresh(force = false): Promise<void> {
-    if (this.busy && !force) return;
+  deactivate(): void {
+    this.active = false;
+    this.activationGeneration += 1;
+    this.pendingRefresh = false;
+    this.stopPolling();
+  }
+
+  async refresh(force = false, generation = this.activationGeneration): Promise<void> {
+    if (this.busy && !force) {
+      if (this.active && generation === this.activationGeneration) this.pendingRefresh = true;
+      return;
+    }
     const ownsBusy = !this.busy;
     if (ownsBusy) this.setBusy(true);
     try {
@@ -62,6 +64,7 @@ export class RouterPanel {
         }
       });
       const latest = await listRouteDestinations();
+      if (!this.active || generation !== this.activationGeneration) return;
       this.localNode = localNode;
       this.destinations = latest.map((entry) => failedTests.has(entry.id)
         ? { ...entry, status: 'offline', last_error: failedTests.get(entry.id) ?? entry.last_error }
@@ -69,9 +72,15 @@ export class RouterPanel {
       this.render();
       this.clearError();
     } catch (error) {
-      this.showError(message(error));
+      if (this.active && generation === this.activationGeneration) this.showError(message(error));
     } finally {
-      if (ownsBusy) this.setBusy(false);
+      if (ownsBusy) {
+        this.setBusy(false);
+        if (this.pendingRefresh && this.active) {
+          this.pendingRefresh = false;
+          void this.refresh(false, this.activationGeneration);
+        }
+      }
     }
   }
 
@@ -115,7 +124,7 @@ export class RouterPanel {
   private startPolling(): void {
     if (this.pollingTimer !== null) return;
     this.pollingTimer = window.setInterval(() => {
-      if (this.dialog.open) void this.refresh();
+      if (this.active) void this.refresh();
     }, 5_000);
   }
 
@@ -175,9 +184,8 @@ export class RouterPanel {
 
   private setBusy(value: boolean): void {
     this.busy = value;
-    element<HTMLButtonElement>('router-refresh').disabled = value;
-    for (const button of this.dialog.querySelectorAll<HTMLButtonElement>('button')) {
-      if (button.id !== 'router-close') button.disabled = value;
+    for (const button of this.root.querySelectorAll<HTMLButtonElement>('button')) {
+      button.disabled = value;
     }
   }
 

@@ -23,8 +23,20 @@ import {
   updateUser,
   updateInstitutionSettings,
   workloadReport,
+  openAdminWindow,
+  adoptObservedDicomPeer,
+  approveRouteDestination,
+  deleteRouteDestination,
+  getLocalDicomNode,
+  listObservedDicomPeers,
+  listRouteDestinations,
+  saveRouteDestination,
+  testRouteDestination,
 } from './api';
-import type { AdminUser, DicomDevice, PasswordResetRequest, RemotePacsStudy, RetrievalJob, SeriesSourceEntry, WorkloadRow } from './types';
+import type { AdminUser, DicomDevice, LocalDicomNode, ObservedDicomPeer, PasswordResetRequest, RemotePacsStudy, RetrievalJob, RouteDestination, RouteDestinationInput, SeriesSourceEntry, WorkloadRow } from './types';
+import { LifecyclePanel } from './lifecycle-panel';
+import { RouterPanel } from './router-panel';
+import { TransformTasksPanel } from './transform-tasks-panel';
 
 function element<T extends HTMLElement = HTMLElement>(id: string): T {
   const found = document.getElementById(id);
@@ -32,7 +44,25 @@ function element<T extends HTMLElement = HTMLElement>(id: string): T {
   return found as T;
 }
 
-type AdminTab = 'accounts' | 'password-resets' | 'devices' | 'retrieval' | 'sources' | 'grants' | 'workload' | 'settings';
+type ToolAdminTab = 'transform-tasks' | 'router-monitor' | 'lifecycle';
+type AdminTab = 'overview' | 'accounts' | 'password-resets' | 'devices' | 'retrieval' | 'sources' | 'grants' | 'routes' | 'peers' | 'workload' | 'settings' | ToolAdminTab;
+
+const TAB_HEADINGS: Record<AdminTab, [string, string]> = {
+  overview: ['运行概览', '关键状态、待办事项与管理入口'],
+  devices: ['设备管理', '入站身份、准入状态与检索源基础信息'],
+  retrieval: ['外部 PACS', '查询、拉取与后台任务进度'],
+  peers: ['观测对端', '从实际入站连接采纳设备身份'],
+  routes: ['Router 目的地', '出站目标配置、设备关联与健康检查'],
+  'transform-tasks': ['转换任务', 'DICOM 标签修订与版本回滚流水'],
+  'router-monitor': ['Router 运行监控', '在线拓扑、节点健康与接入申请'],
+  lifecycle: ['生命周期管理', '存储层级、自动策略与治理审计'],
+  accounts: ['账号管理', '机构账号、角色与临床权限'],
+  'password-resets': ['密码重置审核', '审核用户自助申请，不接触密码内容'],
+  grants: ['用户授权', '按设备范围控制影像访问边界'],
+  sources: ['来源异常复核', '处理历史未归属或来源冲突的序列'],
+  workload: ['工作量', '按人员与日期汇总临床工作'],
+  settings: ['机构设置', '管理机构级运行策略'],
+};
 
 const SOURCE_STATUS_LABELS: Record<string, string> = {
   legacy_unattributed: '历史未归属',
@@ -41,51 +71,69 @@ const SOURCE_STATUS_LABELS: Record<string, string> = {
 };
 
 /**
- * 管理员控制台：设备注册/批准、未归属序列来源归属、用户设备授权。
+ * 管理员控制台：设备注册/批准、来源异常复核、用户设备授权。
  * 仅 admin 可见（入口按钮由 app.ts 按角色控制显隐）。
  */
 export class AdminConsole {
   private readonly dialog = element<HTMLDialogElement>('admin-console-dialog');
   private readonly error = element<HTMLElement>('admin-console-error');
   private readonly body = element<HTMLElement>('admin-console-body');
+  private readonly transformTasksPanel: TransformTasksPanel;
+  private readonly routerPanel: RouterPanel;
+  private readonly lifecyclePanel: LifecyclePanel;
 
-  private tab: AdminTab = 'devices';
+  private tab: AdminTab = initialAdminTab();
   private devices: DicomDevice[] = [];
   private users: AdminUser[] = [];
   private passwordResetRequests: PasswordResetRequest[] = [];
   private retrievalSources: DicomDevice[] = [];
   private retrievalResults: RemotePacsStudy[] = [];
   private retrievalJobs: RetrievalJob[] = [];
+  private observedPeers: ObservedDicomPeer[] = [];
+  private routeDestinations: RouteDestination[] = [];
+  private localDicomNode: LocalDicomNode | null = null;
+  private routeEditorId: string | null = null;
   private retrievalPollingTimer: number | null = null;
-  private busy = false;
+  /** 每次刷新/导航递增；旧请求完成后不得覆盖当前栏目。 */
+  private refreshGeneration = 0;
   private sourcesOffset = 0;
   /** 渲染代际：每次渲染自增；过期渲染不得写 DOM（防快速点击时的交错渲染）。 */
   private renderGeneration = 0;
 
   constructor(private readonly reportError: (message: string) => void) {
-    element<HTMLButtonElement>('admin-console-btn').addEventListener('click', () => void this.open());
-    element<HTMLButtonElement>('admin-console-close').addEventListener('click', () => this.close());
-    this.dialog.addEventListener('close', () => this.stopRetrievalPolling());
+    this.transformTasksPanel = new TransformTasksPanel(reportError);
+    this.routerPanel = new RouterPanel(reportError);
+    this.lifecyclePanel = new LifecyclePanel(reportError);
+    element<HTMLButtonElement>('admin-console-btn').addEventListener('click', () => void this.openWorkspace());
+    this.dialog.addEventListener('close', () => this.deactivateToolPanels());
     element<HTMLButtonElement>('admin-console-refresh').addEventListener('click', () => void this.refresh());
     for (const button of document.querySelectorAll<HTMLButtonElement>('[data-admin-tab]')) {
       button.addEventListener('click', () => {
-        this.tab = button.dataset.adminTab as AdminTab;
-        if (this.tab !== 'retrieval') this.stopRetrievalPolling();
-        for (const candidate of document.querySelectorAll<HTMLButtonElement>('[data-admin-tab]')) {
-          candidate.classList.toggle('active', candidate === button);
-        }
-        void this.refresh();
+        this.selectTab(button.dataset.adminTab as AdminTab);
       });
     }
   }
 
-  async open(): Promise<void> {
+  async open(tab: AdminTab = this.tab): Promise<void> {
     if (!this.dialog.open) this.dialog.showModal();
+    this.tab = tab;
+    this.syncTabChrome();
     await this.refresh();
   }
 
+  async openWorkspace(tab: AdminTab = 'overview'): Promise<void> {
+    try {
+      localStorage.setItem('admin-console.initial-tab', tab);
+      await openAdminWindow();
+    } catch {
+      // Web/Playwright fallback: there is no Tauri window host, so keep the
+      // existing dialog usable for browser-based acceptance tests.
+      await this.open(tab);
+    }
+  }
+
   close(): void {
-    this.stopRetrievalPolling();
+    this.deactivateToolPanels();
     if (this.dialog.open) this.dialog.close();
   }
 
@@ -107,10 +155,15 @@ export class AdminConsole {
   }
 
   async refresh(): Promise<void> {
-    if (this.busy) return;
-    this.busy = true;
+    const generation = ++this.refreshGeneration;
+    const requestedTab = this.tab;
     this.clearError();
     try {
+      this.showCurrentSurface();
+      if (isToolTab(requestedTab)) {
+        this.activateToolPanel(requestedTab);
+        return;
+      }
       const [devices, users, passwordResetRequests] = await Promise.all([
         listDevices(),
         listUsers(),
@@ -119,26 +172,420 @@ export class AdminConsole {
       this.devices = devices;
       this.users = users;
       this.passwordResetRequests = passwordResetRequests;
-      if (this.tab === 'accounts') await this.renderAccounts();
-      else if (this.tab === 'password-resets') this.renderPasswordResetRequests();
-      else if (this.tab === 'devices') await this.renderDevices();
-      else if (this.tab === 'retrieval') await this.renderRetrieval();
-      else if (this.tab === 'sources') await this.renderSources();
-      else if (this.tab === 'grants') await this.renderGrants();
-      else if (this.tab === 'workload') await this.renderWorkload();
+      if (requestedTab !== this.tab || generation !== this.refreshGeneration) return;
+      if (requestedTab === 'overview') this.renderOverview();
+      else if (requestedTab === 'accounts') await this.renderAccounts();
+      else if (requestedTab === 'password-resets') this.renderPasswordResetRequests();
+      else if (requestedTab === 'devices') await this.renderDevices();
+      else if (requestedTab === 'retrieval') await this.renderRetrieval();
+      else if (requestedTab === 'sources') await this.renderSources();
+      else if (requestedTab === 'grants') await this.renderGrants();
+      else if (requestedTab === 'routes') await this.renderRoutes();
+      else if (requestedTab === 'peers') await this.renderObservedPeers();
+      else if (requestedTab === 'workload') await this.renderWorkload();
       else await this.renderSettings();
     } catch (error) {
-      this.showError(errorMessage(error));
-    } finally {
-      this.busy = false;
+      if (requestedTab === this.tab && generation === this.refreshGeneration) this.showError(errorMessage(error));
     }
   }
 
+  private renderOverview(): void {
+    const generation = ++this.renderGeneration;
+    const fragment = document.createDocumentFragment();
+    const active = this.activeDevices();
+    const pending = this.devices.filter((device) => device.status === 'pending');
+    const retrieval = this.devices.filter((device) => device.is_retrieval_source && device.status === 'active');
+    const metrics = document.createElement('div');
+    metrics.className = 'admin-overview-metrics';
+    const metric = (label: string, value: string, tone: string, tab: AdminTab) => {
+      const button = document.createElement('button');
+      button.type = 'button'; button.className = `admin-metric admin-metric-${tone}`;
+      button.innerHTML = `<span>${label}</span><strong>${value}</strong><small>查看详情 <span aria-hidden="true">→</span></small>`;
+      button.addEventListener('click', () => this.selectTab(tab));
+      metrics.append(button);
+    };
+    metric('待处理设备', String(pending.length), pending.length ? 'warning' : 'neutral', 'devices');
+    metric('已启用设备', String(active.length), 'success', 'devices');
+    metric('检索源', String(retrieval.length), 'info', 'retrieval');
+    metric('待审密码申请', String(this.passwordResetRequests.length), this.passwordResetRequests.length ? 'warning' : 'neutral', 'password-resets');
+    fragment.append(metrics);
+
+    const grid = document.createElement('div'); grid.className = 'admin-overview-grid';
+    const attention = document.createElement('section'); attention.className = 'admin-overview-panel';
+    attention.innerHTML = '<div class="admin-panel-heading"><div><span class="admin-eyebrow">需要关注</span><h3>待办事项</h3></div></div>';
+    const list = document.createElement('div'); list.className = 'admin-overview-list';
+    const todo = [
+      pending.length ? [`${pending.length} 台设备等待批准`, '确认来源身份后才能进入影像流程', 'devices'] : null,
+      this.passwordResetRequests.length ? [`${this.passwordResetRequests.length} 个密码重置申请`, '管理员批准后新密码才会生效', 'password-resets'] : null,
+    ].filter((item): item is [string, string, AdminTab] => item !== null);
+    const empty = document.createElement('p');
+    empty.className = 'admin-empty';
+    empty.textContent = '当前没有待处理事项。';
+    if (!todo.length) list.append(empty);
+    for (const [title, detail, tab] of todo) {
+      const item = document.createElement('button'); item.type = 'button'; item.className = 'admin-overview-item';
+      item.innerHTML = `<span class="admin-overview-dot"></span><span><strong>${title}</strong><small>${detail}</small></span><span aria-hidden="true">→</span>`;
+      item.addEventListener('click', () => this.selectTab(tab)); list.append(item);
+    }
+    attention.append(list);
+    const map = document.createElement('section'); map.className = 'admin-overview-panel';
+    map.innerHTML = '<div class="admin-panel-heading"><div><span class="admin-eyebrow">运行结构</span><h3>对端与数据边界</h3></div></div><p class="admin-overview-copy">设备是入站身份与授权主体；检索源复用设备身份。路由目的地是出站发送配置，保留独立协议与健康状态，后续可从已批准设备关联，避免重复录入。</p>';
+    const links = document.createElement('div'); links.className = 'admin-overview-links';
+    for (const [label, tab] of [['设备身份', 'devices'], ['观测对端', 'peers'], ['Router 目的地', 'routes'], ['外部检索', 'retrieval'], ['用户授权', 'grants']] as [string, AdminTab][]) {
+      const link = document.createElement('button'); link.type = 'button'; link.className = 'admin-overview-link'; link.textContent = label; link.addEventListener('click', () => this.selectTab(tab)); links.append(link);
+    }
+    map.append(links); grid.append(attention, map); fragment.append(grid);
+    const footer = document.createElement('div'); footer.className = 'admin-overview-footer'; footer.innerHTML = `<span>账号总数 <strong>${this.users.length}</strong></span><span>已启用账号 <strong>${this.users.filter((user) => user.is_active).length}</strong></span>`; fragment.append(footer);
+    this.body.replaceChildren(fragment);
+    void this.appendSourceIssueTodo(list, empty, generation);
+  }
+
+  private async appendSourceIssueTodo(list: HTMLElement, empty: HTMLElement, generation: number): Promise<void> {
+    try {
+      const hasSourceIssues = (await listSeriesSources(true, 1, 0)).length > 0;
+      if (!hasSourceIssues || generation !== this.renderGeneration || this.tab !== 'overview') return;
+      empty.remove();
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'admin-overview-item';
+      item.innerHTML = '<span class="admin-overview-dot"></span><span><strong>检测到来源异常</strong><small>复核历史未归属或来源冲突的序列</small></span><span aria-hidden="true">→</span>';
+      item.addEventListener('click', () => this.selectTab('sources'));
+      list.append(item);
+    } catch (error) {
+      // 来源异常是补充状态，探测失败不能阻断管理员工作台首屏。
+      console.warn('来源异常检查失败', error);
+    }
+  }
+
+  private selectTab(tab: AdminTab): void {
+    if (this.tab === tab) return;
+    this.deactivateToolPanels();
+    // Invalidate every in-flight renderer before exposing the new surface.
+    this.renderGeneration += 1;
+    this.tab = tab;
+    this.syncTabChrome();
+    this.showCurrentSurface();
+    void this.refresh();
+  }
+
+  private syncTabChrome(): void {
+    const [title, subtitle] = TAB_HEADINGS[this.tab];
+    element<HTMLElement>('admin-console-title').textContent = title;
+    element<HTMLElement>('admin-console-subtitle').textContent = subtitle;
+    for (const candidate of document.querySelectorAll<HTMLButtonElement>('[data-admin-tab]')) {
+      const active = candidate.dataset.adminTab === this.tab;
+      candidate.classList.toggle('active', active);
+      candidate.setAttribute('aria-current', active ? 'page' : 'false');
+    }
+  }
+
+  private showCurrentSurface(): void {
+    const toolIds: Record<ToolAdminTab, string> = {
+      'transform-tasks': 'transform-tasks-panel',
+      'router-monitor': 'dicom-router-panel',
+      lifecycle: 'lifecycle-panel',
+    };
+    const currentTab = this.tab;
+    const toolTab = isToolTab(currentTab);
+    this.body.hidden = toolTab;
+    for (const id of Object.values(toolIds)) element<HTMLElement>(id).hidden = true;
+    if (toolTab) element<HTMLElement>(toolIds[currentTab]).hidden = false;
+  }
+
+  private activateToolPanel(tab: ToolAdminTab): void {
+    const activation = tab === 'transform-tasks'
+      ? this.transformTasksPanel.activate()
+      : tab === 'router-monitor'
+        ? this.routerPanel.activate()
+        : this.lifecyclePanel.activate();
+    // 工具页可能包含长轮询或远端健康检查；不能占用管理员导航的全局 busy 锁。
+    void activation.catch((error) => {
+      if (this.tab === tab) this.showError(errorMessage(error));
+    });
+  }
+
+  private deactivateToolPanels(): void {
+    this.stopRetrievalPolling();
+    this.transformTasksPanel.deactivate();
+    this.routerPanel.deactivate();
+    this.lifecyclePanel.deactivate();
+  }
+
+  private async renderObservedPeers(): Promise<void> {
+    const generation = ++this.renderGeneration;
+    const fragment = document.createDocumentFragment();
+    const note = document.createElement('p');
+    note.className = 'admin-section-note';
+    note.textContent = '观测对端来自入站 DIMSE 连接。采纳只会创建或匹配一个待批准设备，不会绕过设备审批，也不会自动获得出站发送权限。';
+    fragment.append(note);
+    try {
+      this.observedPeers = await listObservedDicomPeers();
+    } catch (error) {
+      this.showError(errorMessage(error));
+      return;
+    }
+    const list = document.createElement('div'); list.className = 'admin-list';
+    if (!this.observedPeers.length) {
+      const empty = document.createElement('p'); empty.className = 'admin-empty'; empty.textContent = '暂无观测到的 DICOM 对端。'; list.append(empty);
+    }
+    for (const peer of this.observedPeers) {
+      const row = document.createElement('div'); row.className = 'admin-row';
+      const info = document.createElement('div'); info.className = 'admin-row-info';
+      const title = document.createElement('strong'); title.textContent = peer.calling_ae_title;
+      const meta = document.createElement('span'); meta.textContent = `${peer.remote_host} · ${peer.status === 'connected' ? '连接中' : peer.status === 'recent' ? '最近活跃' : '离线'} · 连接 ${peer.association_count} 次`;
+      info.append(title, meta);
+      const existing = this.devices.find((device) => device.calling_ae_title === peer.calling_ae_title && device.source_ip === peer.remote_host);
+      const actions = document.createElement('div'); actions.className = 'admin-row-actions';
+      const action = document.createElement('button'); action.type = 'button'; action.className = 'command-button';
+      action.textContent = existing ? `已采纳 · ${existing.status === 'pending' ? '待批准' : existing.status === 'active' ? '已启用' : '已禁用'}` : '采纳为设备';
+      action.disabled = Boolean(existing);
+      action.addEventListener('click', () => void this.adoptPeer(peer));
+      actions.append(action); row.append(info, actions); list.append(row);
+    }
+    fragment.append(list);
+    if (generation !== this.renderGeneration) return;
+    this.body.replaceChildren(fragment);
+  }
+
+  private async adoptPeer(peer: ObservedDicomPeer): Promise<void> {
+    try {
+      const device = await adoptObservedDicomPeer(peer.id, { name: `设备 ${peer.calling_ae_title}` });
+      this.showSuccess(`已采纳 ${peer.calling_ae_title}，设备进入“待批准”状态。`);
+      this.devices = await listDevices();
+      await this.renderObservedPeers();
+      void device;
+    } catch (error) { this.showError(errorMessage(error)); }
+  }
+
+  private async renderRoutes(): Promise<void> {
+    const generation = ++this.renderGeneration;
+    const fragment = document.createDocumentFragment();
+    const note = document.createElement('p');
+    note.className = 'admin-section-note';
+    note.textContent = '目的地仍保留 DIMSE / STOW 的出站配置语义；关联设备只复用已批准的 AE/IP 身份，纯外部目标可以保持不关联。';
+    fragment.append(note);
+    try {
+      const [destinationsResult, nodeResult] = await Promise.allSettled([
+        listRouteDestinations(),
+        getLocalDicomNode(),
+      ]);
+      if (destinationsResult.status === 'rejected') throw destinationsResult.reason;
+      this.routeDestinations = destinationsResult.value;
+      this.localDicomNode = nodeResult.status === 'fulfilled' ? nodeResult.value : null;
+      if (nodeResult.status === 'rejected') {
+        note.textContent += ' 当前未读取到本机 DIMSE 节点，Calling AE 需要手工填写。';
+      }
+    } catch (error) {
+      this.showError(errorMessage(error));
+      return;
+    }
+    fragment.append(this.routeDestinationEditor());
+    const list = document.createElement('div'); list.className = 'admin-list';
+    if (!this.routeDestinations.length) {
+      const empty = document.createElement('p');
+      empty.className = 'admin-empty';
+      empty.textContent = '暂无 Router 目的地。可以从上方表单创建一个待批准目标。';
+      list.append(empty);
+    }
+    for (const destination of this.routeDestinations) {
+      const row = document.createElement('div'); row.className = 'admin-row admin-route-row';
+      const info = document.createElement('div'); info.className = 'admin-row-info';
+      const title = document.createElement('strong'); title.textContent = destination.name;
+      const endpoint = destination.protocol === 'dimse' ? `${destination.host ?? '--'}:${destination.port ?? '--'}` : destination.stow_url ?? '--';
+      const meta = document.createElement('span');
+      meta.textContent = `${destination.protocol.toUpperCase()} · ${endpoint} · ${destination.device_name ? `关联设备：${destination.device_name}` : '未关联设备'} · ${destination.approval_status === 'approved' ? '已批准' : '待批准'} · ${destination.status === 'online' ? '在线' : destination.status === 'offline' ? '离线' : '未检测'}`;
+      info.append(title, meta);
+      const controls = document.createElement('div'); controls.className = 'admin-row-actions';
+      const select = this.deviceOptions(destination.device_id, '不关联设备');
+      const linkedInactive = destination.device_status && destination.device_status !== 'active';
+      const status = document.createElement('span');
+      status.className = 'admin-status';
+      status.dataset.status = linkedInactive ? 'disabled' : destination.device_id ? 'active' : 'pending';
+      status.textContent = linkedInactive ? `关联设备${destination.device_status === 'pending' ? '待批准' : '已禁用'}` : destination.device_id ? '已关联' : '未关联';
+      const save = actionButton('保存关联', () => void this.saveRouteLink(destination, select.value || null));
+      const edit = actionButton('编辑', () => {
+        this.routeEditorId = destination.id;
+        void this.renderRoutes();
+      });
+      const test = actionButton('检查', () => void this.testRoute(destination));
+      test.disabled = destination.approval_status !== 'approved';
+      controls.append(status, select, save, edit, test);
+      if (destination.approval_status !== 'approved') {
+        const approve = actionButton('批准', () => void this.approveRoute(destination));
+        approve.classList.add('primary');
+        controls.append(approve);
+      }
+      const remove = actionButton('删除', () => void this.removeRoute(destination));
+      remove.classList.add('danger');
+      controls.append(remove);
+      row.append(info, controls); list.append(row);
+    }
+    fragment.append(list);
+    if (generation !== this.renderGeneration) return;
+    this.body.replaceChildren(fragment);
+  }
+
+  private routeDestinationEditor(): HTMLElement {
+    const destination = this.routeDestinations.find((entry) => entry.id === this.routeEditorId);
+    const section = document.createElement('section');
+    section.className = 'admin-route-editor';
+    const heading = document.createElement('div');
+    heading.className = 'admin-panel-heading';
+    const title = document.createElement('h3');
+    title.textContent = destination ? `编辑目的地：${destination.name}` : '新建 Router 目的地';
+    heading.append(title);
+    const hint = document.createElement('span');
+    hint.className = 'admin-editor-hint';
+    hint.textContent = '选择已批准设备会自动带出远端 IP 和 Called AE；Calling AE 使用本机节点身份。';
+    heading.append(hint);
+    section.append(heading);
+
+    const form = document.createElement('form');
+    form.className = 'admin-route-form';
+    const name = document.createElement('input');
+    name.name = 'name'; name.required = true; name.maxLength = 100;
+    name.placeholder = '例如：院内归档'; name.value = destination?.name ?? '';
+    const protocol = document.createElement('select');
+    protocol.name = 'protocol';
+    for (const [value, label] of [['dimse', 'DIMSE'], ['stow', 'STOW-RS']] as const) {
+      const option = document.createElement('option'); option.value = value; option.textContent = label; protocol.append(option);
+    }
+    protocol.value = destination?.protocol ?? 'dimse';
+    const selectedDevice = destination?.device_id ? this.devices.find((entry) => entry.id === destination.device_id) : undefined;
+    const device = this.deviceOptions(destination?.device_id ?? null, '不关联设备');
+    device.setAttribute('name', 'device_id');
+    const host = document.createElement('input');
+    host.name = 'host'; host.placeholder = '例如：10.0.0.42'; host.value = destination?.host ?? selectedDevice?.source_ip ?? '';
+    const port = document.createElement('input');
+    port.name = 'port'; port.type = 'number'; port.min = '1'; port.max = '65535'; port.placeholder = '11112';
+    port.value = destination?.port != null ? String(destination.port) : '11112';
+    const called = document.createElement('input');
+    called.name = 'called_ae_title'; called.maxLength = 16; called.placeholder = '远端 Called AE';
+    called.value = destination?.called_ae_title ?? selectedDevice?.calling_ae_title ?? '';
+    const calling = document.createElement('input');
+    calling.name = 'calling_ae_title'; calling.maxLength = 16; calling.placeholder = '本机 Calling AE';
+    calling.value = destination?.calling_ae_title ?? this.localDicomNode?.ae_title ?? 'REMOTE_PACS';
+    const stowUrl = document.createElement('input');
+    stowUrl.name = 'stow_url'; stowUrl.type = 'url'; stowUrl.placeholder = 'https://pacs.example/dicom-web/studies'; stowUrl.value = destination?.stow_url ?? '';
+    const token = document.createElement('input');
+    token.name = 'auth_token'; token.type = 'password'; token.placeholder = destination?.has_auth_token ? '已保存，留空保持不变' : 'Bearer Token（可选）';
+    const caPem = document.createElement('textarea');
+    caPem.name = 'ca_pem'; caPem.rows = 2; caPem.placeholder = destination?.has_ca_certificate ? '已保存，留空保持不变' : 'CA PEM（可选）';
+    const enabled = document.createElement('input');
+    enabled.name = 'enabled'; enabled.type = 'checkbox'; enabled.checked = destination?.enabled ?? true;
+    const tls = document.createElement('input');
+    tls.name = 'use_tls'; tls.type = 'checkbox'; tls.checked = destination?.use_tls ?? false;
+
+    const dimseFields = document.createElement('div'); dimseFields.className = 'admin-route-dimse-fields';
+    dimseFields.append(
+      labelled('Host', host), labelled('端口', port), labelled('Called AE', called), labelled('Calling AE', calling),
+      checkboxLabel('TLS', tls),
+    );
+    const stowFields = document.createElement('div'); stowFields.className = 'admin-route-stow-fields';
+    stowFields.append(labelled('STOW URL', stowUrl), labelled('认证令牌', token), labelled('CA 证书', caPem));
+    form.append(
+      labelled('名称', name), labelled('协议', protocol), labelled('关联设备', device),
+      dimseFields, stowFields, checkboxLabel('启用', enabled),
+    );
+    const actions = document.createElement('footer'); actions.className = 'dialog-actions';
+    const save = document.createElement('button'); save.type = 'submit'; save.className = 'command-button primary'; save.textContent = destination ? '保存目的地' : '创建目的地';
+    actions.append(save);
+    if (destination) {
+      const cancel = document.createElement('button'); cancel.type = 'button'; cancel.textContent = '取消编辑';
+      cancel.addEventListener('click', () => { this.routeEditorId = null; void this.renderRoutes(); });
+      actions.append(cancel);
+    }
+    form.append(actions);
+    const updateProtocolFields = (): void => {
+      const dimse = protocol.value === 'dimse';
+      dimseFields.hidden = !dimse;
+      stowFields.hidden = dimse;
+      host.required = dimse; port.required = dimse; called.required = dimse; calling.required = dimse;
+      stowUrl.required = !dimse;
+      tls.disabled = !dimse;
+    };
+    protocol.addEventListener('change', updateProtocolFields);
+    device.addEventListener('change', () => {
+      const selected = this.devices.find((entry) => entry.id === device.value && entry.status === 'active');
+      if (!selected || protocol.value !== 'dimse') return;
+      host.value = selected.source_ip;
+      called.value = selected.calling_ae_title;
+      if (!name.value.trim()) name.value = `${selected.name} 目的地`;
+    });
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const dimse = protocol.value === 'dimse';
+      const input: RouteDestinationInput = {
+        name: name.value.trim(), device_id: device.value || null, protocol: dimse ? 'dimse' : 'stow', enabled: enabled.checked,
+        host: dimse ? host.value.trim() : undefined, port: dimse && port.value ? Number(port.value) : undefined,
+        called_ae_title: dimse ? called.value.trim() : undefined, calling_ae_title: dimse ? calling.value.trim() : undefined,
+        use_tls: dimse && tls.checked, stow_url: dimse ? undefined : stowUrl.value.trim(),
+        auth_token: token.value.trim() || undefined, ca_pem: caPem.value.trim() || undefined,
+      };
+      void this.saveRouteForm(input, destination?.id);
+    });
+    updateProtocolFields();
+    section.append(form);
+    return section;
+  }
+
+  private async saveRouteForm(input: RouteDestinationInput, id?: string): Promise<void> {
+    try {
+      const destination = await saveRouteDestination(input, id);
+      this.routeEditorId = null;
+      this.showSuccess(id ? `目的地“${destination.name}”已保存。` : `目的地“${destination.name}”已创建，等待批准。`);
+      await this.renderRoutes();
+    } catch (error) { this.showError(errorMessage(error)); }
+  }
+
+  private async approveRoute(destination: RouteDestination): Promise<void> {
+    try {
+      await approveRouteDestination(destination.id);
+      this.showSuccess(`目的地“${destination.name}”已批准。`);
+      await this.renderRoutes();
+    } catch (error) { this.showError(errorMessage(error)); }
+  }
+
+  private async testRoute(destination: RouteDestination): Promise<void> {
+    try {
+      const result = await testRouteDestination(destination.id);
+      this.showSuccess(`目的地“${destination.name}”检查完成：${result.status === 'online' ? '在线' : '离线'}。`);
+      await this.renderRoutes();
+    } catch (error) { this.showError(errorMessage(error)); }
+  }
+
+  private async removeRoute(destination: RouteDestination): Promise<void> {
+    if (!window.confirm(`确认删除 Router 目的地“${destination.name}”？关联规则和投递记录可能受到影响。`)) return;
+    try {
+      await deleteRouteDestination(destination.id);
+      this.showSuccess(`目的地“${destination.name}”已删除。`);
+      await this.renderRoutes();
+    } catch (error) { this.showError(errorMessage(error)); }
+  }
+
+  private async saveRouteLink(destination: RouteDestination, deviceId: string | null): Promise<void> {
+    try {
+      const inheritingDimseIdentity = destination.protocol === 'dimse'
+        && deviceId !== null
+        && deviceId !== destination.device_id;
+      await saveRouteDestination({
+        name: destination.name, device_id: deviceId, protocol: destination.protocol, enabled: destination.enabled,
+        host: inheritingDimseIdentity ? undefined : destination.host ?? undefined, port: destination.port ?? undefined,
+        called_ae_title: inheritingDimseIdentity ? undefined : destination.called_ae_title ?? undefined, calling_ae_title: destination.calling_ae_title ?? undefined,
+        use_tls: destination.use_tls, stow_url: destination.stow_url ?? undefined,
+      }, destination.id);
+      this.showSuccess(`目的地“${destination.name}”的设备关联已更新。`);
+      await this.renderRoutes();
+    } catch (error) { this.showError(errorMessage(error)); }
+  }
+
   private async renderRetrieval(): Promise<void> {
+    const generation = ++this.renderGeneration;
     [this.retrievalSources, this.retrievalJobs] = await Promise.all([
       listRetrievalSources(),
       listRetrievalJobs(),
     ]);
+    if (generation !== this.renderGeneration || this.tab !== 'retrieval') return;
     const fragment = document.createDocumentFragment();
     const intro = document.createElement('p');
     intro.className = 'admin-section-note';
@@ -214,6 +661,7 @@ export class AdminConsole {
     })(); });
     fragment.append(form);
     await this.renderRetrievalResults(fragment, source.value);
+    if (generation !== this.renderGeneration || this.tab !== 'retrieval') return;
     this.renderRetrievalJobs(fragment);
     this.body.replaceChildren(fragment);
     this.scheduleRetrievalPolling();
@@ -340,11 +788,15 @@ export class AdminConsole {
     placeholderOption.value = '';
     placeholderOption.textContent = placeholder;
     select.append(placeholderOption);
-    for (const device of this.activeDevices()) {
+    const options = [...this.activeDevices()];
+    const selected = selectedId ? this.devices.find((device) => device.id === selectedId) : undefined;
+    if (selected && selected.status !== 'active') options.push(selected);
+    for (const device of options) {
       const option = document.createElement('option');
       option.value = device.id;
-      option.textContent = `${device.name}（${device.calling_ae_title}）`;
+      option.textContent = `${device.name}（${device.calling_ae_title}）${device.status === 'active' ? '' : ` · ${device.status === 'pending' ? '待批准' : '已禁用'}`}`;
       if (device.id === selectedId) option.selected = true;
+      if (device.id === selectedId && device.status !== 'active') option.disabled = true;
       select.append(option);
     }
     return select;
@@ -403,6 +855,7 @@ export class AdminConsole {
         device.calling_ae_title,
         device.source_ip,
         device.modality_hint ?? '',
+        `${device.linked_series_count} 个关联序列`,
       ].filter(Boolean).join(' · ');
       info.append(title, meta);
       const status = document.createElement('span');
@@ -511,7 +964,7 @@ export class AdminConsole {
     if (entries.length === 0 && this.sourcesOffset === 0) {
       const empty = document.createElement('p');
       empty.className = 'admin-empty';
-      empty.textContent = '没有待归属的序列。';
+      empty.textContent = '当前没有来源异常。';
       list.append(empty);
     }
     for (const entry of entries) {
@@ -1006,6 +1459,33 @@ export class AdminConsole {
       toggle.disabled = false;
     }
   }
+}
+
+function isToolTab(tab: AdminTab): tab is ToolAdminTab {
+  return tab === 'transform-tasks' || tab === 'router-monitor' || tab === 'lifecycle';
+}
+
+function labelled(labelText: string, control: HTMLElement): HTMLLabelElement {
+  const label = document.createElement('label');
+  const caption = document.createElement('span');
+  caption.textContent = labelText;
+  label.append(caption, control);
+  return label;
+}
+
+function initialAdminTab(): AdminTab {
+  const requested = localStorage.getItem('admin-console.initial-tab');
+  if (requested && requested in TAB_HEADINGS) {
+    localStorage.removeItem('admin-console.initial-tab');
+    return requested as AdminTab;
+  }
+  return 'overview';
+}
+
+function checkboxLabel(labelText: string, control: HTMLInputElement): HTMLLabelElement {
+  const label = labelled(labelText, control);
+  label.classList.add('admin-checkbox-field');
+  return label;
 }
 
 function accountInput(labelText: string, placeholder: string, type: string) {

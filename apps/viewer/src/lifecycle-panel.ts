@@ -37,7 +37,7 @@ type PendingLifecycleAction =
   | { kind: 'approve-purge'; request: PurgeRequest };
 
 export class LifecyclePanel {
-  private readonly dialog = element<HTMLDialogElement>('lifecycle-dialog');
+  private readonly root = element<HTMLElement>('lifecycle-panel');
   private readonly actionDialog = element<HTMLDialogElement>('lifecycle-action-dialog');
   private summary: LifecycleSummary | null = null;
   private policies: LifecyclePolicy[] = [];
@@ -48,14 +48,12 @@ export class LifecyclePanel {
   private jobs: LifecycleJob[] = [];
   private editingPolicyId: string | null = null;
   private busy = false;
+  private active = false;
   private timer: number | null = null;
   private noticeTimer: number | null = null;
   private pendingAction: PendingLifecycleAction | null = null;
 
   constructor(private readonly reportError: (message: string) => void) {
-    element<HTMLButtonElement>('lifecycle-btn').addEventListener('click', () => void this.open());
-    element<HTMLButtonElement>('lifecycle-close').addEventListener('click', () => this.dialog.close());
-    element<HTMLButtonElement>('lifecycle-refresh').addEventListener('click', () => void this.refresh(true));
     element<HTMLButtonElement>('lifecycle-policy-add').addEventListener('click', () => this.showPolicyForm());
     element<HTMLButtonElement>('lifecycle-policy-cancel').addEventListener('click', () => this.hidePolicyForm());
     element<HTMLButtonElement>('lifecycle-action-close').addEventListener('click', () => this.closeActionDialog());
@@ -68,33 +66,27 @@ export class LifecyclePanel {
       event.preventDefault();
       void this.savePolicy();
     });
-    for (const tab of this.dialog.querySelectorAll<HTMLButtonElement>('[data-lifecycle-tab]')) {
+    for (const tab of this.root.querySelectorAll<HTMLButtonElement>('[data-lifecycle-tab]')) {
       tab.addEventListener('click', () => this.selectTab(tab.dataset.lifecycleTab ?? 'storage'));
     }
-    this.dialog.addEventListener('close', () => {
-      this.stopPolling();
-      this.notice('');
-      this.closeActionDialog();
-    });
     this.actionDialog.addEventListener('close', () => { this.pendingAction = null; });
   }
 
-  setAvailable(available: boolean): void {
-    element<HTMLButtonElement>('lifecycle-btn').hidden = !available;
-    if (!available) {
-      this.stopPolling();
-      if (this.dialog.open) this.dialog.close();
-    }
-  }
-
-  private async open(): Promise<void> {
-    if (!this.dialog.open) this.dialog.showModal();
+  async activate(): Promise<void> {
+    this.active = true;
     this.notice('');
     this.startPolling();
     await this.refresh();
   }
 
-  private async refresh(showNotice = false): Promise<void> {
+  deactivate(): void {
+    this.active = false;
+    this.stopPolling();
+    this.notice('');
+    this.closeActionDialog();
+  }
+
+  async refresh(showNotice = false): Promise<void> {
     if (this.busy) return;
     this.setBusy(true);
     try {
@@ -254,10 +246,10 @@ export class LifecyclePanel {
   }
 
   private selectTab(name: string): void {
-    for (const tab of this.dialog.querySelectorAll<HTMLButtonElement>('[data-lifecycle-tab]')) {
+    for (const tab of this.root.querySelectorAll<HTMLButtonElement>('[data-lifecycle-tab]')) {
       tab.classList.toggle('active', tab.dataset.lifecycleTab === name);
     }
-    for (const panel of this.dialog.querySelectorAll<HTMLElement>('[data-lifecycle-panel]')) {
+    for (const panel of this.root.querySelectorAll<HTMLElement>('[data-lifecycle-panel]')) {
       panel.hidden = panel.dataset.lifecyclePanel !== name;
     }
   }
@@ -482,8 +474,8 @@ export class LifecyclePanel {
 
   private setBusy(value: boolean): void {
     this.busy = value;
-    for (const button of this.dialog.querySelectorAll<HTMLButtonElement>('button')) {
-      if (button.id !== 'lifecycle-close') button.disabled = value;
+    for (const button of this.root.querySelectorAll<HTMLButtonElement>('button')) {
+      button.disabled = value;
     }
   }
 
@@ -513,7 +505,7 @@ export class LifecyclePanel {
 
   private startPolling(): void {
     if (this.timer !== null) return;
-    this.timer = window.setInterval(() => { if (this.dialog.open) void this.refresh(); }, 5_000);
+    this.timer = window.setInterval(() => { if (this.active) void this.refresh(); }, 5_000);
   }
 
   private stopPolling(): void {

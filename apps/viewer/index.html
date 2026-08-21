@@ -267,20 +267,11 @@
 
       <section id="more-menu-panel" class="toolbar-menu-panel" role="menu" aria-label="更多功能" hidden>
         <span class="toolbar-menu-heading">工作区</span>
-        <button id="transform-tasks-btn" class="toolbar-menu-item" type="button" role="menuitem" title="DICOM 转换任务" hidden>
-          <i data-lucide="list-checks"></i><span>转换任务</span>
-        </button>
         <button id="revision-history-btn" class="toolbar-menu-item" type="button" role="menuitem" title="当前实例修订历史" hidden>
           <i data-lucide="history"></i><span>修订历史</span>
         </button>
-        <button id="dicom-router-btn" class="toolbar-menu-item" type="button" role="menuitem" title="DICOM Router" hidden>
-          <i data-lucide="network"></i><span>DICOM Router</span>
-        </button>
-        <button id="lifecycle-btn" class="toolbar-menu-item" type="button" role="menuitem" title="DICOM 生命周期" hidden>
-          <i data-lucide="archive-restore"></i><span>生命周期管理</span>
-        </button>
         <button id="admin-console-btn" class="toolbar-menu-item" type="button" role="menuitem" title="管理控制台：账号、密码重置审核、设备与授权" hidden>
-          <i data-lucide="shield-check"></i><span>管理控制台</span>
+          <i data-lucide="shield-check"></i><span>管理员工作台</span>
         </button>
         <button id="ai-plugins-manage-btn" class="toolbar-menu-item" type="button" role="menuitem" title="增加本地 AI 插件">
           <i data-lucide="package-plus"></i><span>增加 AI 插件</span>
@@ -878,24 +869,6 @@
       </form>
     </dialog>
 
-    <dialog id="transform-tasks-dialog" class="operational-dialog tasks-dialog" aria-labelledby="transform-tasks-title">
-      <header class="dialog-heading">
-        <div>
-          <h2 id="transform-tasks-title">DICOM 转换任务</h2>
-          <span id="transform-tasks-status"></span>
-        </div>
-        <div class="dialog-heading-actions">
-          <button id="transform-tasks-refresh" class="icon-button" type="button" title="刷新任务" aria-label="刷新任务">
-            <i data-lucide="refresh-cw"></i>
-          </button>
-          <button id="transform-tasks-close" class="icon-button" type="button" title="关闭" aria-label="关闭">
-            <i data-lucide="x"></i>
-          </button>
-        </div>
-      </header>
-      <div id="transform-task-list" class="transform-task-list"></div>
-    </dialog>
-
     <dialog id="revision-history-dialog" class="operational-dialog revision-dialog" aria-labelledby="revision-history-title">
       <header class="dialog-heading">
         <div>
@@ -924,93 +897,6 @@
             <i data-lucide="rotate-ccw"></i><span>确认回滚</span>
           </button>
         </footer>
-      </section>
-    </dialog>
-
-    <dialog id="dicom-router-dialog" class="operational-dialog router-dialog" aria-labelledby="dicom-router-title">
-      <header class="dialog-heading">
-        <div>
-          <h2 id="dicom-router-title">DICOM Router</h2>
-          <span id="router-summary">0 个在线站点</span>
-        </div>
-        <div class="dialog-heading-actions">
-          <button id="router-refresh" class="icon-button" type="button" title="刷新路由状态" aria-label="刷新路由状态"><i data-lucide="refresh-cw"></i></button>
-          <button id="router-close" class="icon-button" type="button" title="关闭" aria-label="关闭"><i data-lucide="x"></i></button>
-        </div>
-      </header>
-      <p id="router-error" class="dialog-error" role="alert" hidden></p>
-      <section class="router-view">
-        <div class="router-section-heading"><strong>在线站点</strong><span id="router-peer-count">0 个在线站点</span></div>
-        <div class="router-topology-shell">
-          <canvas id="router-topology-canvas" class="router-topology-canvas" role="img"></canvas>
-          <div class="router-topology-footer">
-            <div class="router-topology-legend" aria-label="节点状态">
-              <span data-status="online">在线</span>
-            </div>
-            <div id="router-topology-detail" class="router-topology-detail">暂无 DICOM 节点</div>
-          </div>
-        </div>
-        <div class="router-section-heading"><strong>接入申请</strong><span id="router-request-count">0 个待确认</span></div>
-        <div id="router-request-list" class="router-list router-request-list"></div>
-      </section>
-    </dialog>
-
-    <dialog id="lifecycle-dialog" class="operational-dialog lifecycle-dialog" aria-labelledby="lifecycle-title">
-      <header class="dialog-heading">
-        <div>
-          <h2 id="lifecycle-title">DICOM 生命周期</h2>
-          <span id="lifecycle-summary">0 个 Legal Hold · 0 个待处理清除</span>
-        </div>
-        <div class="dialog-heading-actions">
-          <button id="lifecycle-refresh" class="icon-button" type="button" title="刷新生命周期状态" aria-label="刷新生命周期状态"><i data-lucide="refresh-cw"></i></button>
-          <button id="lifecycle-close" class="icon-button" type="button" title="关闭" aria-label="关闭"><i data-lucide="x"></i></button>
-        </div>
-      </header>
-      <p id="lifecycle-notice" class="lifecycle-notice" role="status" hidden></p>
-      <div class="lifecycle-metrics" aria-label="存储概览">
-        <div><span>热存储</span><strong id="lifecycle-hot-value">0 个 · 0 B</strong></div>
-        <div><span>冷存储</span><strong id="lifecycle-cold-value">0 个 · 0 B</strong></div>
-        <div><span>隔离区</span><strong id="lifecycle-quarantine-value">0 个 · 0 B</strong></div>
-      </div>
-      <nav class="segmented lifecycle-tabs" aria-label="生命周期视图">
-        <button class="active" data-lifecycle-tab="storage" type="button">存储</button>
-        <button data-lifecycle-tab="policies" type="button">策略</button>
-        <button data-lifecycle-tab="governance" type="button">审批审计</button>
-      </nav>
-      <section class="lifecycle-panel" data-lifecycle-panel="storage">
-        <div class="lifecycle-section-heading"><strong>Study 存储层级</strong><span>按最近变更排序</span></div>
-        <div id="lifecycle-study-list" class="lifecycle-list"></div>
-      </section>
-      <section class="lifecycle-panel" data-lifecycle-panel="policies" hidden>
-        <div class="lifecycle-section-heading">
-          <strong>自动策略</strong>
-          <button id="lifecycle-policy-add" class="command-button" type="button"><i data-lucide="plus"></i><span>新建</span></button>
-        </div>
-        <form id="lifecycle-policy-form" class="lifecycle-policy-form" hidden>
-          <div class="lifecycle-form-heading"><strong id="lifecycle-policy-form-title">新建策略</strong><span>保存后需预演</span></div>
-          <label><span>名称</span><input id="lifecycle-policy-name" maxlength="100" required /></label>
-          <label><span>动作</span><select id="lifecycle-policy-target"><option value="cold">转冷</option><option value="quarantine">隔离</option></select></label>
-          <label><span>模态</span><input id="lifecycle-policy-modalities" placeholder="CT, MR" /></label>
-          <label><span>检查早于</span><input id="lifecycle-policy-date" type="date" /></label>
-          <label><span>最后访问早于</span><input id="lifecycle-policy-access" type="datetime-local" /></label>
-          <label><span>Study 最小容量 (GB)</span><input id="lifecycle-policy-min-gb" type="number" min="0" step="0.1" /></label>
-          <label><span>存储占用至少 (%)</span><input id="lifecycle-policy-used" type="number" min="0" max="100" step="1" /></label>
-          <label><span>优先级</span><input id="lifecycle-policy-priority" type="number" value="100" required /></label>
-          <label class="lifecycle-tags-field"><span>DICOM Tag 条件</span><textarea id="lifecycle-policy-tags" rows="3" spellcheck="false">{}</textarea></label>
-          <footer class="dialog-actions lifecycle-form-actions">
-            <button id="lifecycle-policy-cancel" type="button">取消</button>
-            <button class="command-button" type="submit"><i data-lucide="save"></i><span>保存</span></button>
-          </footer>
-        </form>
-        <div id="lifecycle-policy-list" class="lifecycle-list"></div>
-      </section>
-      <section class="lifecycle-panel" data-lifecycle-panel="governance" hidden>
-        <div class="lifecycle-section-heading"><strong>后台任务</strong></div>
-        <div id="lifecycle-job-list" class="lifecycle-list lifecycle-governance-list"></div>
-        <div class="lifecycle-section-heading"><strong>清除审批</strong></div>
-        <div id="lifecycle-purge-list" class="lifecycle-list lifecycle-governance-list"></div>
-        <div class="lifecycle-section-heading"><strong>不可变审计</strong></div>
-        <div id="lifecycle-event-list" class="lifecycle-list lifecycle-governance-list"></div>
       </section>
     </dialog>
 
@@ -1060,28 +946,104 @@
     </dialog>
 
     <dialog id="admin-console-dialog" class="operational-dialog admin-console-dialog" aria-labelledby="admin-console-title">
-      <header class="dialog-heading">
-        <div>
-          <h2 id="admin-console-title">管理控制台</h2>
-          <span id="admin-console-subtitle">机构设置 · 账号 · 密码重置审核 · 设备与授权</span>
-        </div>
-        <div class="dialog-heading-actions">
-          <button id="admin-console-refresh" class="icon-button" type="button" title="刷新" aria-label="刷新"><i data-lucide="refresh-cw"></i></button>
-          <button id="admin-console-close" class="icon-button" type="button" title="关闭" aria-label="关闭"><i data-lucide="x"></i></button>
-        </div>
-      </header>
-      <p id="admin-console-error" class="dialog-error" role="alert" hidden></p>
-      <nav class="segmented admin-console-tabs" aria-label="管理视图">
-        <button class="active" data-admin-tab="devices" type="button">设备</button>
-        <button data-admin-tab="retrieval" type="button">外部 PACS / 拉取</button>
-        <button data-admin-tab="accounts" type="button">账号管理</button>
-        <button data-admin-tab="password-resets" type="button">密码重置审核</button>
-        <button data-admin-tab="sources" type="button">来源归属</button>
-        <button data-admin-tab="grants" type="button">用户授权</button>
-        <button data-admin-tab="workload" type="button">工作量</button>
-        <button data-admin-tab="settings" type="button">机构设置</button>
-      </nav>
-      <section id="admin-console-body" class="admin-console-body"></section>
+      <div class="admin-workbench-shell">
+        <aside class="admin-workbench-sidebar">
+          <header class="admin-workbench-brand">
+            <span class="admin-workbench-mark" aria-hidden="true"><i data-lucide="shield-check"></i></span>
+            <div><strong>AETHERIS</strong><span>管理员工作台</span></div>
+          </header>
+          <nav class="admin-console-tabs" aria-label="管理功能">
+            <span class="admin-nav-group">总览</span>
+            <button class="active" data-admin-tab="overview" type="button"><i data-lucide="layout-dashboard"></i><span>运行概览</span></button>
+            <span class="admin-nav-group">设备与对端</span>
+            <button data-admin-tab="devices" type="button"><i data-lucide="server"></i><span>设备管理</span></button>
+            <button data-admin-tab="retrieval" type="button"><i data-lucide="database-zap"></i><span>外部 PACS</span></button>
+            <button data-admin-tab="peers" type="button"><i data-lucide="radar"></i><span>观测对端</span></button>
+            <button data-admin-tab="routes" type="button"><i data-lucide="route"></i><span>Router 目的地</span></button>
+            <span class="admin-nav-group">任务与存储</span>
+            <button data-admin-tab="transform-tasks" type="button"><i data-lucide="list-checks"></i><span>转换任务</span></button>
+            <button data-admin-tab="router-monitor" type="button"><i data-lucide="network"></i><span>Router 监控</span></button>
+            <button data-admin-tab="lifecycle" type="button"><i data-lucide="archive-restore"></i><span>生命周期</span></button>
+            <span class="admin-nav-group">账号与权限</span>
+            <button data-admin-tab="accounts" type="button"><i data-lucide="users"></i><span>账号管理</span></button>
+            <button data-admin-tab="password-resets" type="button"><i data-lucide="key-round"></i><span>密码重置</span></button>
+            <button data-admin-tab="grants" type="button"><i data-lucide="badge-check"></i><span>用户授权</span></button>
+            <span class="admin-nav-group">数据与运营</span>
+            <button data-admin-tab="workload" type="button"><i data-lucide="chart-no-axes-column-increasing"></i><span>工作量</span></button>
+            <button data-admin-tab="settings" type="button"><i data-lucide="settings-2"></i><span>机构设置</span></button>
+          </nav>
+        </aside>
+        <main class="admin-workbench-main">
+          <header class="admin-workbench-heading">
+            <div><p>机构运维</p><h1 id="admin-console-title">运行概览</h1><span id="admin-console-subtitle">关键状态、待办事项与管理入口</span></div>
+            <button id="admin-console-refresh" class="icon-button" type="button" title="刷新当前视图" aria-label="刷新当前视图"><i data-lucide="refresh-cw"></i></button>
+          </header>
+          <p id="admin-console-error" class="dialog-error" role="alert" hidden></p>
+          <div class="admin-workbench-content">
+            <section id="admin-console-body" class="admin-console-body"></section>
+            <section id="transform-tasks-panel" class="admin-tool-panel" hidden>
+              <div class="admin-tool-summary"><strong>DICOM 修订流水</strong><span id="transform-tasks-status">正在读取</span></div>
+              <div id="transform-task-list" class="transform-task-list"></div>
+            </section>
+            <section id="dicom-router-panel" class="admin-tool-panel" hidden>
+              <p id="router-error" class="dialog-error" role="alert" hidden></p>
+              <div class="admin-tool-summary"><strong>节点健康与接入申请</strong><span id="router-summary">0 个在线站点</span></div>
+              <section class="router-view">
+                <div class="router-section-heading"><strong>在线站点</strong><span id="router-peer-count">0 个在线站点</span></div>
+                <div class="router-topology-shell">
+                  <canvas id="router-topology-canvas" class="router-topology-canvas" role="img"></canvas>
+                  <div class="router-topology-footer">
+                    <div class="router-topology-legend" aria-label="节点状态"><span data-status="online">在线</span></div>
+                    <div id="router-topology-detail" class="router-topology-detail">暂无 DICOM 节点</div>
+                  </div>
+                </div>
+                <div class="router-section-heading"><strong>接入申请</strong><span id="router-request-count">0 个待确认</span></div>
+                <div id="router-request-list" class="router-list router-request-list"></div>
+              </section>
+            </section>
+            <section id="lifecycle-panel" class="admin-tool-panel" hidden>
+              <p id="lifecycle-notice" class="lifecycle-notice" role="status" hidden></p>
+              <div class="admin-tool-summary"><strong>存储治理</strong><span id="lifecycle-summary">0 个 Legal Hold · 0 个待处理清除</span></div>
+              <div class="lifecycle-metrics" aria-label="存储概览">
+                <div><span>热存储</span><strong id="lifecycle-hot-value">0 个 · 0 B</strong></div>
+                <div><span>冷存储</span><strong id="lifecycle-cold-value">0 个 · 0 B</strong></div>
+                <div><span>隔离区</span><strong id="lifecycle-quarantine-value">0 个 · 0 B</strong></div>
+              </div>
+              <nav class="segmented lifecycle-tabs" aria-label="生命周期视图">
+                <button class="active" data-lifecycle-tab="storage" type="button">存储</button>
+                <button data-lifecycle-tab="policies" type="button">策略</button>
+                <button data-lifecycle-tab="governance" type="button">审批审计</button>
+              </nav>
+              <section class="lifecycle-panel" data-lifecycle-panel="storage">
+                <div class="lifecycle-section-heading"><strong>Study 存储层级</strong><span>按最近变更排序</span></div>
+                <div id="lifecycle-study-list" class="lifecycle-list"></div>
+              </section>
+              <section class="lifecycle-panel" data-lifecycle-panel="policies" hidden>
+                <div class="lifecycle-section-heading"><strong>自动策略</strong><button id="lifecycle-policy-add" class="command-button" type="button"><i data-lucide="plus"></i><span>新建</span></button></div>
+                <form id="lifecycle-policy-form" class="lifecycle-policy-form" hidden>
+                  <div class="lifecycle-form-heading"><strong id="lifecycle-policy-form-title">新建策略</strong><span>保存后需预演</span></div>
+                  <label><span>名称</span><input id="lifecycle-policy-name" maxlength="100" required /></label>
+                  <label><span>动作</span><select id="lifecycle-policy-target"><option value="cold">转冷</option><option value="quarantine">隔离</option></select></label>
+                  <label><span>模态</span><input id="lifecycle-policy-modalities" placeholder="CT, MR" /></label>
+                  <label><span>检查早于</span><input id="lifecycle-policy-date" type="date" /></label>
+                  <label><span>最后访问早于</span><input id="lifecycle-policy-access" type="datetime-local" /></label>
+                  <label><span>Study 最小容量 (GB)</span><input id="lifecycle-policy-min-gb" type="number" min="0" step="0.1" /></label>
+                  <label><span>存储占用至少 (%)</span><input id="lifecycle-policy-used" type="number" min="0" max="100" step="1" /></label>
+                  <label><span>优先级</span><input id="lifecycle-policy-priority" type="number" value="100" required /></label>
+                  <label class="lifecycle-tags-field"><span>DICOM Tag 条件</span><textarea id="lifecycle-policy-tags" rows="3" spellcheck="false">{}</textarea></label>
+                  <footer class="dialog-actions lifecycle-form-actions"><button id="lifecycle-policy-cancel" type="button">取消</button><button class="command-button" type="submit"><i data-lucide="save"></i><span>保存</span></button></footer>
+                </form>
+                <div id="lifecycle-policy-list" class="lifecycle-list"></div>
+              </section>
+              <section class="lifecycle-panel" data-lifecycle-panel="governance" hidden>
+                <div class="lifecycle-section-heading"><strong>后台任务</strong></div><div id="lifecycle-job-list" class="lifecycle-list lifecycle-governance-list"></div>
+                <div class="lifecycle-section-heading"><strong>清除审批</strong></div><div id="lifecycle-purge-list" class="lifecycle-list lifecycle-governance-list"></div>
+                <div class="lifecycle-section-heading"><strong>不可变审计</strong></div><div id="lifecycle-event-list" class="lifecycle-list lifecycle-governance-list"></div>
+              </section>
+            </section>
+          </div>
+        </main>
+      </div>
     </dialog>
 
     <dialog id="exam-request-editor-dialog" class="operational-dialog exam-request-editor-dialog" aria-labelledby="exam-request-editor-title">

@@ -428,6 +428,9 @@ export interface RouteDestination {
   id: string;
   institution_id: number;
   name: string;
+  device_id: string | null;
+  device_name: string | null;
+  device_status: 'pending' | 'active' | 'disabled' | null;
   protocol: RouteProtocol;
   enabled: boolean;
   approval_status: 'pending' | 'approved';
@@ -451,6 +454,7 @@ export interface RouteDestination {
 
 export interface RouteDestinationInput {
   name: string;
+  device_id?: string | null;
   protocol: RouteProtocol;
   enabled: boolean;
   host?: string;
@@ -1014,6 +1018,7 @@ export interface DicomDevice {
   retrieval_port: number | null;
   retrieval_use_tls: boolean;
   approved_at: string | null;
+  linked_series_count: number;
 }
 
 export interface RemotePacsStudy {

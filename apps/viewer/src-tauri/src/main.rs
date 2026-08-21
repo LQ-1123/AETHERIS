@@ -52,6 +52,9 @@ fn main() {
                         if let Some(report) = handle.get_webview_window("report") {
                             let _ = report.close();
                         }
+                        if let Some(admin) = handle.get_webview_window("admin-console") {
+                            let _ = admin.close();
+                        }
                     }
                 });
             }
@@ -63,6 +66,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             report_window::open_report_window,
             report_window::open_qc_window,
+            report_window::open_admin_window,
             report_window::update_report_context,
             report_window::get_report_context,
             commands::list_ai_models,
