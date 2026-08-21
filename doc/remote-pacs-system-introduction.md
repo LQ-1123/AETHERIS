@@ -281,7 +281,7 @@ Study 与 Series 的实例数量不是简单递增计数，而是在入库事务
 
 #### 5.2.5 路由与生命周期子域
 
-Router 使用 `dicom_route_destinations`、`dicom_route_rules`、`dicom_route_deliveries` 和 `dicom_observed_peers`。目的端与不可变版本的组合唯一，从数据层防止同一版本被同一目标重复投递。目的端还具有 `pending/approved` 审批状态，设备注册回传地址后不能自行批准。
+Router 使用 `dicom_route_destinations`、`dicom_route_rules`、`dicom_route_deliveries` 和 `dicom_observed_peers`。目的端与不可变版本的组合唯一，从数据层防止同一版本被同一目标重复投递。目的端还具有 `pending/approved` 审批状态，设备注册回传地址后不能自行批准。目的地可通过可选 `device_fk` 关联同机构已批准设备，复用 AE/IP 身份但不合并入站设备、出站配置和观测记录三种业务对象；关联存在时，数据库要求先解除关联才能物理删除设备。
 
 Lifecycle 使用 Study 和 Version 上的 `storage_tier`，并通过 `dicom_lifecycle_policies`、`dicom_legal_holds`、`dicom_purge_requests`、`dicom_purge_files` 和只追加的 `dicom_lifecycle_events` 表达策略、保全、审批、删除清单和治理事件。数据库触发器禁止修改或删除生命周期事件。
 
@@ -351,9 +351,9 @@ Viewer 工作列表使用面向界面的聚合 JSON，而不是要求前端拼�
 
 ### 6.4 管理员账号、设备与可见范围
 
-管理员业务采用独立窗口调用 `/api/v1`，不要求把用户管理表单、设备审批和授权配置继续塞入阅片画布。管理员可读取固定角色，创建、修改、停用账号，重置临时密码，撤销全部会话，并以 `PUT` 全量替换指定用户的设备授权。创建账号时可一次提交初始 `device_ids`，减少“账号已建立但权限尚未配置”的中间状态。
+管理员业务采用独立窗口调用 `/api/v1`，不要求把用户管理表单、设备审批和授权配置继续塞入阅片画布。工作台以左侧固定功能区切换右侧详情，统一运行概览、设备、外部 PACS、观测对端、Router 配置与监控、转换任务、生命周期、账号权限、密码审核、工作量和机构设置；AI 插件仍留在 Viewer。管理员可读取固定角色，创建、修改、停用账号，撤销全部会话，并以 `PUT` 全量替换指定用户的设备授权。创建账号时可一次提交初始 `device_ids`，减少“账号已建立但权限尚未配置”的中间状态。
 
-来源设备由 DIMSE Association 的 Calling AE Title 与远端 IP 共同识别。首次观察到的组合进入 `pending`，管理员核对设备身份后批准并填写显示名称、模态提示；设备还可设为 `disabled`。历史上无法追溯来源的影像归入 `legacy_unattributed`，默认只允许管理员查看；管理员可通过 Series 来源解决接口将其人工归属到已确认设备。
+来源设备由 DIMSE Association 的 Calling AE Title 与远端 IP 共同识别。首次观察到的组合进入 `pending`，管理员核对设备身份后批准并填写显示名称、模态提示；设备还可设为 `disabled`。管理员也可将观测对端采纳为待批准设备。正常入站影像自动归属；历史上无法追溯来源的影像归入 `legacy_unattributed`，来源冲突进入人工复核，两者仅在概览检测到异常时提供入口。
 
 设备授权不是界面层过滤，而是服务端数据边界。非管理员用户访问工作列表、Viewer Patient/Study/Series、QIDO/WADO、标注和分割时，SQL 与处理器均校验来源设备是否在授权集合内。对无权资源通常返回 404，避免泄露患者或检查是否存在。管理员应把 `PUT /users/{id}/device-grants` 理解为“替换完整集合”，空数组表示清空，而不是增量追加。
 
@@ -405,9 +405,9 @@ Mask 以来源 SOP UID 和帧号落库，并使用 `rle-v1` 二进制游程编�
 
 ### 6.11 DICOM 路由
 
-Router 支持 DIMSE C-STORE 和 DICOMweb STOW-RS 两类接收端。DIMSE 端配置主机、端口、Called/Calling AE 和可选 TLS/CA；STOW 端配置 URL、Bearer Token 和 CA。系统可执行 C-ECHO 或 HTTP 健康检查并记录在线状态、延迟、最后成功时间和错误。
+Router 支持 DIMSE C-STORE 和 DICOMweb STOW-RS 两类接收端。DIMSE 端配置主机、端口、Called/Calling AE 和可选 TLS/CA；STOW 端配置 URL、Bearer Token 和 CA。目的地可以可选关联已批准设备并复用远端 Host/Called AE；Calling AE 始终来自本地节点配置。系统可执行 C-ECHO 或 HTTP 健康检查并记录在线状态、延迟、最后成功时间和错误，健康检查请求限制为 5 秒。
 
-入站 Association 按 Calling AE 与来源 IP 写入 observed peer，形成站点拓扑。远端可通过具有 `route` Scope 的服务账号提交回传端点，但新端点状态为 `pending`，必须由管理员批准。自动规则支持来源 AE、模态、部位、Study/Series 描述和扩展 Tag；手工分享从 Study 入口选择已批准端点。
+入站 Association 按 Calling AE 与来源 IP 写入 observed peer，形成站点拓扑。远端可通过具有 `route` Scope 的服务账号提交回传端点，但新端点状态为 `pending`，必须由管理员批准；把观测对端采纳为设备属于人工确认，只接受管理员 JWT。自动规则支持来源 AE、模态、部位、Study/Series 描述和扩展 Tag；手工分享从 Study 入口选择已批准端点。
 
 本地入库成功后，路由规则异步创建投递，路由失败不会回滚入库，也不会延迟 C-STORE 成功。投递以目的端和不可变 Version 唯一；Worker 最多按配置次数重试，当前指数退避以 5 秒为基数，失败终态进入死信，可人工重放。
 
@@ -755,7 +755,7 @@ cargo run --release -p pacsd --example bench_ingest -- 200 8 512
 
 参数分别表示实例数、并发数和像素边长。基准必须使用 Release 构建，因为 Debug 下 DICOM 解析性能与生产行为差异显著。Viewer 性能主要通过有界缓存、二进制帧协议、预取、请求版本和 MPR 资源上限控制；当前仓库没有给出跨硬件统一的临床帧率指标，因此本文不虚构固定吞吐量或延迟结论。
 
-v0.5.0 Phase 1 在上述基线之上新增 Study 级 QC、异常查看权限和报告退回作者修改。当前工作区已实际通过 `cargo fmt --all -- --check`、`cargo check --workspace`、严格 Clippy、全 Workspace 测试、Viewer 15 个 Vitest 文件/78 项测试、生产构建、Tauri Rust 检查和 `git diff --check`；PostgreSQL 集成测试覆盖 QC 自动创建/重开、来源设备校验、revision 并发和报告退回竞争。质控独立窗口的 Playwright 视觉验收脚本输出到 `temp/qc-acceptance/`，并检查桌面与 640px 窄视口无页面横向溢出。真实医院、厂商设备、安装包、备份恢复和法规验证不由仓库测试代替。
+v0.5.0 在上述基线之上新增 Study 级 QC、异常查看权限、报告退回作者修改和独立管理员工作台。当前工作区已实际通过 `cargo fmt --all -- --check`、`cargo check --workspace`、严格 Clippy、全 Workspace 测试、Viewer 15 个 Vitest 文件/78 项测试、生产构建、Tauri Rust 检查和 `git diff --check`；PostgreSQL 集成测试覆盖 QC 自动创建/重开、来源设备校验、revision 并发、报告退回竞争，以及空库和 `0035 -> 0037` 升级。质控与管理员工作台 Playwright 证据分别输出到 `temp/qc-acceptance/` 和 `temp/admin-workbench/acceptance/`；管理员验收覆盖全部栏目、Router 请求挂起时导航继续响应、1440px 和 980px 无横向溢出。真实医院、厂商设备、安装包、备份恢复和法规验证不由仓库测试代替。
 
 ---
 
@@ -831,7 +831,7 @@ v0.5.0 Phase 1 在上述基线之上新增 Study 级 QC、异常查看权限和�
 | Annotation/Segmentation | `crates/pacs-web/src/annotations.rs`、`segmentations.rs`、`apps/viewer/src/masks.ts` |
 | 显示与 MPR | `crates/pacs-codec/src`、`apps/viewer/src-tauri/src/mpr.rs`、`apps/viewer/src/renderer.ts` |
 | GPU 体渲染 | `apps/viewer/src/volume-renderer.ts`、`apps/viewer/src-tauri/src/protocol.rs` |
-| 数据结构 | `crates/pacs-db/migrations/0001_imaging.sql` 至 `0020_report_amendments.sql` |
+| 数据结构 | `crates/pacs-db/migrations/0001_imaging.sql` 至 `0037_route_device_delete_policy.sql` |
 | 接口契约 | `doc/api-reference.md`、`/api/v1/openapi.json` |
 
 ## 附录 B 默认运行参数与重要上限

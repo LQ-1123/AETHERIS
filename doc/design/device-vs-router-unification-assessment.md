@@ -118,7 +118,7 @@ graph TD
 ### 4.2 什么不该做
 
 - ❌ 把三张表合并成一张（业务角色差异真实存在，见 §2）。
-- ❌ 在 Phase 1/2 稳定化窗口期动它（涉及权限模型与路由语义，属独立治理项，建议排入试点安全治理线或 Phase 3 之后）。
+- ❌ 在没有独立迁移、权限回归和回退说明时直接改动。当前实现已作为独立治理项用 `0036`/`0037`、数据库测试和发布说明收口，不改变临床 Phase 1—3 的业务定义。
 
 ---
 
@@ -132,7 +132,7 @@ graph TD
 | 观测对端无法一键采纳 | ❌ 体验缺陷（次要） |
 | 设备禁用不影响目的地 | ⚠️ 语义缺口（需业务决策） |
 
-**一句话**：分开是对的，但「设备」和「路由目的地」之间缺少 `device_fk` 这条本该存在的引用线——0032 迁移证明项目知道「对端身份 + 出站配置合一」的价值，路由目的地是被漏掉的那一半。修复方向明确、风险可控，但属于独立重构，建议排期试点治理线，不混入 Phase 1→3。
+**一句话**：分开是对的，但「设备」和「路由目的地」之间缺少 `device_fk` 这条本该存在的引用线——0032 迁移证明项目知道「对端身份 + 出站配置合一」的价值，路由目的地是被漏掉的那一半。该缺口现已作为 v0.5.0 的独立治理收口实现，不改变临床 Phase 1→3 的范围和停止线。
 
 ---
 
@@ -145,5 +145,19 @@ graph TD
 | observed_peers 定义 + 分离注释 | `migrations/0013_observed_dicom_peers.sql` |
 | 拉取源复用 dicom_devices（统一先例） | `migrations/0032_dicom_retrieval.sql` |
 | series.source_device_fk 归属 | `migrations/0019` + `pacs-db/src/clinical.rs`（多处 JOIN dicom_devices AND status='active'） |
-| 目的地创建（无设备校验） | `pacs-web/src/router.rs:152 create_destination` |
-| 前端两处独立维护 | `apps/viewer/src/admin-console.ts`（devices） vs `apps/viewer/src/router-panel.ts`（destinations） |
+| 目的地创建（支持可选 device_fk 且服务端校验） | `pacs-web/src/router.rs:create_destination` + `pacs-db/src/router.rs` |
+| 管理配置与运行监控分工 | `apps/viewer/src/admin-console.ts`（配置/关联） vs `apps/viewer/src/router-panel.ts`（发送拓扑与健康监控） |
+
+## 6. 落地状态（0036/0037）
+
+本评估提出的第一阶段统一关系已实现，仍保持入站设备、出站目的地和观测记录三种对象分离：
+
+- 迁移 `0036_route_device_links.sql` 为 `dicom_route_destinations` 增加可选 `device_fk`，并通过 `(institution_id, device_fk)` 复合外键保证机构边界。
+- 创建/更新目的地时，若提供 `device_fk`，服务端只允许关联 `active` 设备；未关联设备的纯出站目标仍合法。
+- Router 目的地响应包含关联设备名称和状态；设备被停用或仍待批准时，管理界面显示影响状态，但不改变纯出站目标语义。
+- 新增 `POST /api/v1/router/peers/{id}/adopt`：按观测对端的 AE Title + host 幂等创建或匹配 `dicom_devices`，新记录保持 `pending`，必须经过原有设备批准流程。
+- 管理员工作台新增「观测对端」和「Router 目的地」视图：支持观测对端采纳、查看设备状态、从已批准设备自动带出 DIMSE Host/Called AE 创建目的地，以及将设备关联到既有目的地。Calling AE 始终由本机节点配置提供，避免把远端身份错误当作发送方身份。
+- 采纳动作记录为设备注册审计事件；目的地创建、更新/关联、删除、批准和健康检查记录统一的 Router 配置审计事件。服务端始终按机构过滤，服务账号不能调用采纳接口。
+- PostgreSQL 14 会把复合外键 `ON DELETE SET NULL` 的机构列也置空，因此 `0037` 将物理删除策略修正为 `RESTRICT`：存在关联目的地时必须先解除关联，避免静默断链或非空约束错误。
+
+本次没有合并三张表，也没有把观测到的入站连接误认为可直接出站的目的地。设备禁用仍只阻止其作为影像来源/检索源，关联目的地会显示警告状态；是否在未来强制阻断出站发送，需要单独的业务决策和迁移策略。

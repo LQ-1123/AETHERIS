@@ -43,13 +43,14 @@
 | --- | --- |
 | **PACS core** | DIMSE and DICOMweb ingestion, metadata indexing, durable object storage, authentication, audit, routing, lifecycle jobs, and clinical APIs |
 | **Desktop viewer** | Patient worklist, local DICOM open, 2D reading, multi-series layouts, GPU oblique MPR, MIP/MinIP, volume rendering, measurement, annotation, masks, and local AI segmentation |
-| **Clinical workspace** | Exam requests, study matching, separate QC and report windows, draft submission, returned-report review, immutable signed versions, account administration, and workload reporting |
+| **Clinical workspace** | Exam requests, study matching, separate QC and report windows, draft submission, returned-report review, and immutable signed versions |
+| **Administration workspace** | A separate left-navigation workspace for devices, external PACS retrieval, observed peers, Router destinations and monitoring, transformation jobs, lifecycle governance, accounts, permissions, password-reset review, workload, and institution settings |
 
 The platform keeps the Viewer focused on imaging while workflow state and permissions remain server-owned, auditable, and institution-scoped.
 
-## Release v0.5.0 Phase 1
+## Release v0.5.0
 
-v0.5.0 Phase 1 adds Study-level image QC and returned-report review on top of the v0.4.x baseline. Source, migrations, APIs, permissions, engineering checks, and the desktop QC-window acceptance are synchronized; macOS/Windows packages still require platform-pipeline generation and installation verification.
+v0.5.0 adds Study-level image QC and returned-report review on top of the v0.4.x baseline, then consolidates administrator-only operations into a separate administration workspace. Migrations `0036`/`0037` add an optional institution-scoped device link for Router destinations and require explicit unlinking before physical device deletion. Source, APIs, permissions, migration tests, engineering checks, and desktop acceptance are synchronized; macOS/Windows packages still require platform-pipeline generation and installation verification.
 
 | Deliverable | Status |
 | --- | --- | --- |
@@ -137,14 +138,16 @@ Reviewers can return a report to its author with a required reason. Only the ori
   </tr>
 </table>
 
-### Administration and workload
+### Separate administration workspace
 
-The administration console combines institution-scoped controls for devices, accounts, password-reset review, source ownership, user permissions, workload, and report-review settings.
+The administration workspace opens separately from the Viewer. A persistent left-side function area selects a right-side detail surface for devices, external PACS retrieval, observed peers, Router destinations and monitoring, transformation jobs, lifecycle governance, accounts, password-reset review, device grants, workload, and institution settings. There is no modal close cross inside the workspace; the native window owns its lifecycle.
 
 - Create, activate, deactivate, and revoke sessions for institution accounts.
 - Require a password change at first sign-in.
 - Let users submit a username and new password from the login screen; administrators approve or reject the request without seeing the password.
-- Register DICOM devices, bind sources to institutions, and grant device visibility to users.
+- Register and approve DICOM devices, review only historical/conflicting source attribution, and grant device visibility to users.
+- Adopt observed DIMSE peers as pending devices and optionally link approved devices to Router destinations without collapsing their different inbound/outbound roles.
+- Keep navigation responsive when Router health checks are slow; requests use bounded timeouts and stale responses cannot overwrite the current section.
 - Grant report-review permission and enable the institution review workflow.
 - Aggregate drafts, pending review, active reviews, signed versions, completed reviews, reviewer modifications, and exam requests by user and date range; export results as CSV.
 
@@ -268,7 +271,7 @@ The Windows all-in-one installer is built with the manually triggered [Build Win
 
 ## Engineering validation
 
-The repository CI runs formatting, linting, unit/integration tests, PostgreSQL-backed database tests, and DCMTK interoperability traffic. The v0.5.0 Phase 1 release notes also record the Viewer frontend suite, Tauri checks, and QC-window visual acceptance; package integrity still requires the platform release pipelines.
+The repository CI runs formatting, linting, unit/integration tests, PostgreSQL-backed database tests, and DCMTK interoperability traffic. The v0.5.0 release notes also record clean-database and `0035 -> 0037` migration tests, the Viewer frontend suite, Tauri checks, QC-window acceptance, and administration-workspace Playwright acceptance; package integrity still requires the platform release pipelines.
 
 ```bash
 cargo fmt --all -- --check

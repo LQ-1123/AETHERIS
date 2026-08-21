@@ -550,11 +550,12 @@ Base URL 为 `/api/v1/router`。要求管理员 JWT 或 API Key `route` Scope。
 | `GET /node` | 获取本地路由节点信息 |
 | `GET /destinations` | 列出目标端 |
 | `POST /destinations` | 创建目标端 |
-| `PUT /destinations/{id}` | 全量更新目标端 |
+| `PUT /destinations/{id}` | 更新目标端；`device_id` 省略时保持关联，显式 `null` 时解除关联 |
 | `DELETE /destinations/{id}` | 删除目标端 |
 | `POST /destinations/{id}/test` | 测试连通性 |
 | `POST /destinations/{id}/approve` | 批准目标端 |
 | `GET /peers?limit=N` | 获取观察到的 DIMSE 对端 |
+| `POST /peers/{id}/adopt` | 以管理员 JWT 将观测对端采纳为待批准设备；服务账号不可调用 |
 | `GET /series?limit=N` | 获取可发送 Series |
 | `GET /rules` / `POST /rules` | 列出/创建路由规则 |
 | `PUT /rules/{id}` / `DELETE /rules/{id}` | 更新/删除规则 |
@@ -567,6 +568,7 @@ Base URL 为 `/api/v1/router`。要求管理员 JWT 或 API Key `route` Scope。
 ```json
 {
   "name": "院内归档节点",
+  "device_id": "550e8400-e29b-41d4-a716-446655440000",
   "protocol": "dimse",
   "enabled": true,
   "host": "10.10.1.20",
@@ -580,7 +582,19 @@ Base URL 为 `/api/v1/router`。要求管理员 JWT 或 API Key `route` Scope。
 }
 ```
 
-STOW 目标使用 `stow_url`，可选 `auth_token` 和 `ca_pem`。读取目标端时密钥和 CA 原文不会回传，仅返回是否已配置的标志。
+`device_id` 可选，表示该出站目的地与本机构某个已启用设备是同一物理对端；它不会把入站设备、出站目的地和观测记录合并成同一对象。服务端只接受本机构 `active` 设备；创建 DIMSE 目标时可以由关联设备补齐空缺的 `host` 和 `called_ae_title`，`calling_ae_title` 始终表示本机发送方，不能从远端设备身份推断。响应增加 `device_id`、`device_name`、`device_status`。纯外部归档、STOW 服务或其他只出站目标可以保持不关联。
+
+目的地关联设备后，物理删除设备会被数据库外键拒绝；管理员必须先通过 `PUT /destinations/{id}` 发送 `"device_id": null` 解除关联。设备被停用时，响应仍返回设备状态供界面警告；当前版本不自动删除目的地，也不静默断链。
+
+STOW 目标使用 `stow_url`，可选 `auth_token` 和 `ca_pem`。读取目标端时密钥和 CA 原文不会回传，仅返回是否已配置的标志。DIMSE C-ECHO 与 STOW OPTIONS 健康检查均采用 5 秒请求上限，避免慢对端无限占用管理请求。
+
+观测对端采纳请求示例：
+
+```json
+{"name":"CT 机房一号","modality_hint":"CT"}
+```
+
+采纳以 Calling AE Title + 来源地址幂等匹配/创建设备，新设备保持 `pending`，仍需走原设备批准流程。该动作属于人工身份确认入口，只接受管理员用户 JWT，具有 `route` Scope 的服务账号不能调用。
 
 路由规则：
 
