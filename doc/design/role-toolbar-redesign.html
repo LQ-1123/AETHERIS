@@ -1,0 +1,494 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>AETHERIS Viewer · 工具栏重设计稿</title>
+<style>
+  /* ============ AETHERIS 品牌 Tokens（取自 apps/viewer/src/styles.css） ============ */
+  :root {
+    --bg: #101214;            /* 页面底色 */
+    --toolbar: #202326;       /* 工具栏底 */
+    --toolbar-line: #34383b;  /* 工具栏下边框 */
+    --panel: #26292d;
+    --panel-2: #2d3136;
+    --line: #3a3f44;
+    --line-soft: #2c3035;
+    --text: #e7e9eb;
+    --text-2: #b8c0c3;
+    --text-3: #8a9398;
+    --teal: #58b8c7;          /* 品牌主色 */
+    --teal-bright: #7fd6df;
+    --teal-active-bg: #286c76;
+    --teal-active-border: #64c3d0;
+    --teal-ink: #dff6fa;
+    --teal-soft: rgba(88, 184, 199, .14);
+    --amber: #e0a92e;
+    --red: #e06c6c;
+    --mono: "SF Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: var(--sans); background: var(--bg); color: var(--text); font-size: 13px; line-height: 1.5; -webkit-font-smoothing: antialiased; }
+
+  /* ============ 页面框架（设计稿展示页） ============ */
+  .page { max-width: 1280px; margin: 0 auto; padding: 40px 32px 72px; }
+  .page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; margin-bottom: 34px; }
+  .page-head h1 { font-size: 22px; font-weight: 750; letter-spacing: -.01em; }
+  .page-head h1 .t { color: var(--teal); }
+  .page-head .sub { margin-top: 6px; color: var(--text-3); font-size: 12px; }
+  .page-head .tag { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 11px; border: 1px solid var(--teal-active-border); border-radius: 999px; color: var(--teal-bright); background: var(--teal-soft); font-size: 11px; font-weight: 650; white-space: nowrap; }
+
+  .sec { margin-bottom: 44px; }
+  .sec-title { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+  .sec-title .no { width: 22px; height: 22px; border-radius: 6px; background: var(--teal-active-bg); color: var(--teal-ink); display: grid; place-items: center; font-size: 11px; font-weight: 800; }
+  .sec-title h2 { font-size: 15px; font-weight: 700; }
+  .sec-title .hint { color: var(--text-3); font-size: 11px; }
+  .frame { border: 1px solid var(--line); border-radius: 12px; background: var(--panel); overflow: hidden; }
+
+  /* ============ app 骨架（仅顶部工具栏 + 内容区示意） ============ */
+  .app-frame { display: flex; flex-direction: column; }
+  .app-body { height: 148px; background: var(--bg); position: relative; }
+  .app-body .rows { position: absolute; inset: 0; opacity: .5; background: repeating-linear-gradient(0deg, transparent 0 23px, #16181b 23px 24px); }
+  .app-body .box { position: absolute; inset: 20px 24px; border: 1px dashed #24282c; border-radius: 8px; display: grid; place-items: center; color: #2f3438; font-size: 12px; letter-spacing: .06em; }
+  .app-body .box b { display: block; margin-bottom: 4px; font-size: 13px; color: #394046; }
+
+  /* ============ 工具栏（新版） ============ */
+  .toolbar { position: relative; display: flex; align-items: center; gap: 6px; padding: 0 12px; height: 46px; background: var(--toolbar); border-bottom: 1px solid var(--toolbar-line); overflow-x: auto; scrollbar-width: none; }
+  .toolbar::-webkit-scrollbar { display: none; }
+
+  .brand { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; padding-right: 4px; }
+  .brand-mark { width: 27px; height: 27px; display: grid; place-items: center; border: 1px solid var(--teal); border-radius: 3px; background: #14181a; color: var(--teal-bright); font-size: 10px; font-weight: 800; }
+  .brand-name { font-size: 12px; font-weight: 750; letter-spacing: .02em; }
+
+  .tdiv { width: 1px; height: 22px; flex: 0 0 1px; background: var(--toolbar-line); margin: 0 2px; }
+
+  /* 分组 */
+  .tgroup { position: relative; display: flex; align-items: center; gap: 3px; padding: 0 7px; flex: 0 0 auto; }
+  .tgroup + .tgroup { border-left: 1px solid var(--toolbar-line); }
+  .g-label { position: absolute; top: -14px; left: 9px; font-size: 8px; letter-spacing: .1em; text-transform: uppercase; color: var(--text-3); opacity: 0; transition: opacity .15s; pointer-events: none; white-space: nowrap; }
+  .toolbar:hover .g-label { opacity: .9; }
+
+  /* 按钮基础 */
+  .ibtn { position: relative; width: 32px; height: 32px; display: grid; place-items: center; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--text-2); cursor: pointer; transition: background .13s, color .13s, border-color .13s; }
+  .ibtn svg { width: 17px; height: 17px; stroke-width: 1.8; }
+  .ibtn:hover { background: var(--panel-2); color: var(--text); }
+  .ibtn.active { border-color: var(--teal-active-border); background: var(--teal-active-bg); color: var(--teal-ink); }
+  .ibtn:disabled { opacity: .32; cursor: not-allowed; }
+  .ibtn:disabled:hover { background: transparent; color: var(--text-2); }
+  .ibtn[data-locked="true"] { opacity: .38; cursor: not-allowed; }
+  .ibtn[data-locked="true"]:hover .lock-hint { display: block; }
+  .lock-hint { position: absolute; z-index: 90; bottom: -32px; left: 50%; transform: translateX(-50%); padding: 4px 8px; border-radius: 6px; background: #2b2412; border: 1px solid rgba(224,169,46,.45); color: var(--amber); font-size: 10px; white-space: nowrap; display: none; }
+
+  /* 带文字的命令按钮（本地打开） */
+  .cbtn { display: inline-flex; align-items: center; gap: 7px; height: 32px; padding: 0 12px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); color: var(--text-2); font-size: 11.5px; font-weight: 600; cursor: pointer; transition: .13s; white-space: nowrap; }
+  .cbtn svg { width: 15px; height: 15px; stroke-width: 1.8; }
+  .cbtn:hover { border-color: var(--teal-active-border); color: var(--teal-bright); }
+  .cbtn:disabled { opacity: .32; cursor: not-allowed; }
+  .cbtn:disabled:hover { border-color: var(--line); color: var(--text-2); }
+
+  /* 分段选择（2D/MPR/VR） */
+  .seg { display: inline-flex; align-items: center; padding: 2px; gap: 1px; background: #1a1d20; border: 1px solid var(--line); border-radius: 8px; }
+  .seg button { height: 25px; min-width: 32px; padding: 0 8px; border: 0; border-radius: 6px; background: transparent; color: var(--text-2); font-family: var(--mono); font-size: 10px; font-weight: 700; cursor: pointer; transition: .13s; }
+  .seg button:hover { color: var(--text); }
+  .seg button.active { background: var(--teal-active-bg); color: var(--teal-ink); box-shadow: 0 0 0 1px var(--teal-active-border); }
+
+  /* 菜单触发按钮 */
+  .mbtn { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--text-2); font-size: 11.5px; font-weight: 600; cursor: pointer; transition: .13s; white-space: nowrap; }
+  .mbtn svg { width: 15px; height: 15px; stroke-width: 1.8; }
+  .mbtn .chev { font-size: 8px; opacity: .65; }
+  .mbtn:hover { background: var(--panel-2); color: var(--text); }
+  .mbtn.open, .mbtn[aria-expanded="true"] { border-color: var(--teal-active-border); background: var(--teal-active-bg); color: var(--teal-ink); }
+  .mbtn:disabled { opacity: .32; cursor: not-allowed; }
+
+  /* 下拉菜单 */
+  .menu { position: absolute; z-index: 60; top: 40px; left: 0; min-width: 196px; padding: 5px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel-2); box-shadow: 0 16px 40px rgba(0,0,0,.5); display: none; }
+  .menu.open { display: block; }
+  .m-head { padding: 7px 9px 4px; font-size: 8.5px; letter-spacing: .12em; text-transform: uppercase; color: var(--text-3); font-weight: 700; }
+  .mitem { width: 100%; display: flex; align-items: center; gap: 9px; padding: 6px 9px; border: 0; border-radius: 6px; background: transparent; color: var(--text-2); font-size: 11px; text-align: left; cursor: pointer; }
+  .mitem svg { width: 14px; height: 14px; stroke-width: 1.8; color: var(--text-3); }
+  .mitem:hover { background: var(--panel); color: var(--text); }
+  .mitem:hover svg { color: var(--teal-bright); }
+  .mitem.danger { color: var(--red); }
+  .mitem .k { margin-left: auto; font-family: var(--mono); font-size: 9px; color: var(--text-3); }
+  .m-hint { padding: 6px 9px; font-size: 9.5px; color: var(--text-3); border-top: 1px solid var(--line-soft); margin-top: 4px; line-height: 1.5; }
+
+  /* 下拉 select（窗预设） */
+  .psel { height: 30px; min-width: 128px; padding: 0 8px; border: 1px solid var(--line); border-radius: 7px; background: #1a1d20; color: var(--text-2); font-size: 10.5px; outline: 0; }
+  .psel:focus { border-color: var(--teal-active-border); }
+  .psel:disabled { opacity: .32; }
+
+  /* 分组编号角标（设计稿标注） */
+  .gno { position: absolute; top: -14px; right: 8px; width: 13px; height: 13px; border-radius: 4px; background: var(--teal); color: #0d2023; font-size: 8px; font-weight: 800; display: grid; place-items: center; opacity: 0; transition: opacity .15s; }
+  .toolbar:hover .gno { opacity: 1; }
+
+  /* ============ 状态图例 ============ */
+  .legend { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; }
+  .lcell { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); padding: 14px; }
+  .lcell .lname { font-size: 11px; font-weight: 700; margin-bottom: 3px; display: flex; align-items: center; gap: 6px; }
+  .lcell .lname .sdot { width: 8px; height: 8px; border-radius: 50%; }
+  .lcell .ldesc { font-size: 10px; color: var(--text-3); line-height: 1.55; }
+  .lcell .ldesc code { font-family: var(--mono); font-size: 9px; color: var(--teal-bright); }
+  .lbar { display: flex; align-items: center; gap: 6px; margin: 12px 0 10px; padding: 6px 8px; background: var(--toolbar); border-radius: 8px; }
+  .lbar .ibtn { position: static; }
+
+  /* ============ 现状 vs 新版对比 ============ */
+  .cmp-row { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .cmp { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  .cmp-head { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--line); font-size: 11px; font-weight: 700; }
+  .cmp-head .pill { font-size: 9px; font-weight: 700; padding: 2px 8px; border-radius: 999px; }
+  .cmp-head .pill.now { background: var(--teal-soft); color: var(--teal-bright); border: 1px solid var(--teal-active-border); }
+  .cmp-head .pill.old { background: #232629; color: var(--text-3); border: 1px solid var(--line); }
+  .cmp-body { padding: 12px; background: var(--bg); }
+  .cmp-note { padding: 10px 12px; background: var(--panel); border-top: 1px solid var(--line); font-size: 10.5px; color: var(--text-3); line-height: 1.6; }
+  .cmp-note b { color: var(--teal-bright); font-weight: 650; }
+
+  /* 现状工具栏复刻（保持原样式：#202326 底、gap 8、无分组） */
+  .old-toolbar { display: flex; align-items: center; gap: 8px; padding: 0 10px; height: 46px; background: #202326; border-bottom: 1px solid #34383b; overflow: hidden; }
+  .old-toolbar .ibtn { color: #b8c0c3; }
+  .old-toolbar .ibtn.active { border-color: #64c3d0; background: #286c76; color: #dff6fa; }
+
+  /* 新版工具栏（用于对比，去掉 g-label 标注） */
+  .cmp .toolbar { border-bottom: 0; }
+
+  /* ============ 设计说明 ============ */
+  .spec-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+  .spec { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); padding: 14px 16px; }
+  .spec h4 { font-size: 12px; font-weight: 700; margin-bottom: 8px; display: flex; align-items: center; gap: 7px; }
+  .spec h4 .ic { width: 18px; height: 18px; border-radius: 5px; background: var(--teal-active-bg); color: var(--teal-ink); display: grid; place-items: center; font-size: 10px; }
+  .spec ul { list-style: none; display: grid; gap: 6px; }
+  .spec li { font-size: 11px; color: var(--text-2); line-height: 1.6; padding-left: 14px; position: relative; }
+  .spec li::before { content: ""; position: absolute; left: 0; top: 7px; width: 5px; height: 5px; border-radius: 50%; background: var(--teal); }
+  .spec li b { color: var(--text); font-weight: 650; }
+  .spec .tokens { display: grid; gap: 5px; margin-top: 10px; font-family: var(--mono); font-size: 9.5px; }
+  .spec .tokens div { display: flex; align-items: center; gap: 8px; }
+  .spec .swatch { width: 14px; height: 14px; border-radius: 4px; border: 1px solid rgba(255,255,255,.15); }
+
+  .foot { margin-top: 44px; padding-top: 18px; border-top: 1px solid var(--line-soft); display: flex; justify-content: space-between; gap: 20px; color: var(--text-3); font-size: 10.5px; }
+  .foot b { color: var(--text-2); }
+
+  @media (max-width: 900px) {
+    .legend { grid-template-columns: repeat(2, 1fr); }
+    .cmp-row { grid-template-columns: 1fr; }
+    .spec-grid { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <header class="page-head">
+    <div>
+      <h1>AETHERIS Viewer · 工具栏重设计稿 <span class="t">v2</span></h1>
+      <div class="sub">只重设计顶部工具栏，其余布局（画布 / 侧栏 / 面板）保持不变 · 品牌色取自现有 <code style="font-family:var(--mono);color:var(--teal-bright)">styles.css</code>（teal #58b8c7）</div>
+    </div>
+    <span class="tag">● 品牌配色 · 工具栏专项</span>
+  </header>
+
+  <!-- ============ 区块 A：新版工具栏（完整） ============ -->
+  <section class="sec">
+    <div class="sec-title"><span class="no">A</span><h2>新版工具栏</h2><span class="hint">6 个功能分组 · 细分隔线 · 角色门禁 · hover 顶部显示分组名与编号</span></div>
+    <div class="frame">
+      <div class="app-frame">
+        <div class="toolbar" id="toolbar">
+          <div class="brand"><div class="brand-mark">A</div><span class="brand-name">AETHERIS</span></div>
+          <div class="tdiv"></div>
+
+          <!-- ① 导航与入口 -->
+          <div class="tgroup">
+            <span class="g-label">导航</span><span class="gno">1</span>
+            <button class="ibtn" title="工作队列" aria-label="工作队列"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13"/><circle cx="4" cy="6" r="1.2" fill="currentColor"/><circle cx="4" cy="12" r="1.2" fill="currentColor"/><circle cx="4" cy="18" r="1.2" fill="currentColor"/></svg></button>
+            <button class="ibtn" id="exam-btn" data-role-any="admin,technician" title="检查申请单" aria-label="检查申请单"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4V2.5h6V4M9 10h6M9 14h6M9 18h3"/></svg></button>
+            <button class="ibtn" id="qc-btn" data-role-any="admin,technician" title="影像质控工作台" aria-label="影像质控"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z"/><path d="M9 12l2 2 4-4"/></svg></button>
+            <button class="cbtn" title="打开本地 DICOM 文件，仅用于阅片且不会上传服务器"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>本地打开</button>
+          </div>
+
+          <!-- ② 显示模式 -->
+          <div class="tgroup">
+            <span class="g-label">显示模式</span><span class="gno">2</span>
+            <div class="seg" id="mode-seg">
+              <button data-requires-series="false" class="active">2D</button>
+              <button data-requires-series="true">MPR</button>
+              <button data-requires-series="true">VR</button>
+            </div>
+            <div class="seg" id="mpr-params" data-requires-series="true" style="display:none">
+              <button class="active">Slice</button><button>MIP</button><button>MinIP</button>
+              <span style="font-family:var(--mono);font-size:8.5px;color:var(--text-3);padding:0 6px">Slab 2.0</span>
+            </div>
+          </div>
+
+          <!-- ③ 阅片工具 -->
+          <div class="tgroup">
+            <span class="g-label">阅片工具</span><span class="gno">3</span>
+            <button class="ibtn active" data-tool="window" data-requires-series="true" title="窗宽窗位"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v4M12 16.5v4M3.5 12h4M16.5 12h4"/></svg></button>
+            <button class="ibtn" data-tool="pan" data-requires-series="true" title="平移"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18M3 12h18"/><path d="M9 6l3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3M18 9l3 3-3 3"/></svg></button>
+            <button class="ibtn" data-tool="crosshair" data-requires-series="true" title="十字定位（MPR 联动）"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><path d="M12 2v5M12 17v5M2 12h5M17 12h5"/><circle cx="12" cy="12" r="3.2"/></svg></button>
+          </div>
+
+          <!-- ④ 工具菜单：测量 / 标注 / Mask / 视图 -->
+          <div class="tgroup">
+            <span class="g-label">工具菜单</span><span class="gno">4</span>
+            <button class="mbtn" data-requires-series="true" data-menu="m-measure">测量<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg></button>
+            <div class="menu" id="m-measure">
+              <div class="m-head">测量工具</div>
+              <button class="mitem"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><path d="M4 20L20 4"/><path d="M4 20l3.5-1M20 4l-1 3.5" opacity=".5"/></svg>距离测量<span class="k">L</span></button>
+              <button class="mitem"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><path d="M4 20L20 4"/><path d="M4 20L12 12"/></svg>角度测量<span class="k">A</span></button>
+              <button class="mitem"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="2.2"/><path d="M12 4v3M12 17v3M4 12h3M17 12h3" opacity=".6"/></svg>数值探针<span class="k">P</span></button>
+              <button class="mitem"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><ellipse cx="12" cy="12" rx="8" ry="5.5"/></svg>椭圆 ROI</button>
+              <button class="mitem"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="4" y="7" width="16" height="10" rx="2"/></svg>矩形 ROI</button>
+            </div>
+
+            <button class="mbtn" data-requires-series="true" data-menu="m-anno">标注<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg></button>
+            <div class="menu" id="m-anno">
+              <div class="m-head">标注工具</div>
+              <button class="mitem"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20L17 7"/><path d="M17 7h-6M17 7v6"/></svg>箭头标注</button>
+              <div class="m-head">管理</div>
+              <button class="mitem"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="2.8"/></svg>显示 / 隐藏标注<span class="k">V</span></button>
+              <button class="mitem danger"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></svg>清除整个序列</button>
+              <div class="m-hint">清除不可撤销，会同步到所有端</div>
+            </div>
+
+            <button class="mbtn" data-requires-series="true" data-menu="m-mask">Mask<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg></button>
+            <div class="menu" id="m-mask">
+              <div class="m-head">分割与 AI</div>
+              <button class="mitem"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><circle cx="9" cy="9" r="5"/><circle cx="15.5" cy="15.5" r="5" opacity=".45"/></svg>画笔</button>
+              <button class="mitem"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="5" y="5" width="14" height="14" rx="3"/><rect x="9" y="9" width="6" height="6" opacity=".4"/></svg>橡皮</button>
+              <button class="mitem"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><path d="M4 20c4-10 12-10 16 0"/><circle cx="12" cy="9" r="2.4"/></svg>运行 AI 分割</button>
+            </div>
+
+            <button class="mbtn" data-requires-series="true" data-menu="m-view"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v4M12 16.5v4M3.5 12h4M16.5 12h4"/></svg>视图<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg></button>
+            <div class="menu" id="m-view">
+              <div class="m-head">视图调整</div>
+              <button class="mitem"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="3" y="5" width="8" height="14" rx="1.5" fill="currentColor" opacity=".22"/><rect x="13" y="5" width="8" height="14" rx="1.5"/></svg>反色<span class="k">I</span></button>
+              <button class="mitem"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><path d="M12 3v4M12 17v4M3 12h4M17 12h4"/><circle cx="12" cy="12" r="3"/></svg>重置视图</button>
+            </div>
+          </div>
+
+          <!-- ⑤ 联动与窗预设 -->
+          <div class="tgroup">
+            <span class="g-label">联动与预设</span><span class="gno">5</span>
+            <button class="ibtn active" data-requires-series="true" title="翻层联动"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><rect x="3" y="7" width="7" height="10" rx="2"/><rect x="14" y="7" width="7" height="10" rx="2"/><path d="M6.5 10.5v3M17.5 10.5v3" opacity=".55"/></svg></button>
+            <button class="ibtn active" data-requires-series="true" title="窗位联动"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><rect x="3" y="7" width="7" height="10" rx="2"/><rect x="14" y="7" width="7" height="10" rx="2"/><circle cx="6.5" cy="12" r="1.6"/><circle cx="17.5" cy="12" r="1.6"/></svg></button>
+            <select class="psel" data-requires-series="true" title="窗预设">
+              <option>肺窗 · WW1500/-600</option>
+              <option selected>纵隔窗 · WW400/40</option>
+              <option>骨窗 · WW2000/400</option>
+            </select>
+            <button class="ibtn" data-requires-series="true" title="保存窗预设"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3h11l4 4v14H5z"/><path d="M8 3v6h8V3M8 21v-7h8v7"/></svg></button>
+          </div>
+
+          <!-- ⑥ 诊断（角色门禁） -->
+          <div class="tgroup" data-role-any="radiologist,admin">
+            <span class="g-label">诊断</span><span class="gno">6</span>
+            <button class="mbtn" id="report-btn" data-requires-series="true" data-role-any="radiologist,admin" title="诊断报告：结构化撰写、签发与修订"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5"/><path d="M9 12h7M9 16h7" opacity=".6"/></svg>报告</button>
+            <button class="ibtn" data-requires-series="true" data-role-any="radiologist,admin" data-locked="true" data-lock-reason="report" title="审核签发（需 review_report 授权）"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.4 5 5.6.6-4.2 3.8 1.2 5.6L12 15.4 7 18l1.2-5.6L4 8.6l5.6-.6z"/></svg><span class="lock-hint">审核/签发需临床签名授权</span></button>
+          </div>
+
+          <!-- 更多 -->
+          <div class="tgroup">
+            <span class="g-label">更多</span><span class="gno">·</span>
+            <button class="mbtn" data-menu="m-more">更多<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg></button>
+            <div class="menu" id="m-more" style="left:auto;right:0">
+              <button class="mitem" data-role-any="admin,technician,radiologist" data-requires-series="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><path d="M12 8v4l2.5 2.5"/><circle cx="12" cy="12" r="8.5"/></svg>修订历史</button>
+              <button class="mitem"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>管理 AI 插件</button>
+              <div class="m-head">会话</div>
+              <button class="mitem"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5M21 12H9"/></svg>退出登录</button>
+            </div>
+          </div>
+        </div>
+        <div class="app-body"><div class="rows"></div><div class="box"><div><b>阅片画布（保持不变）</b>工作队列 / 测量 / 报告等弹窗与侧栏均不在此稿范围内</div></div></div>
+      </div>
+    </div>
+    <div style="margin-top:10px;display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+      <span class="tag" style="height:24px">角色：<b id="role-label" style="color:var(--teal-bright)">放射科医生</b></span>
+      <button class="cbtn" id="series-toggle" style="height:26px;font-size:10.5px;padding:0 10px"><span id="series-dot" style="width:7px;height:7px;border-radius:50%;background:var(--teal)"></span><span id="series-label">序列已打开</span></button>
+      <span style="color:var(--text-3);font-size:10.5px">点击角色名切换 → </span>
+      <div class="seg" id="role-seg" style="background:#1a1d20">
+        <button data-role="radiologist" class="active">放射科医生</button>
+        <button data-role="technician">技师</button>
+        <button data-role="admin">管理员</button>
+        <button data-role="viewer">查看者</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 区块 B：状态图例 ============ -->
+  <section class="sec">
+    <div class="sec-title"><span class="no">B</span><h2>按钮状态规范</h2><span class="hint">五个状态统一在全工具栏生效（hover 顶部工具栏可看到分组名与编号）</span></div>
+    <div class="legend">
+      <div class="lcell">
+        <div class="lname"><span class="sdot" style="background:var(--text-2)"></span>默认</div>
+        <div class="lbar"><button class="ibtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><path d="M12 3v18M3 12h18"/></svg></button><span style="font-size:10px;color:var(--text-3)">#b8c0c3 图标</span></div>
+        <div class="ldesc">无边框、透明底；图标 <code>#b8c0c3</code>，<code>stroke 1.8 · 17px</code></div>
+      </div>
+      <div class="lcell">
+        <div class="lname"><span class="sdot" style="background:var(--text)"></span>Hover</div>
+        <div class="lbar"><button class="ibtn" style="background:var(--panel-2);color:var(--text)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><path d="M12 3v18M3 12h18"/></svg></button><span style="font-size:10px;color:var(--text-3)">#2d3136 底</span></div>
+        <div class="ldesc">浅灰底 <code>#2d3136</code>，图标提亮 <code>#e7e9eb</code>；<code>130ms</code> 过渡</div>
+      </div>
+      <div class="lcell">
+        <div class="lname"><span class="sdot" style="background:var(--teal)"></span>Active</div>
+        <div class="lbar"><button class="ibtn active"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><path d="M12 3v18M3 12h18"/></svg></button><span style="font-size:10px;color:var(--teal-bright)">#286c76 底</span></div>
+        <div class="ldesc">品牌 teal 填充 <code>#286c76</code> + 边框 <code>#64c3d0</code>，图标 <code>#dff6fa</code>（沿用现有 active 规范）</div>
+      </div>
+      <div class="lcell">
+        <div class="lname"><span class="sdot" style="background:var(--text-3)"></span>Disabled</div>
+        <div class="lbar"><button class="ibtn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><path d="M12 3v18M3 12h18"/></svg></button><span style="font-size:10px;color:var(--text-3)">未打开序列</span></div>
+        <div class="ldesc">整体 <code>opacity .32</code>，hover 无反馈；对应 <code>data-requires-series</code></div>
+      </div>
+      <div class="lcell">
+        <div class="lname"><span class="sdot" style="background:var(--amber)"></span>Locked</div>
+        <div class="lbar"><button class="ibtn" data-locked="true" style="opacity:.38"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><path d="M12 3l2.4 5 5.6.6-4.2 3.8 1.2 5.6L12 15.4 7 18l1.2-5.6L4 8.6l5.6-.6z"/></svg><span class="lock-hint" style="display:block;position:static;transform:none;margin-top:6px">角色无权限</span></div>
+        <div class="ldesc">角色无权限：置灰 + hover 提示原因（琥珀色），不直接消失</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 区块 C：现状 vs 新版 ============ -->
+  <section class="sec">
+    <div class="sec-title"><span class="no">C</span><h2>现状 vs 新版</h2><span class="hint">同一行工具栏，只改视觉组织，不改功能与位置语义</span></div>
+    <div class="cmp-row">
+      <div class="cmp">
+        <div class="cmp-head">现状 <span class="pill old">保持原样：gap 8 平铺</span></div>
+        <div class="cmp-body">
+          <div class="old-toolbar">
+            <div class="brand"><div class="brand-mark">A</div><span class="brand-name" style="font-size:12px;font-weight:750">AETHERIS</span></div>
+            <button class="ibtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><path d="M8 6h13M8 12h13M8 18h13"/><circle cx="4" cy="6" r="1.2" fill="currentColor"/></svg></button>
+            <button class="ibtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><rect x="5" y="4" width="14" height="17" rx="2"/></svg></button>
+            <button class="ibtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z"/></svg></button>
+            <button class="cbtn" style="height:30px;font-size:11px;padding:0 10px"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>本地打开</button>
+            <div class="seg"><button class="active" style="font-size:9px">2D</button><button style="font-size:9px">MPR</button><button style="font-size:9px">VR</button></div>
+            <button class="ibtn active"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="8.5"/></svg></button>
+            <button class="ibtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 3v18M3 12h18"/></svg></button>
+            <button class="mbtn" style="font-size:10.5px;padding:0 8px">测量<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M6 9l6 6 6-6"/></svg></button>
+            <button class="mbtn" style="font-size:10.5px;padding:0 8px">标注<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M6 9l6 6 6-6"/></svg></button>
+            <button class="mbtn" style="font-size:10.5px;padding:0 8px">Mask<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M6 9l6 6 6-6"/></svg></button>
+            <button class="ibtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M6 3h9l4 4v14H6z"/></svg></button>
+            <button class="mbtn" style="font-size:10.5px;padding:0 8px">更多<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M6 9l6 6 6-6"/></svg></button>
+          </div>
+        </div>
+        <div class="cmp-note">所有控件以 <b>8px gap</b> 平铺一行，未分组；菜单按钮、图标按钮、命令按钮混排，视觉密度高、无节奏。</div>
+      </div>
+      <div class="cmp">
+        <div class="cmp-head">新版 <span class="pill now">6 组 · 品牌 teal</span></div>
+        <div class="cmp-body">
+          <div class="toolbar">
+            <div class="brand"><div class="brand-mark">A</div><span class="brand-name">AETHERIS</span></div>
+            <div class="tdiv"></div>
+            <div class="tgroup"><button class="ibtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><path d="M8 6h13M8 12h13M8 18h13"/><circle cx="4" cy="6" r="1.2" fill="currentColor"/></svg></button><button class="ibtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><rect x="5" y="4" width="14" height="17" rx="2"/></svg></button><button class="ibtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z"/></svg></button><button class="cbtn" style="height:30px;font-size:10.5px;padding:0 10px"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>本地打开</button></div>
+            <div class="tgroup"><div class="seg"><button class="active" style="font-size:9px">2D</button><button style="font-size:9px">MPR</button><button style="font-size:9px">VR</button></div></div>
+            <div class="tgroup"><button class="ibtn active"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v4M12 16.5v4M3.5 12h4M16.5 12h4"/></svg></button><button class="ibtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 3v18M3 12h18"/></svg></button><button class="ibtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M12 2v5M12 17v5M2 12h5M17 12h5"/><circle cx="12" cy="12" r="3.2"/></svg></button></div>
+            <div class="tgroup"><button class="mbtn" style="font-size:10.5px;padding:0 8px">测量<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M6 9l6 6 6-6"/></svg></button><button class="mbtn" style="font-size:10.5px;padding:0 8px">标注<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M6 9l6 6 6-6"/></svg></button><button class="mbtn" style="font-size:10.5px;padding:0 8px">Mask<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M6 9l6 6 6-6"/></svg></button><button class="mbtn" style="font-size:10.5px;padding:0 8px">视图<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M6 9l6 6 6-6"/></svg></button></div>
+            <div class="tgroup"><button class="ibtn active"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="3" y="7" width="7" height="10" rx="2"/><rect x="14" y="7" width="7" height="10" rx="2"/></svg></button><button class="ibtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M6 3h9l4 4v14H6z"/><path d="M9 12h7M9 16h7" opacity=".6"/></svg></button><button class="mbtn" style="font-size:10.5px;padding:0 8px">更多<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M6 9l6 6 6-6"/></svg></button></div>
+          </div>
+        </div>
+        <div class="cmp-note">6 个分组（导航 / 显示 / 阅片 / 工具菜单 / 联动预设 / 诊断+更多），<b>1px 细分隔线</b>建立节奏；<b>teal 品牌色</b>统一 active/hover；菜单按钮收敛到一组，图标一致 17px/1.8。</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 区块 D：设计说明 ============ -->
+  <section class="sec">
+    <div class="sec-title"><span class="no">D</span><h2>设计说明</h2><span class="hint">给实现的落地要点</span></div>
+    <div class="spec-grid">
+      <div class="spec">
+        <h4><span class="ic">①</span>分组与节奏</h4>
+        <ul>
+          <li><b>6 组</b>：导航 · 显示 · 阅片 · 工具菜单 · 联动预设 · 诊断/更多</li>
+          <li>组间 <b>1px 分隔线</b>（沿用 <code>#34383b</code>），组内 3px gap</li>
+          <li>hover 顶栏时显示<b>分组名</b>（辅助理解，不影响布局）</li>
+          <li>测量/标注/Mask/视图 四个菜单按钮<b>归入一组</b>，视觉更紧凑</li>
+        </ul>
+      </div>
+      <div class="spec">
+        <h4><span class="ic">②</span>品牌与状态</h4>
+        <ul>
+          <li>active / 打开态统一用 <b>teal</b>：底 <code>#286c76</code>、边 <code>#64c3d0</code>、图标 <code>#dff6fa</code>（沿用现有规范）</li>
+          <li>hover 底 <code>#2d3136</code>，图标提亮；130ms 过渡</li>
+          <li>图标统一 <b>17px · stroke 1.8</b>，继续用 lucide 图标库</li>
+          <li>角色无权限 → 置灰 + <b>hover 琥珀提示原因</b>（不消失）</li>
+        </ul>
+      </div>
+      <div class="spec">
+        <h4><span class="ic">③</span>角色门禁（不变）</h4>
+        <ul>
+          <li>报告：<b>放射科医生 / 管理员</b>；审核签发需 <code>review_report</code> 授权</li>
+          <li>质控、申请单：<b>管理员 / 技师</b>；管理控制台：<b>仅管理员</b></li>
+          <li>未打开序列 → 整体禁用（<code>data-requires-series</code> 逻辑不变）</li>
+        </ul>
+        <div class="tokens">
+          <div><span class="swatch" style="background:#58b8c7"></span>#58b8c7 品牌主色</div>
+          <div><span class="swatch" style="background:#286c76"></span>#286c76 active 底</div>
+          <div><span class="swatch" style="background:#202326"></span>#202326 工具栏底</div>
+          <div><span class="swatch" style="background:#34383b"></span>#34383b 分隔/边框</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="foot">
+    <span>设计稿：<b>doc/design/role-toolbar-redesign.html</b> · 覆盖范围仅 <code style="font-family:var(--mono)">#toolbar</code></span>
+    <span>品牌 Token 来源：<b>apps/viewer/src/styles.css</b> · 角色矩阵来源：<b>role-toolbar-inventory.md</b></span>
+  </footer>
+</div>
+
+<script>
+/* 角色矩阵（同清单文档） */
+const ROLE_PERMS = {
+  radiologist: { console:false, qc:false, exam:false, report:true, sign:true },
+  technician:  { console:false, qc:true,  exam:true,  report:false, sign:false },
+  admin:       { console:true,  qc:true,  exam:true,  report:true, sign:true },
+  viewer:      { console:false, qc:false, exam:false, report:false, sign:false },
+};
+const ROLE_LABEL = { radiologist:'放射科医生', technician:'技师', admin:'管理员', viewer:'查看者' };
+let role = 'radiologist';
+let seriesOn = true;
+
+function applyRole() {
+  const p = ROLE_PERMS[role];
+  document.querySelectorAll('[data-role-any]').forEach(el => {
+    const allowed = el.dataset.roleAny.split(',').includes(role);
+    el.style.display = allowed ? '' : 'none';
+  });
+  document.querySelectorAll('.tgroup').forEach(g => {
+    const kids = [...g.children].filter(c => c.style.display !== 'none');
+    g.style.display = kids.length ? '' : 'none';
+  });
+  document.querySelectorAll('[data-lock-reason="report"]').forEach(el => {
+    el.dataset.locked = p.sign ? 'false' : 'true';
+  });
+  document.getElementById('role-label').textContent = ROLE_LABEL[role];
+  applySeries();
+}
+function applySeries() {
+  const on = seriesOn;
+  document.getElementById('series-dot').style.background = on ? 'var(--teal)' : 'var(--text-3)';
+  document.getElementById('series-label').textContent = on ? '序列已打开' : '序列未打开';
+  document.querySelectorAll('[data-requires-series="true"]').forEach(el => el.disabled = !on);
+}
+
+document.querySelectorAll('#role-seg button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('#role-seg button').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    role = btn.dataset.role;
+    applyRole();
+  });
+});
+document.getElementById('series-toggle').addEventListener('click', () => { seriesOn = !seriesOn; applySeries(); });
+
+document.querySelectorAll('[data-menu]').forEach(tr => {
+  tr.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const m = document.getElementById(tr.dataset.menu);
+    const open = m.classList.contains('open');
+    document.querySelectorAll('.menu.open, .mbtn.open').forEach(x => x.classList.remove('open'));
+    if (!open && !tr.disabled) { m.classList.add('open'); tr.classList.add('open'); }
+  });
+});
+document.addEventListener('click', () => document.querySelectorAll('.menu.open, .mbtn.open').forEach(x => x.classList.remove('open')));
+
+applyRole();
+</script>
+</body>
+</html>

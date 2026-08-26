@@ -297,6 +297,8 @@ Base URL 为 `/api/v1`。申请单由 `technician` 或 `admin` 创建、编辑�
 | `GET /reports` | 必填 `study_uid` | 查询指定 Study 的报告 |
 | `POST /reports` | `study_uid`, `covered_series_uids` | 为 Study 创建报告 |
 | `PUT /reports/{report_id}/draft` | `revision`, `findings`, `impression`, `recommendation` | 保存草稿 |
+| `POST /reports/{report_id}/ai-draft` | `revision`, `idempotency_key` | 基于服务端结构化快照生成自然语言候选；不会自动保存、提交或签发 |
+| `POST /reports/{report_id}/ai-runs/{run_id}/apply` | — | 报告草稿保存成功后标记医生已采用该 AI 候选 |
 | `POST /reports/{report_id}/submit` | `revision` | 作者提交审核 |
 | `POST /reports/{report_id}/review/start` | `revision` | 非作者审核人领取审核 |
 | `POST /reports/{report_id}/review/approve` | `revision`, `modified`, `content`, `review_comment` | 审核通过并签发；可记录审核人修正 |
@@ -305,6 +307,31 @@ Base URL 为 `/api/v1`。申请单由 `technician` 或 `admin` 创建、编辑�
 | `POST /reports/{report_id}/sign` | `revision` | 旧客户端兼容端点，固定拒绝作者直签 |
 | `POST /reports/{report_id}/amendments` | `reason` | 对已签发报告发起修订 |
 | `GET /reports/{report_id}/versions` | — | 获取不可变版本历史 |
+
+### 6.5 机构 LLM 配置（管理员）
+
+| 方法与路径 | 请求/响应 | 说明 |
+| --- | --- | --- |
+| `GET /institution/settings` | 响应含 `review_required` 和脱敏的 `llm` | 读取当前机构的审核开关、provider、Base URL、模型和 API key 配置状态；永远不返回密钥原文 |
+| `PATCH /institution/settings` | `review_required`，可选 `llm` | 管理员更新机构设置；API key 只在新增或替换时提交，留空保持原密钥，`clear_api_key=true` 清除 |
+
+LLM 配置示例（`Base URL` 可以是任意受信任的 OpenAI-compatible 服务）：
+
+```json
+{
+  "review_required": true,
+  "llm": {
+    "enabled": true,
+    "provider": "openai_compatible",
+    "base_url": "https://api.deepseek.com/v1",
+    "model": "deepseek-chat",
+    "api_key": "仅在新增或替换密钥时提交",
+    "clear_api_key": false
+  }
+}
+```
+
+响应中的 `llm.api_key_configured` 和 `llm.api_key_hint` 仅用于显示状态（例如“末四位 xxxx”）。服务端使用既有 `PACS_JWT_SECRET` 派生的 AES-256-GCM 密钥加密 API key；轮换 JWT secret 后需要重新录入机构 LLM 密钥。LLM 开关、provider 和模型变更均写入机构审计。LLM 未配置或上游不可用时，报告仍可走人工书写和原有审核流程。
 
 创建报告：
 

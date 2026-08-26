@@ -109,14 +109,6 @@ The native Viewer supports local files and remote PACS studies with a shared rea
     <td align="center"><sub>Multi-series comparison · independent panes and shared study context</sub></td>
     <td align="center"><sub>GPU oblique MPR · rotatable reference lines and linked patient-space planes</sub></td>
   </tr>
-  <tr>
-    <td width="50%"><img src="doc/screenshots/volume-rendering.png" alt="AETHERIS GPU volume rendering"></td>
-    <td width="50%"><img src="doc/screenshots/ai-segmentation.png" alt="AETHERIS local AI lung segmentation"></td>
-  </tr>
-  <tr>
-    <td align="center"><sub>GPU volume rendering · windowing, rotation, pan, and zoom</sub></td>
-    <td align="center"><sub>Local AI segmentation · editable 3D masks and quantitative results</sub></td>
-  </tr>
 </table>
 
 ### Reporting and independent review
