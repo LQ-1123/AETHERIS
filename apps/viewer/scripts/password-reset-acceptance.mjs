@@ -85,6 +85,20 @@ try {
   assert.equal(settingCall?.args.reviewRequired, true);
   await page.screenshot({ path: `${outputDirectory}/institution-review-enabled.png` });
 
+  const llmToggle = page.getByLabel('启用机构 LLM');
+  await llmToggle.check();
+  await page.getByLabel('LLM Base URL').fill('https://api.example.test/v1');
+  await page.getByLabel('LLM 模型').fill('example-model');
+  await page.getByLabel('LLM API key').fill('acceptance-secret-key');
+  await page.getByRole('button', { name: '保存 LLM 配置', exact: true }).click();
+  await page.getByText('LLM 配置已保存，医生报告窗口将立即使用。').waitFor();
+  const llmCall = await page.evaluate(() => window.__passwordResetAcceptance?.calls
+    .find((call) => call.command === 'update_institution_settings' && Boolean(call.args.llm)));
+  assert.equal(llmCall?.args.llm.base_url, 'https://api.example.test/v1');
+  assert.equal(llmCall?.args.llm.model, 'example-model');
+  assert.equal(llmCall?.args.llm.api_key, 'acceptance-secret-key');
+  await page.screenshot({ path: `${outputDirectory}/institution-llm-configured.png` });
+
   await page.click('[data-admin-tab="peers"]');
   await page.getByText('OBS_PACS', { exact: true }).waitFor();
   assert.equal(await page.getByRole('button', { name: '采纳为设备' }).count(), 1);

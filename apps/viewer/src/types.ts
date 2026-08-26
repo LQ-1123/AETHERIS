@@ -810,6 +810,24 @@ export interface ReportTemplate {
   version: number;
   structure: ReportTemplateStructure;
   builtin: boolean;
+  status?: 'draft' | 'active' | 'archived' | string;
+  active_version?: number;
+  revision?: number;
+  source?: Record<string, unknown>;
+  draft_exists?: boolean;
+}
+
+export interface ReportTemplateVersion {
+  id: string;
+  template_id: string;
+  version: number;
+  name: string;
+  modality: string;
+  body_part: string | null;
+  structure: ReportTemplateStructure;
+  source: Record<string, unknown>;
+  created_by: number | null;
+  created_at: string;
 }
 
 /** 自包含快照（I1）：渲染/编辑报告只依赖它，不查模板表。 */
@@ -818,6 +836,14 @@ export interface StructuredPayload {
   template_version: number;
   structure: ReportTemplateStructure;
   values: Record<string, unknown>;
+  /** 医生审核后的自然语言派生稿，结构化 values 仍是事实来源。 */
+  narrative?: {
+    findings: string;
+    impression: string;
+    recommendation: string | null;
+    source?: 'llm' | 'manual' | 'template';
+    ai_run_id?: string;
+  };
 }
 
 export interface ChoiceValue {
@@ -852,6 +878,16 @@ export interface DiagnosticReport {
   can_review: boolean;
   created_at: string;
   updated_at: string;
+}
+
+export interface ReportAiDraft {
+  run_id: string;
+  provider: string;
+  model_version: string;
+  prompt_version: string;
+  findings: string;
+  impression: string;
+  recommendation: string | null;
 }
 
 export type StudyQcStatus =
@@ -1081,6 +1117,25 @@ export interface AdminUser {
 
 export interface InstitutionSettings {
   review_required: boolean;
+  llm: InstitutionLlmSettings;
+}
+
+export interface InstitutionLlmSettings {
+  enabled: boolean;
+  provider: string;
+  base_url: string | null;
+  model: string | null;
+  api_key_configured: boolean;
+  api_key_hint: string | null;
+}
+
+export interface InstitutionLlmUpdate {
+  enabled: boolean;
+  provider: string;
+  base_url: string | null;
+  model: string | null;
+  api_key?: string | null;
+  clear_api_key?: boolean;
 }
 
 export interface PasswordResetRequest {

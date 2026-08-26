@@ -4,10 +4,10 @@ use crate::ai::AiState;
 use crate::mpr::{MprMetadata, MprRenderOptions, PixelStatistics, Plane, ProjectionMode, RoiShape};
 use crate::remote::{
     AdminUser, ClinicalWorkItem, DiagnosticReport, DicomDevice, DownloadProgress, ExamRequest,
-    ExamRequestStudyCandidate, InstitutionSettings, PasswordResetRequest, PatientSummary,
-    QueueStudyRow, RemoteState, RemoteUser, ReportReviewEvent, ReportTemplate, ReportVersion,
-    SeriesSourceEntry, SeriesSummary, StudyQcQueueRow, StudySummary, UserWindowPreset,
-    WorkloadRow,
+    ExamRequestStudyCandidate, InstitutionLlmUpdate, InstitutionSettings, PasswordResetRequest,
+    PatientSummary, QueueStudyRow, RemoteState, RemoteUser, ReportAiDraft, ReportReviewEvent,
+    ReportTemplate, ReportTemplateVersion, ReportVersion, SeriesSourceEntry, SeriesSummary,
+    StudyQcQueueRow, StudySummary, UserWindowPreset, WorkloadRow,
 };
 use crate::state::{SeriesMetadata, ViewerState};
 use pacs_ai::{SegmentationEngine, SegmentationRequest, SegmentationResult};
@@ -431,6 +431,71 @@ pub async fn list_report_templates(
 }
 
 #[tauri::command]
+pub async fn list_admin_report_templates(
+    modality: Option<String>,
+    state: State<'_, RemoteState>,
+) -> Result<Vec<ReportTemplate>, String> {
+    state
+        .list_admin_report_templates(modality.as_deref())
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn save_admin_report_template(
+    template_id: String,
+    name: String,
+    body_part: Option<String>,
+    structure: serde_json::Value,
+    source: serde_json::Value,
+    state: State<'_, RemoteState>,
+) -> Result<ReportTemplate, String> {
+    state
+        .save_admin_report_template(
+            &template_id,
+            &name,
+            body_part.as_deref(),
+            &structure,
+            &source,
+        )
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn publish_admin_report_template(
+    template_id: String,
+    state: State<'_, RemoteState>,
+) -> Result<ReportTemplate, String> {
+    state
+        .publish_admin_report_template(&template_id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn archive_admin_report_template(
+    template_id: String,
+    state: State<'_, RemoteState>,
+) -> Result<(), String> {
+    state
+        .archive_admin_report_template(&template_id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn list_admin_report_template_versions(
+    template_id: String,
+    state: State<'_, RemoteState>,
+) -> Result<Vec<ReportTemplateVersion>, String> {
+    state
+        .list_admin_report_template_versions(&template_id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 pub async fn list_reports(
     study_uid: String,
     state: State<'_, RemoteState>,
@@ -512,6 +577,31 @@ pub async fn update_report_draft(
             is_positive,
             clear_template_payload,
         )
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn generate_report_ai_draft(
+    report_id: String,
+    revision: i32,
+    idempotency_key: String,
+    state: State<'_, RemoteState>,
+) -> Result<ReportAiDraft, String> {
+    state
+        .generate_report_ai_draft(&report_id, revision, &idempotency_key)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn apply_report_ai_draft(
+    report_id: String,
+    run_id: String,
+    state: State<'_, RemoteState>,
+) -> Result<(), String> {
+    state
+        .apply_report_ai_draft(&report_id, &run_id)
         .await
         .map_err(|error| error.to_string())
 }
@@ -947,10 +1037,11 @@ pub async fn get_institution_settings(
 #[tauri::command]
 pub async fn update_institution_settings(
     review_required: bool,
+    llm: Option<InstitutionLlmUpdate>,
     state: State<'_, RemoteState>,
 ) -> Result<InstitutionSettings, String> {
     state
-        .update_institution_settings(review_required)
+        .update_institution_settings(review_required, llm.as_ref())
         .await
         .map_err(|error| error.to_string())
 }

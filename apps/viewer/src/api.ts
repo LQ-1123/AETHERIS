@@ -13,6 +13,7 @@ import type {
   ExistingStudyExamRequestInput,
   ExamRequestStudyCandidate,
   InstitutionSettings,
+  InstitutionLlmUpdate,
   PatientSummary,
   PasswordResetRequest,
   QueueStudyRow,
@@ -20,6 +21,8 @@ import type {
   MprPlane,
   MprProjectionMode,
   ReportTemplate,
+  ReportTemplateVersion,
+  ReportAiDraft,
   ReportReviewEvent,
   ReportVersion,
   RoiStatistics,
@@ -329,6 +332,43 @@ export async function listReportTemplates(modality?: string): Promise<ReportTemp
   return invoke<ReportTemplate[]>('list_report_templates', { modality: modality ?? null });
 }
 
+export async function listAdminReportTemplates(modality?: string): Promise<ReportTemplate[]> {
+  const invoke = await getInvoke();
+  return invoke<ReportTemplate[]>('list_admin_report_templates', { modality: modality ?? null });
+}
+
+export async function saveAdminReportTemplate(input: {
+  templateId: string;
+  name: string;
+  bodyPart: string | null;
+  structure: ReportTemplate['structure'];
+  source: Record<string, unknown>;
+}): Promise<ReportTemplate> {
+  const invoke = await getInvoke();
+  return invoke<ReportTemplate>('save_admin_report_template', {
+    templateId: input.templateId,
+    name: input.name,
+    bodyPart: input.bodyPart,
+    structure: input.structure,
+    source: input.source,
+  });
+}
+
+export async function publishAdminReportTemplate(templateId: string): Promise<ReportTemplate> {
+  const invoke = await getInvoke();
+  return invoke<ReportTemplate>('publish_admin_report_template', { templateId });
+}
+
+export async function archiveAdminReportTemplate(templateId: string): Promise<void> {
+  const invoke = await getInvoke();
+  await invoke('archive_admin_report_template', { templateId });
+}
+
+export async function listAdminReportTemplateVersions(templateId: string): Promise<ReportTemplateVersion[]> {
+  const invoke = await getInvoke();
+  return invoke<ReportTemplateVersion[]>('list_admin_report_template_versions', { templateId });
+}
+
 export async function listReports(studyUid: string): Promise<DiagnosticReport[]> {
   const invoke = await getInvoke();
   return invoke<DiagnosticReport[]>('list_reports', { studyUid });
@@ -396,6 +436,24 @@ export async function updateReportDraft(
     isPositive,
     clearTemplatePayload,
   });
+}
+
+export async function generateReportAiDraft(
+  reportId: string,
+  revision: number,
+  idempotencyKey: string,
+): Promise<ReportAiDraft> {
+  const invoke = await getInvoke();
+  return invoke<ReportAiDraft>('generate_report_ai_draft', {
+    reportId,
+    revision,
+    idempotencyKey,
+  });
+}
+
+export async function applyReportAiDraft(reportId: string, runId: string): Promise<void> {
+  const invoke = await getInvoke();
+  await invoke('apply_report_ai_draft', { reportId, runId });
 }
 
 export async function signReport(reportId: string, revision: number): Promise<void> {
@@ -653,9 +711,12 @@ export async function getInstitutionSettings(): Promise<InstitutionSettings> {
   return invoke<InstitutionSettings>('get_institution_settings');
 }
 
-export async function updateInstitutionSettings(reviewRequired: boolean): Promise<InstitutionSettings> {
+export async function updateInstitutionSettings(
+  reviewRequired: boolean,
+  llm?: InstitutionLlmUpdate,
+): Promise<InstitutionSettings> {
   const invoke = await getInvoke();
-  return invoke<InstitutionSettings>('update_institution_settings', { reviewRequired });
+  return invoke<InstitutionSettings>('update_institution_settings', { reviewRequired, llm });
 }
 
 export async function createUser(input: {

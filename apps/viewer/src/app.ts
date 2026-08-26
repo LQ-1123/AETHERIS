@@ -1941,6 +1941,7 @@ export class App {
             windowWidth: this.volumeWindowWidth,
             preset: this.volumePreset,
             quality: this.volumeQuality,
+            inverted: this.state.inverted,
           },
         );
         this.viewerMode = 'vr';
@@ -5034,10 +5035,6 @@ export class App {
       this.expandedStudyUid === study.study_uid,
     );
     studyRow.classList.add('study-row');
-    studyRow.append(reportStatusBadge(
-      studyReportStatusText(study.report_status),
-      study.report_status,
-    ));
     studyRow.addEventListener('click', () => void this.toggleStudy(study.study_uid));
     studyItem.append(studyRow);
     this.appendShareButton(studyItem, study.study_uid, studyTitle);
@@ -5143,8 +5140,6 @@ export class App {
         this.expandedPatientId === patient.id,
       );
       row.classList.add('patient-row');
-      const patientStatus = patientReportStatus(patient);
-      row.append(reportStatusBadge(patientStatus.text, patientStatus.key));
       row.addEventListener('click', () => void this.togglePatient(patient.id));
       item.append(row);
       this.appendTagEditButton(item, {
@@ -6136,6 +6131,7 @@ export class App {
     const view = this.activeViewTransform();
     if (!view) return;
     view.inverted = !view.inverted;
+    if (this.viewerMode === 'vr') this.volumeRenderer?.setInverted(view.inverted);
     this.render();
     this.updateUi();
   }
@@ -6999,7 +6995,8 @@ export class App {
     const vertical = requiredElement<HTMLButtonElement>('flip-vertical-btn');
     vertical.classList.toggle('active', view?.flipVertical === true);
     vertical.setAttribute('aria-pressed', String(view?.flipVertical === true));
-    for (const id of ['invert-btn', 'flip-horizontal-btn', 'flip-vertical-btn', 'rotate-left-btn', 'rotate-right-btn']) {
+    requiredElement<HTMLButtonElement>('invert-btn').disabled = !hasSeries;
+    for (const id of ['flip-horizontal-btn', 'flip-vertical-btn', 'rotate-left-btn', 'rotate-right-btn']) {
       requiredElement<HTMLButtonElement>(id).disabled = !hasSeries || this.viewerMode === 'vr';
     }
     const currentCount = this.mpr && this.viewerMode === 'mpr'
@@ -7558,29 +7555,6 @@ function formatDicomDate(value: string | null): string {
 function formatApiDate(value: string | null): string {
   if (!value) return '';
   return /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : formatDicomDate(value);
-}
-
-function reportStatusBadge(text: string, key: string): HTMLSpanElement {
-  const badge = document.createElement('span');
-  badge.className = 'worklist-report-badge';
-  badge.dataset.status = key;
-  badge.textContent = text;
-  return badge;
-}
-
-function patientReportStatus(patient: PatientSummary): { text: string; key: string } {
-  if (patient.locked_studies > 0) return { text: '已锁定', key: 'locked' };
-  if (patient.writing_studies > 0) return { text: '书写中', key: 'writing' };
-  if (patient.pending_studies > 0) return { text: `${patient.pending_studies} 个检查待书写`, key: 'pending' };
-  return { text: '已签发', key: 'signed' };
-}
-
-function studyReportStatusText(status: string): string {
-  if (status === 'signed') return '已签发';
-  if (status === 'submitted') return '待审核';
-  if (status === 'under_review') return '审核中';
-  if (status === 'writing') return '书写中';
-  return '待书写';
 }
 
 function worklistRow(

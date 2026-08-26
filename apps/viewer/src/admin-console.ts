@@ -3,6 +3,11 @@ import {
   createUser,
   getInstitutionSettings,
   listDevices,
+  listAdminReportTemplates,
+  saveAdminReportTemplate,
+  publishAdminReportTemplate,
+  archiveAdminReportTemplate,
+  listAdminReportTemplateVersions,
   listRetrievalSources,
   configureRetrievalSource,
   queryRetrievalSource,
@@ -33,7 +38,8 @@ import {
   saveRouteDestination,
   testRouteDestination,
 } from './api';
-import type { AdminUser, DicomDevice, LocalDicomNode, ObservedDicomPeer, PasswordResetRequest, RemotePacsStudy, RetrievalJob, RouteDestination, RouteDestinationInput, SeriesSourceEntry, WorkloadRow } from './types';
+import type { AdminUser, DicomDevice, InstitutionLlmSettings, LocalDicomNode, ObservedDicomPeer, PasswordResetRequest, RemotePacsStudy, ReportTemplate, ReportTemplateVersion, RetrievalJob, RouteDestination, RouteDestinationInput, SeriesSourceEntry, WorkloadRow } from './types';
+import { Save, createIcons } from 'lucide';
 import { LifecyclePanel } from './lifecycle-panel';
 import { RouterPanel } from './router-panel';
 import { TransformTasksPanel } from './transform-tasks-panel';
@@ -45,7 +51,7 @@ function element<T extends HTMLElement = HTMLElement>(id: string): T {
 }
 
 type ToolAdminTab = 'transform-tasks' | 'router-monitor' | 'lifecycle';
-type AdminTab = 'overview' | 'accounts' | 'password-resets' | 'devices' | 'retrieval' | 'sources' | 'grants' | 'routes' | 'peers' | 'workload' | 'settings' | ToolAdminTab;
+type AdminTab = 'overview' | 'accounts' | 'password-resets' | 'devices' | 'retrieval' | 'sources' | 'grants' | 'routes' | 'peers' | 'workload' | 'settings' | 'report-templates' | ToolAdminTab;
 
 const TAB_HEADINGS: Record<AdminTab, [string, string]> = {
   overview: ['运行概览', '关键状态、待办事项与管理入口'],
@@ -62,6 +68,7 @@ const TAB_HEADINGS: Record<AdminTab, [string, string]> = {
   sources: ['来源异常复核', '处理历史未归属或来源冲突的序列'],
   workload: ['工作量', '按人员与日期汇总临床工作'],
   settings: ['机构设置', '管理机构级运行策略'],
+  'report-templates': ['报告模板', '来源、版本与发布状态；发布前必须完成科室审核'],
 };
 
 const SOURCE_STATUS_LABELS: Record<string, string> = {
@@ -91,6 +98,9 @@ export class AdminConsole {
   private retrievalJobs: RetrievalJob[] = [];
   private observedPeers: ObservedDicomPeer[] = [];
   private routeDestinations: RouteDestination[] = [];
+  private reportTemplates: ReportTemplate[] = [];
+  private selectedReportTemplate: ReportTemplate | null = null;
+  private reportTemplateVersions: ReportTemplateVersion[] = [];
   private localDicomNode: LocalDicomNode | null = null;
   private routeEditorId: string | null = null;
   private retrievalPollingTimer: number | null = null;
@@ -183,6 +193,7 @@ export class AdminConsole {
       else if (requestedTab === 'routes') await this.renderRoutes();
       else if (requestedTab === 'peers') await this.renderObservedPeers();
       else if (requestedTab === 'workload') await this.renderWorkload();
+      else if (requestedTab === 'report-templates') await this.renderReportTemplates();
       else await this.renderSettings();
     } catch (error) {
       if (requestedTab === this.tab && generation === this.refreshGeneration) this.showError(errorMessage(error));
@@ -1408,10 +1419,127 @@ export class AdminConsole {
     this.body.replaceChildren(fragment);
   }
 
+  private async renderReportTemplates(): Promise<void> {
+    const generation = ++this.renderGeneration;
+    const previousListScrollTop = this.body.querySelector<HTMLElement>('.admin-template-list')?.scrollTop ?? 0;
+    try {
+      this.reportTemplates = await listAdminReportTemplates();
+      if (!this.selectedReportTemplate || !this.reportTemplates.some((item) => item.id === this.selectedReportTemplate?.id)) {
+        this.selectedReportTemplate = this.reportTemplates.find((item) => item.status === 'active') ?? this.reportTemplates[0] ?? null;
+      } else {
+        this.selectedReportTemplate = this.reportTemplates.find((item) => item.id === this.selectedReportTemplate?.id) ?? null;
+      }
+      this.reportTemplateVersions = this.selectedReportTemplate
+        ? await listAdminReportTemplateVersions(this.selectedReportTemplate.id)
+        : [];
+    } catch (error) {
+      this.showError(errorMessage(error));
+      return;
+    }
+    const fragment = document.createDocumentFragment();
+    const note = document.createElement('p');
+    note.className = 'admin-section-note';
+    note.textContent = '模板来自公开专业报告结构的本地重组版本。发布前请由本机构放射科确认字段、术语、必填项和危急值流程；模板不会自动改变历史报告。';
+    fragment.append(note);
+    const shell = document.createElement('div'); shell.className = 'admin-template-shell';
+    const list = document.createElement('div'); list.className = 'admin-template-list';
+    for (const template of this.reportTemplates) {
+      const button = document.createElement('button'); button.type = 'button'; button.className = 'admin-template-list-item';
+      button.classList.toggle('active', template.id === this.selectedReportTemplate?.id);
+      const title = document.createElement('strong'); title.textContent = template.name;
+      const meta = document.createElement('span'); meta.textContent = `${template.modality} · v${template.version} · ${templateStatusLabel(template.status)}`;
+      button.append(title, meta); button.addEventListener('click', () => {
+        this.selectedReportTemplate = template; void this.renderReportTemplates();
+      });
+      list.append(button);
+    }
+    if (!this.reportTemplates.length) { const empty = document.createElement('p'); empty.className = 'admin-empty'; empty.textContent = '暂无报告模板。'; list.append(empty); }
+    shell.append(list);
+    if (this.selectedReportTemplate) shell.append(this.reportTemplateEditor(this.selectedReportTemplate));
+    else { const empty = document.createElement('p'); empty.className = 'admin-empty'; empty.textContent = '请选择模板。'; shell.append(empty); }
+    fragment.append(shell);
+    if (generation !== this.renderGeneration || this.tab !== 'report-templates') return;
+    this.body.replaceChildren(fragment);
+    const renderedList = this.body.querySelector<HTMLElement>('.admin-template-list');
+    if (renderedList) renderedList.scrollTop = previousListScrollTop;
+  }
+
+  private reportTemplateEditor(template: ReportTemplate): HTMLElement {
+    const panel = document.createElement('section'); panel.className = 'admin-template-editor';
+    const heading = document.createElement('div'); heading.className = 'admin-panel-heading';
+    const copy = document.createElement('div');
+    const title = document.createElement('h3'); title.textContent = template.name;
+    const source = document.createElement('p'); source.className = 'admin-template-source';
+    const sourceValue = template.source?.source_url;
+    source.textContent = `${template.source?.organization ?? '本地模板'} · ${template.source?.derived_from ?? '未记录来源'}${sourceValue ? ` · ${sourceValue}` : ''}`;
+    copy.append(title, source); heading.append(copy);
+    const badge = document.createElement('span'); badge.className = 'admin-status'; badge.dataset.status = template.status ?? 'active'; badge.textContent = templateStatusLabel(template.status); heading.append(badge); panel.append(heading);
+    const form = document.createElement('form'); form.className = 'admin-template-form';
+    const name = accountInput('模板名称', '不超过 120 个字符', 'text'); name.input.value = template.name;
+    const bodyPart = accountInput('部位标识', '如 chest / head / abdomen', 'text'); bodyPart.input.value = template.body_part ?? '';
+    const fieldMap = document.createElement('div'); fieldMap.className = 'admin-template-field-map';
+    for (const section of template.structure.sections) {
+      const group = document.createElement('section');
+      const groupTitle = document.createElement('strong'); groupTitle.textContent = section.title;
+      const fields = document.createElement('div');
+      for (const field of section.fields) {
+        const pill = document.createElement('span'); pill.textContent = `${field.label}${field.required ? ' *' : ''}`; fields.append(pill);
+      }
+      group.append(groupTitle, fields); fieldMap.append(group);
+    }
+    const json = document.createElement('textarea'); json.className = 'admin-template-json'; json.rows = 18; json.value = JSON.stringify(template.structure, null, 2); json.spellcheck = false; json.setAttribute('aria-label', '模板结构 JSON');
+    const advanced = document.createElement('details'); advanced.className = 'admin-template-advanced';
+    const advancedSummary = document.createElement('summary'); advancedSummary.textContent = '高级结构编辑（JSON）';
+    advanced.append(advancedSummary, labelled('修改后先保存草稿，再经科室确认发布', json));
+    const actions = document.createElement('div'); actions.className = 'admin-row-actions';
+    const save = actionButton('保存草稿', () => void this.saveReportTemplate(template, name.input.value, bodyPart.input.value, json.value)); save.classList.add('primary');
+    actions.append(save);
+    if (template.draft_exists) { const publish = actionButton('发布草稿', () => void this.publishReportTemplate(template)); publish.classList.add('primary'); actions.append(publish); }
+    if (template.status !== 'archived') actions.append(actionButton('归档', () => void this.archiveReportTemplate(template)));
+    form.append(name.label, bodyPart.label, fieldMap, advanced, actions);
+    panel.append(form);
+    const history = document.createElement('details'); history.className = 'admin-template-history';
+    const summary = document.createElement('summary'); summary.textContent = `版本历史（${this.reportTemplateVersions.length}）`; history.append(summary);
+    for (const version of this.reportTemplateVersions) { const item = document.createElement('div'); item.textContent = `v${version.version} · ${formatDateTime(version.created_at)}${version.created_by ? ` · 用户 ${version.created_by}` : ' · 内置基线'}`; history.append(item); }
+    panel.append(history); return panel;
+  }
+
+  private async saveReportTemplate(template: ReportTemplate, name: string, bodyPart: string, raw: string): Promise<void> {
+    let structure: ReportTemplate['structure'];
+    try { structure = JSON.parse(raw) as ReportTemplate['structure']; } catch { this.showError('模板结构 JSON 无法解析'); return; }
+    try {
+      await saveAdminReportTemplate({ templateId: template.id, name: name.trim(), bodyPart: bodyPart.trim() || null, structure, source: template.source ?? {} });
+      this.showSuccess(`模板「${name.trim()}」已保存为草稿，审核确认后再发布。`);
+      await this.renderReportTemplates();
+    } catch (error) { this.showError(errorMessage(error)); }
+  }
+
+  private async publishReportTemplate(template: ReportTemplate): Promise<void> {
+    if (!window.confirm(`发布「${template.name}」的新版本？发布后新建报告会使用它，历史报告不受影响。`)) return;
+    try { await publishAdminReportTemplate(template.id); this.showSuccess(`模板「${template.name}」已发布。`); await this.renderReportTemplates(); }
+    catch (error) { this.showError(errorMessage(error)); }
+  }
+
+  private async archiveReportTemplate(template: ReportTemplate): Promise<void> {
+    if (!window.confirm(`归档「${template.name}」？归档后医生不会再看到它，但历史报告仍可查看。`)) return;
+    try { await archiveAdminReportTemplate(template.id); this.selectedReportTemplate = null; this.showSuccess(`模板「${template.name}」已归档。`); await this.renderReportTemplates(); }
+    catch (error) { this.showError(errorMessage(error)); }
+  }
+
   private async renderSettings(): Promise<void> {
     const generation = ++this.renderGeneration;
     const settings = await getInstitutionSettings();
+    const llm: InstitutionLlmSettings = settings.llm ?? {
+      enabled: false,
+      provider: 'openai_compatible',
+      base_url: null,
+      model: null,
+      api_key_configured: false,
+      api_key_hint: null,
+    };
     const fragment = document.createDocumentFragment();
+    const stack = document.createElement('div');
+    stack.className = 'admin-settings-stack';
     const panel = document.createElement('section');
     panel.className = 'admin-settings-panel';
     const heading = document.createElement('div');
@@ -1437,9 +1565,97 @@ export class AdminConsole {
     toggle.addEventListener('change', () => void this.saveReviewRequired(toggle, state));
     switchLabel.append(toggle, track, state);
     panel.append(heading, switchLabel);
-    fragment.append(panel);
+
+    const llmPanel = document.createElement('section');
+    llmPanel.className = 'admin-settings-panel admin-settings-form-panel';
+    const llmHeading = document.createElement('div');
+    llmHeading.className = 'admin-settings-copy';
+    const llmTitle = document.createElement('strong');
+    llmTitle.textContent = '报告语言助手（LLM）';
+    const llmDescription = document.createElement('span');
+    llmDescription.textContent = '医生在报告窗口主动触发后，将结构化字段整理成自然语言候选。密钥只保存在服务端加密字段中。';
+    llmHeading.append(llmTitle, llmDescription);
+
+    const form = document.createElement('form');
+    form.className = 'admin-settings-form';
+    const enabledLabel = document.createElement('label');
+    enabledLabel.className = 'admin-settings-toggle-row';
+    const enabled = document.createElement('input');
+    enabled.type = 'checkbox'; enabled.checked = llm.enabled;
+    const enabledText = document.createElement('span'); enabledText.textContent = '启用机构 LLM';
+    const enabledState = document.createElement('em');
+    const updateEnabledState = () => { enabledState.textContent = enabled.checked ? '待保存 · 将允许医生使用' : '已关闭'; };
+    updateEnabledState(); enabled.addEventListener('change', updateEnabledState);
+    enabledLabel.append(enabled, enabledText, enabledState);
+
+    const provider = document.createElement('select');
+    provider.innerHTML = '<option value="openai_compatible">OpenAI-compatible</option>';
+    provider.value = llm.provider || 'openai_compatible';
+    provider.setAttribute('aria-label', 'LLM provider');
+    const baseUrl = document.createElement('input');
+    baseUrl.type = 'url'; baseUrl.required = true; baseUrl.placeholder = 'https://api.deepseek.com';
+    baseUrl.value = llm.base_url ?? '';
+    baseUrl.setAttribute('aria-label', 'LLM Base URL');
+    const model = document.createElement('input');
+    model.type = 'text'; model.required = true; model.maxLength = 128;
+    model.placeholder = 'deepseek-chat'; model.value = llm.model ?? '';
+    model.setAttribute('aria-label', 'LLM 模型');
+    const apiKey = document.createElement('input');
+    apiKey.type = 'password'; apiKey.autocomplete = 'new-password';
+    apiKey.placeholder = llm.api_key_configured ? `已配置（${llm.api_key_hint ?? '密钥已隐藏'}），留空保持不变` : '输入 provider API key';
+    apiKey.setAttribute('aria-label', 'LLM API key');
+    const clearKeyLabel = document.createElement('label');
+    clearKeyLabel.className = 'admin-settings-check-row';
+    const clearKey = document.createElement('input'); clearKey.type = 'checkbox';
+    const clearKeyText = document.createElement('span'); clearKeyText.textContent = '清除已保存密钥';
+    clearKeyLabel.append(clearKey, clearKeyText);
+    const field = (labelText: string, control: HTMLElement, hint?: string) => {
+      const label = document.createElement('label'); label.className = 'admin-settings-field';
+      const caption = document.createElement('span'); caption.textContent = labelText;
+      label.append(caption, control);
+      if (hint) { const note = document.createElement('small'); note.textContent = hint; label.append(note); }
+      return label;
+    };
+    const status = document.createElement('span'); status.className = 'admin-settings-llm-status';
+    const updateStatus = () => { status.textContent = enabled.checked ? (llm.api_key_configured || apiKey.value.trim() ? '可保存并启用' : '缺少 API key') : '已关闭'; };
+    apiKey.addEventListener('input', updateStatus); clearKey.addEventListener('change', updateStatus); updateStatus();
+    const save = document.createElement('button'); save.type = 'submit'; save.className = 'command-button';
+    save.innerHTML = '<i data-lucide="save"></i><span>保存 LLM 配置</span>';
+    form.append(
+      enabledLabel,
+      field('Provider', provider),
+      field('Base URL', baseUrl, '例如 https://api.deepseek.com；必须是 HTTP(S) 地址'),
+      field('模型', model),
+      field('API key', apiKey, '留空表示保留现有密钥，不会回显密钥原文'),
+      clearKeyLabel,
+      status,
+      save,
+    );
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      save.disabled = true; this.clearError();
+      void updateInstitutionSettings(toggle.checked, {
+        enabled: enabled.checked,
+        provider: provider.value,
+        base_url: baseUrl.value.trim() || null,
+        model: model.value.trim() || null,
+        api_key: apiKey.value.trim() || null,
+        clear_api_key: clearKey.checked,
+      }).then((updated) => {
+        const saved = updated.llm;
+        enabled.checked = saved.enabled; baseUrl.value = saved.base_url ?? ''; model.value = saved.model ?? '';
+        apiKey.value = ''; clearKey.checked = false;
+        apiKey.placeholder = saved.api_key_configured ? `已配置（${saved.api_key_hint ?? '密钥已隐藏'}），留空保持不变` : '输入 provider API key';
+        updateEnabledState(); updateStatus();
+        this.showSuccess(saved.enabled ? 'LLM 配置已保存，医生报告窗口将立即使用。' : 'LLM 已关闭，普通报告流程不受影响。');
+      }).catch((error) => this.showError(errorMessage(error))).finally(() => { save.disabled = false; });
+    });
+    llmPanel.append(llmHeading, form);
+    stack.append(panel, llmPanel);
+    fragment.append(stack);
     if (generation !== this.renderGeneration) return;
     this.body.replaceChildren(fragment);
+    createIcons({ icons: { Save } });
   }
 
   private async saveReviewRequired(toggle: HTMLInputElement, state: HTMLElement): Promise<void> {
@@ -1463,6 +1679,12 @@ export class AdminConsole {
 
 function isToolTab(tab: AdminTab): tab is ToolAdminTab {
   return tab === 'transform-tasks' || tab === 'router-monitor' || tab === 'lifecycle';
+}
+
+function templateStatusLabel(status?: string): string {
+  if (status === 'draft') return '草稿';
+  if (status === 'archived') return '已归档';
+  return '已发布';
 }
 
 function labelled(labelText: string, control: HTMLElement): HTMLLabelElement {

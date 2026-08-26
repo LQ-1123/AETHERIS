@@ -120,6 +120,13 @@ export function renderReportText(payload: StructuredPayload): {
   impression: string;
   recommendation: string;
 } {
+  if (payload.narrative) {
+    return {
+      findings: payload.narrative.findings,
+      impression: payload.narrative.impression,
+      recommendation: payload.narrative.recommendation ?? '',
+    };
+  }
   const rendered = { findings: '', impression: '', recommendation: '' };
   const structure = payload.structure;
   if (!structure || !Array.isArray(structure.sections)) return rendered;

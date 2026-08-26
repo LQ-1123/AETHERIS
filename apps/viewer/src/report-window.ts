@@ -1,8 +1,10 @@
 import {
   approveReport,
+  applyReportAiDraft,
   beginReportAmendment,
   createReport,
   examRequestForStudy,
+  generateReportAiDraft,
   getReportContext,
   listenReportContext,
   listReportTemplates,
@@ -17,7 +19,18 @@ import {
   type ReportWindowContext,
 } from './api';
 import { htmlToText, plainToHtml, sanitizeReportHtml } from './rich-text';
-import type { DiagnosticReport, ExamRequest, ReportReviewEvent, ReportTemplate, ReportVersion } from './types';
+import { payloadFromTemplate, renderReportText, validatePayload } from './report-render';
+import type {
+  ChoiceValue,
+  DiagnosticReport,
+  ExamRequest,
+  NumberValue,
+  ReportReviewEvent,
+  ReportTemplate,
+  ReportVersion,
+  StructuredPayload,
+  TemplateField,
+} from './types';
 
 function el<T extends HTMLElement = HTMLElement>(id: string): T {
   const found = document.getElementById(id);
@@ -35,7 +48,29 @@ const STATUS_LABEL: Record<string, { text: string; status: string }> = {
   signed: { text: '已签发', status: 'signed' },
 };
 
-/** 报告独立小窗：紧凑单栏，双屏工作流下拖到第二块屏边看边写。 */
+const BODY_PART_LABELS: Record<string, string> = {
+  head: '头颅',
+  chest: '胸部',
+  abdomen: '腹部',
+  cervical_spine: '颈椎',
+  thoracic_spine: '胸椎',
+  lumbar_spine: '腰椎',
+  sinuses: '鼻窦',
+  urinary_tract: '泌尿系',
+  knee: '膝关节',
+  pelvis: '骨盆',
+  shoulder: '肩关节',
+  hip: '髋关节',
+  wrist: '腕关节',
+  ankle: '踝关节',
+  foot: '足部',
+};
+
+function bodyPartLabel(bodyPart: string): string {
+  return BODY_PART_LABELS[bodyPart] ?? bodyPart;
+}
+
+/** 报告独立小窗：左侧结构化录入，右侧自然语言预览，适合双屏工作流。 */
 export class ReportWindow {
   private context: ReportWindowContext | null = null;
   private report: DiagnosticReport | null = null;
@@ -46,9 +81,19 @@ export class ReportWindow {
   private busy = false;
   private lastEditor: 'findings' | 'impression' | null = null;
   private reviewEditing = false;
+  private draftPayload: StructuredPayload | null = null;
+  private aiMeta: string | null = null;
+  private aiBusy = false;
 
   private readonly findings = el<HTMLDivElement>('rw-findings');
   private readonly impression = el<HTMLDivElement>('rw-impression');
+  private readonly recommendation = el<HTMLDivElement>('rw-recommendation');
+  private readonly structuredFindings = el<HTMLDivElement>('rw-structured-form');
+  private readonly structuredImpression = el<HTMLDivElement>('rw-structured-impression');
+  private readonly structuredRecommendation = el<HTMLDivElement>('rw-structured-recommendation');
+  private readonly recommendationInputBlock = el<HTMLElement>('rw-recommendation-input');
+  private readonly structuredEmpty = el<HTMLElement>('rw-structured-empty');
+  private readonly recommendationBlock = el<HTMLElement>('rw-recommendation-block');
   private readonly positive = el<HTMLInputElement>('rw-positive');
   private readonly drawer = el<HTMLElement>('rw-drawer');
 
@@ -67,16 +112,30 @@ export class ReportWindow {
     el<HTMLButtonElement>('rw-return').addEventListener('click', () => void this.returnToAuthor());
     el<HTMLButtonElement>('rw-amend').addEventListener('click', () => void this.amend());
     el<HTMLButtonElement>('rw-create').addEventListener('click', () => void this.create());
+    el<HTMLButtonElement>('rw-ai-generate').addEventListener('click', () => void this.generateAiDraft());
     el<HTMLButtonElement>('rw-template-btn').addEventListener('click', () => this.openTemplates());
     el<HTMLButtonElement>('rw-versions-btn').addEventListener('click', () => this.openVersions());
     el<HTMLButtonElement>('rw-drawer-close').addEventListener('click', () => { this.drawer.hidden = true; });
     this.positive.addEventListener('change', () => el<HTMLButtonElement>('rw-save').disabled = false);
 
-    for (const editor of [this.findings, this.impression]) {
+    for (const editor of [this.findings, this.impression, this.recommendation]) {
       editor.addEventListener('focus', () => {
-        this.lastEditor = editor.dataset.editor as 'findings' | 'impression';
+        this.lastEditor = editor === this.impression ? 'impression' : 'findings';
       });
-      editor.addEventListener('input', () => { el<HTMLButtonElement>('rw-save').disabled = false; });
+      editor.addEventListener('input', () => {
+        if (this.draftPayload) {
+          const aiProvenance = this.draftPayload.narrative?.source === 'llm'
+            ? { source: 'llm' as const, ai_run_id: this.draftPayload.narrative.ai_run_id }
+            : { source: 'manual' as const };
+          this.draftPayload.narrative = {
+            findings: sanitizeReportHtml(this.findings.innerHTML),
+            impression: sanitizeReportHtml(this.impression.innerHTML),
+            recommendation: sanitizeReportHtml(this.recommendation.innerHTML) || null,
+            ...aiProvenance,
+          };
+        }
+        el<HTMLButtonElement>('rw-save').disabled = false;
+      });
     }
     for (const button of document.querySelectorAll<HTMLButtonElement>('[data-rich]')) {
       button.addEventListener('click', () => {
@@ -141,6 +200,8 @@ export class ReportWindow {
       this.templates = templates;
       this.examRequest = examRequest;
       this.report = reports[0] ?? null;
+      this.draftPayload = this.report?.template_payload ? structuredClone(this.report.template_payload) : null;
+      this.aiMeta = null;
       this.versions = [];
       this.reviewEvents = [];
       if (this.report) {
@@ -159,6 +220,11 @@ export class ReportWindow {
   }
 
   private showError(message: string): void {
+    el('rw-workitem-text').textContent = message;
+    el('rw-workitem').hidden = false;
+  }
+
+  private showSuccess(message: string): void {
     el('rw-workitem-text').textContent = message;
     el('rw-workitem').hidden = false;
   }
@@ -239,10 +305,19 @@ export class ReportWindow {
   }
 
   private renderEmpty(): void {
+    this.draftPayload = null;
     this.findings.contentEditable = 'false';
     this.impression.contentEditable = 'false';
+    this.recommendation.contentEditable = 'false';
+    this.structuredFindings.hidden = true;
+    this.structuredImpression.hidden = true;
+    this.structuredRecommendation.hidden = true;
+    this.recommendationInputBlock.hidden = true;
+    this.structuredEmpty.hidden = false;
+    this.recommendationBlock.hidden = true;
     this.findings.textContent = '';
     this.impression.textContent = '';
+    this.recommendation.textContent = '';
     this.positive.disabled = true;
     this.positive.checked = false;
     el('rw-author').textContent = '--';
@@ -253,6 +328,9 @@ export class ReportWindow {
     el<HTMLButtonElement>('rw-approve').hidden = true;
     el<HTMLButtonElement>('rw-modify').hidden = true;
     el<HTMLButtonElement>('rw-return').hidden = true;
+    el<HTMLButtonElement>('rw-ai-generate').hidden = true;
+    this.aiMeta = null;
+    this.renderAiMeta(null);
     el('rw-review-comment-row').hidden = true;
   }
 
@@ -263,10 +341,42 @@ export class ReportWindow {
     const isAssignedReviewer = report.status === 'under_review'
       && report.reviewer_id === this.context?.user.id && report.can_review;
     const editable = isAuthorDraft || (isAssignedReviewer && this.reviewEditing);
-    this.findings.innerHTML = sanitizeReportHtml(contentForEditor(report.findings, report.template_payload != null));
-    this.impression.innerHTML = sanitizeReportHtml(contentForEditor(report.impression, report.template_payload != null));
-    this.findings.contentEditable = editable ? 'true' : 'false';
-    this.impression.contentEditable = editable ? 'true' : 'false';
+    const payload = this.draftPayload ?? report.template_payload;
+    if (payload) {
+      this.structuredEmpty.hidden = true;
+      if (!this.draftPayload) this.draftPayload = structuredClone(payload);
+      this.renderStructuredForms(this.draftPayload, editable);
+      const rendered = renderReportText(this.draftPayload);
+      this.findings.hidden = false;
+      this.impression.hidden = false;
+      this.recommendation.hidden = false;
+      this.findings.innerHTML = editorHtml(rendered.findings);
+      this.impression.innerHTML = editorHtml(rendered.impression);
+      this.recommendation.innerHTML = editorHtml(rendered.recommendation);
+      this.recommendationBlock.hidden = !this.draftPayload.structure.sections.some(
+        (section) => section.id === 'recommendation' && section.fields.length > 0,
+      );
+      this.recommendationInputBlock.hidden = this.structuredRecommendation.hidden;
+    } else {
+      this.structuredEmpty.hidden = false;
+      this.findings.hidden = false;
+      this.impression.hidden = false;
+      this.recommendation.hidden = false;
+      this.structuredFindings.hidden = true;
+      this.structuredImpression.hidden = true;
+      this.structuredRecommendation.hidden = true;
+      this.recommendationInputBlock.hidden = true;
+      this.recommendationBlock.hidden = true;
+      this.findings.innerHTML = sanitizeReportHtml(contentForEditor(report.findings, false));
+      this.impression.innerHTML = sanitizeReportHtml(contentForEditor(report.impression, false));
+      this.recommendation.innerHTML = sanitizeReportHtml(contentForEditor(report.recommendation ?? '', false));
+    }
+    // 模板字段填写后由结构化值驱动预览；AI 生成自然语言后，预览框成为医生可修改的最终草稿。
+    const structured = Boolean(payload);
+    const narrativeEditable = editable && (!structured || Boolean(payload?.narrative));
+    this.findings.contentEditable = narrativeEditable ? 'true' : 'false';
+    this.impression.contentEditable = narrativeEditable ? 'true' : 'false';
+    this.recommendation.contentEditable = narrativeEditable ? 'true' : 'false';
     this.positive.disabled = !editable;
     this.positive.checked = report.is_positive;
     el<HTMLButtonElement>('rw-save').hidden = !editable;
@@ -280,6 +390,10 @@ export class ReportWindow {
     el<HTMLButtonElement>('rw-return').hidden = !isAssignedReviewer;
     if (!isAssignedReviewer) el<HTMLTextAreaElement>('rw-review-comment').value = report.review_comment ?? '';
     el<HTMLButtonElement>('rw-save').disabled = true;
+    const aiButton = el<HTMLButtonElement>('rw-ai-generate');
+    aiButton.hidden = !(Boolean(payload) && isAuthorDraft);
+    aiButton.disabled = this.aiBusy;
+    this.renderAiMeta(payload);
   }
 
   private renderSignature(report: DiagnosticReport): void {
@@ -287,6 +401,60 @@ export class ReportWindow {
     el('rw-reviewer').textContent = report.reviewer_modified && report.reviewer_name
       ? `${report.reviewer_name}（已修改）`
       : report.reviewer_name ?? '--';
+  }
+
+  private renderAiMeta(payload: StructuredPayload | null): void {
+    const node = el<HTMLElement>('rw-ai-meta');
+    const text = this.aiMeta ?? (payload?.narrative?.source === 'llm' ? 'AI 草稿 · 请审核并修改' : null);
+    node.textContent = text ?? '';
+    node.hidden = !text;
+  }
+
+  private async generateAiDraft(): Promise<void> {
+    const report = this.report;
+    const payload = this.draftPayload;
+    const editable = report
+      && payload
+      && ['draft', 'returned', 'amending'].includes(report.status)
+      && report.author_id === this.context?.user.id;
+    if (!editable || !report || !payload) return;
+    const validation = validatePayload(payload);
+    if (!validation.ok) {
+      this.showError(validation.errors.slice(0, 3).join('；'));
+      return;
+    }
+    // 先保存结构化字段，服务端以保存后的 revision 作为 AI 输入边界。
+    if (!(await this.save())) return;
+    const current = this.report;
+    const draftPayload = this.draftPayload;
+    if (!current || !draftPayload) return;
+    this.aiBusy = true;
+    this.renderAiMeta(this.draftPayload);
+    el<HTMLButtonElement>('rw-ai-generate').disabled = true;
+    try {
+      const draft = await generateReportAiDraft(
+        current.id,
+        current.revision,
+        typeof crypto?.randomUUID === 'function' ? crypto.randomUUID() : `ai-${Date.now()}`,
+      );
+      draftPayload.narrative = {
+        findings: draft.findings,
+        impression: draft.impression,
+        recommendation: draft.recommendation,
+        source: 'llm',
+        ai_run_id: draft.run_id,
+      };
+      this.aiMeta = `AI 草稿 · ${draft.provider} · ${draft.model_version} · 请审核`;
+      this.renderDocument(current);
+      el<HTMLButtonElement>('rw-save').disabled = false;
+      this.showSuccess('AI 已填入报告正文，请直接修改文字并保存。AI 不会自动签发。');
+    } catch (error) {
+      this.showError(errorMessage(error));
+    } finally {
+      this.aiBusy = false;
+      this.renderAiMeta(this.draftPayload);
+      el<HTMLButtonElement>('rw-ai-generate').disabled = false;
+    }
   }
 
   private openTemplates(): void {
@@ -307,15 +475,15 @@ export class ReportWindow {
       for (const [group, list] of byBody) {
         const heading = document.createElement('div');
         heading.className = 'report-template-group';
-        heading.textContent = group;
+        heading.textContent = bodyPartLabel(group);
         body.append(heading);
         for (const template of list) {
           const button = document.createElement('button');
           button.type = 'button';
           button.className = 'report-template-item';
-          button.textContent = template.name;
+          button.textContent = `${template.name}${template.source?.review_status === 'needs_local_radiology_review' ? ' · 待本地审核' : ''}`;
           button.addEventListener('click', () => {
-            this.insertTemplate(template);
+            this.applyTemplate(template);
             this.drawer.hidden = true;
           });
           body.append(button);
@@ -356,20 +524,112 @@ export class ReportWindow {
     this.drawer.hidden = false;
   }
 
-  private insertTemplate(template: ReportTemplate): void {
-    const editor = this.lastEditor === 'impression' ? this.impression : this.findings;
-    if (editor.contentEditable !== 'true') {
+  private applyTemplate(template: ReportTemplate): void {
+    const report = this.report;
+    const editable = report && (report.status === 'draft' || report.status === 'returned' || report.status === 'amending')
+      && report.author_id === this.context?.user.id;
+    if (!editable) {
       this.showError('当前报告不可编辑，需先新建或修订');
       return;
     }
-    const lines: string[] = [];
-    for (const section of template.structure.sections) {
-      lines.push(`【${section.title}】`);
-      for (const field of section.fields) lines.push(`- ${field.label}：`);
-      lines.push('');
-    }
-    document.execCommand('insertText', false, lines.join('\n'));
+    if (this.draftPayload && !window.confirm('切换模板会清空当前结构化字段内容，是否继续？')) return;
+    this.draftPayload = payloadFromTemplate(template);
+    this.renderDocument(report);
     el<HTMLButtonElement>('rw-save').disabled = false;
+    this.showSuccess(`已载入模板「${template.name}」，请完成必填字段并保存。`);
+  }
+
+  private renderStructuredForms(payload: StructuredPayload, editable: boolean): void {
+    const bySection = new Map(payload.structure.sections.map((section) => [section.id, section]));
+    this.renderStructuredSection(this.structuredFindings, bySection.get('findings')?.fields ?? [], payload, editable);
+    this.renderStructuredSection(this.structuredImpression, bySection.get('impression')?.fields ?? [], payload, editable);
+    this.renderStructuredSection(this.structuredRecommendation, bySection.get('recommendation')?.fields ?? [], payload, editable);
+    this.structuredFindings.hidden = false;
+    this.structuredImpression.hidden = false;
+    this.structuredRecommendation.hidden = (bySection.get('recommendation')?.fields.length ?? 0) === 0;
+    this.recommendationBlock.hidden = this.structuredRecommendation.hidden;
+  }
+
+  private renderStructuredSection(
+    container: HTMLElement,
+    fields: TemplateField[],
+    payload: StructuredPayload,
+    editable: boolean,
+  ): void {
+    container.replaceChildren();
+    for (const field of fields) {
+      const label = document.createElement('label');
+      label.className = `rw-structured-field rw-field-${field.kind}`;
+      const caption = document.createElement('span');
+      caption.textContent = `${field.label}${field.required ? ' *' : ''}`;
+      label.append(caption);
+      const key = this.fieldKeyFor(payload, field);
+      const value = payload.values[key];
+      const control = this.createStructuredControl(field, key, value, editable, payload);
+      label.append(control);
+      container.append(label);
+    }
+  }
+
+  private fieldKeyFor(payload: StructuredPayload, field: TemplateField): string {
+    const section = payload.structure.sections.find((candidate) => candidate.fields.some((item) => item.id === field.id));
+    return `${section?.id ?? 'findings'}.${field.id}`;
+  }
+
+  private createStructuredControl(
+    field: TemplateField,
+    key: string,
+    value: unknown,
+    editable: boolean,
+    payload: StructuredPayload,
+  ): HTMLElement {
+    if (field.kind === 'choice') {
+      const wrap = document.createElement('div');
+      wrap.className = 'rw-choice-control';
+      const select = document.createElement('select');
+      select.disabled = !editable;
+      select.dataset.payloadKey = key;
+      const empty = document.createElement('option'); empty.value = ''; empty.textContent = '请选择'; select.append(empty);
+      for (const option of field.options ?? []) {
+        const item = document.createElement('option'); item.value = option.id; item.textContent = option.label; select.append(item);
+      }
+      select.value = (value as ChoiceValue | undefined)?.choice ?? '';
+      const detail = document.createElement('input');
+      detail.type = 'text'; detail.placeholder = '补充部位、大小、数量、程度或与既往比较'; detail.disabled = !editable;
+      detail.dataset.payloadDetail = key;
+      detail.value = (value as ChoiceValue | undefined)?.description ?? '';
+      const sync = (fromUser = false) => {
+        if (!select.value) delete payload.values[key];
+        else payload.values[key] = { choice: select.value, ...(detail.value.trim() ? { description: detail.value.trim() } : {}) } satisfies ChoiceValue;
+        if (fromUser) delete payload.narrative;
+        detail.hidden = !field.options?.find((option) => option.id === select.value)?.expands;
+        el<HTMLButtonElement>('rw-save').disabled = false;
+      };
+      select.addEventListener('change', () => sync(true)); detail.addEventListener('input', () => sync(true)); sync();
+      wrap.append(select, detail); return wrap;
+    }
+    const input = document.createElement(field.kind === 'number' ? 'input' : 'textarea');
+    input.dataset.payloadKey = key;
+    input.disabled = !editable;
+    if (field.kind === 'number') {
+      (input as HTMLInputElement).type = 'number';
+      if (field.min != null) (input as HTMLInputElement).min = String(field.min);
+      if (field.max != null) (input as HTMLInputElement).max = String(field.max);
+      if (field.unit) input.setAttribute('aria-label', `${field.label}（${field.unit}）`);
+      const number = (value as NumberValue | undefined)?.value;
+      (input as HTMLInputElement).value = number == null ? '' : String(number);
+    } else {
+      (input as HTMLTextAreaElement).rows = field.label.length > 12 ? 2 : 1;
+      input.value = typeof value === 'string' ? value : '';
+    }
+    input.addEventListener('input', () => {
+      const raw = input.value.trim();
+      if (!raw) delete payload.values[key];
+      else payload.values[key] = field.kind === 'number' ? { value: Number(raw) } satisfies NumberValue : raw;
+      delete payload.narrative;
+      el<HTMLButtonElement>('rw-save').disabled = false;
+    });
+    return input;
   }
 
   private async create(): Promise<void> {
@@ -378,47 +638,80 @@ export class ReportWindow {
       // 报告按检查一份：覆盖医生有访问权的全部序列（list_study_series 已按授权过滤）
       const series = await listStudySeries(this.context.studyUid);
       const seriesUids = series.map((entry) => entry.series_uid);
-      const report = await createReport(this.context.studyUid, seriesUids, null, false);
+      const defaultTemplate = this.templates[0];
+      const payload = defaultTemplate ? payloadFromTemplate(defaultTemplate) : null;
+      const report = await createReport(this.context.studyUid, seriesUids, payload, false);
       this.report = report;
+      this.draftPayload = report.template_payload ? structuredClone(report.template_payload) : null;
       this.render();
     } catch (error) {
       this.showError(errorMessage(error));
     }
   }
 
-  private collect(): { findings: string; impression: string; isPositive: boolean } {
+  private collect(): { findings: string; impression: string; recommendation: string | null; payload: StructuredPayload | null; isPositive: boolean } {
+    if (this.draftPayload) {
+      const validation = validatePayload(this.draftPayload);
+      if (!validation.ok) {
+        this.showError(validation.errors.slice(0, 3).join('；'));
+        return { findings: '', impression: '', recommendation: null, payload: null, isPositive: this.positive.checked };
+      }
+      const rendered = renderReportText(this.draftPayload);
+      return {
+        findings: rendered.findings,
+        impression: rendered.impression,
+        recommendation: rendered.recommendation || null,
+        payload: this.draftPayload,
+        isPositive: this.positive.checked,
+      };
+    }
     return {
       findings: sanitizeReportHtml(this.findings.innerHTML),
       impression: sanitizeReportHtml(this.impression.innerHTML),
+      recommendation: sanitizeReportHtml(this.recommendation.innerHTML) || null,
+      payload: null,
       isPositive: this.positive.checked,
     };
   }
 
-  private async save(): Promise<void> {
+  private async save(): Promise<boolean> {
     const report = this.report;
-    if (!report || !['draft', 'returned', 'amending'].includes(report.status)) return;
-    const { findings, impression, isPositive } = this.collect();
+    if (!report || !['draft', 'returned', 'amending'].includes(report.status)) return false;
+    const { findings, impression, recommendation, payload, isPositive } = this.collect();
     if (!htmlToText(findings) || !htmlToText(impression)) {
       this.showError('影像所见和意见不能为空');
-      return;
+      return false;
     }
-    const clearing = report.template_payload != null;
+    const clearing = payload == null && report.template_payload != null;
     try {
       const updated = await updateReportDraft(
-        report.id, report.revision, findings, impression, null,
-        clearing ? null : report.template_payload, isPositive, clearing,
+        report.id, report.revision, findings, impression, recommendation,
+        payload, isPositive, clearing,
       );
       this.report = updated;
+      this.draftPayload = updated.template_payload ? structuredClone(updated.template_payload) : null;
+      const aiRunId = payload?.narrative?.source === 'llm' ? payload.narrative.ai_run_id : undefined;
+      if (aiRunId) {
+        try {
+          await applyReportAiDraft(updated.id, aiRunId);
+        } catch (error) {
+          // 草稿已经保存，provenance 标记失败时提示医生但不回滚临床文本。
+          this.showError(`草稿已保存，但 AI 采用记录未写入：${errorMessage(error)}`);
+        }
+      }
       el<HTMLButtonElement>('rw-save').disabled = true;
-      this.showError(`草稿已保存（第 ${updated.revision} 版）`);
+      if (!aiRunId) this.showSuccess(`草稿已保存（第 ${updated.revision} 版）`);
+      return true;
     } catch (error) {
       this.showError(errorMessage(error));
       await this.refresh();
+      return false;
     }
   }
 
   private async submit(): Promise<void> {
-    await this.save();
+    // 提交必须以本次保存成功为前提，不能在校验或网络失败后误提交数据库中的旧草稿。
+    if (!(await this.save())) return;
     const report = this.report;
     if (!report || !['draft', 'returned', 'amending'].includes(report.status)) return;
     if (!window.confirm('确认提交送审？提交后在审核完成前报告为只读。')) return;
@@ -445,6 +738,10 @@ export class ReportWindow {
 
   private async modifyOrApprove(): Promise<void> {
     if (!this.reviewEditing) {
+      if (this.draftPayload) {
+        this.showError('结构化报告需由原作者修改字段；请填写审核意见后退回，避免文本与结构化数据不一致。');
+        return;
+      }
       this.reviewEditing = true;
       if (this.report) this.renderDocument(this.report);
       this.findings.focus();
@@ -489,7 +786,7 @@ export class ReportWindow {
         report.id,
         report.revision,
         modified,
-        collected ? { findings: collected.findings, impression: collected.impression, recommendation: null } : null,
+        collected ? { findings: collected.findings, impression: collected.impression, recommendation: collected.recommendation } : null,
         reviewComment,
       );
       await this.refresh();
@@ -515,6 +812,12 @@ export class ReportWindow {
 
 function contentForEditor(text: string, isStructured: boolean): string {
   return isStructured ? plainToHtml(text) : text;
+}
+
+function editorHtml(text: string): string {
+  return /<\/?(?:p|br|b|strong|i|em|u|ul|ol|li)(?:\s|>)/i.test(text)
+    ? sanitizeReportHtml(text)
+    : plainToHtml(text);
 }
 
 function ageFromBirthDate(birthDate: string | null): string {

@@ -170,7 +170,15 @@ window.addEventListener('DOMContentLoaded', () => {
     if (shell) shell.style.display = 'none';
     const root = document.getElementById('report-window-root');
     if (root) root.hidden = false;
-    void import('./report-window').then(({ ReportWindow }) => new ReportWindow().init());
+    const start = async (): Promise<void> => {
+      if (import.meta.env.DEV && import.meta.env.VITE_PASSWORD_RESET_ACCEPTANCE === '1') {
+        const { installPasswordResetAcceptanceMock } = await import('./password-reset-acceptance');
+        installPasswordResetAcceptanceMock();
+      }
+      const { ReportWindow } = await import('./report-window');
+      await new ReportWindow().init();
+    };
+    void start();
     return;
   }
   if (new URLSearchParams(window.location.search).get('mode') === 'admin') {

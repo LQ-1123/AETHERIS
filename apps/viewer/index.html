@@ -78,6 +78,7 @@
 
     <main id="app-shell">
       <header id="toolbar">
+        <div class="tgroup">
         <div class="brand" aria-label="AETHERIS Medical Imaging Cloud">
           <img class="brand-logo toolbar-logo" src="/aetheris-logo.jpg" alt="" />
           <span class="brand-name">AETHERIS</span>
@@ -96,6 +97,8 @@
           <i data-lucide="folder-open"></i>
           <span>本地打开</span>
         </button>
+        </div>
+        <div class="tgroup">
         <div class="segmented view-mode-control" role="group" aria-label="显示模式">
           <button data-view-mode="2d" data-requires-series type="button" title="二维阅片" aria-label="二维阅片">2D</button>
           <button data-view-mode="mpr" data-requires-series type="button" title="多平面重建" aria-label="多平面重建">MPR</button>
@@ -132,6 +135,8 @@
             <option value="high">高</option>
           </select>
         </div>
+        </div>
+        <div class="tgroup">
         <div class="segmented primary-tool-control" role="group" aria-label="常用阅片工具">
           <button data-tool="window" data-requires-series type="button" title="窗宽窗位" aria-label="窗宽窗位">
             <i data-lucide="sliders-horizontal"></i>
@@ -143,6 +148,8 @@
             <i data-lucide="crosshair"></i>
           </button>
         </div>
+        </div>
+        <div class="tgroup">
         <button id="measurement-menu-button" class="toolbar-menu-trigger" data-toolbar-menu-button data-menu-active-selector="[data-tool].active:not(:disabled)" data-requires-series type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="measurement-menu-panel" title="测量工具">
           <i data-lucide="ruler"></i>
           <span>测量</span>
@@ -170,6 +177,8 @@
           <i data-lucide="contrast"></i>
           <i class="menu-chevron" data-lucide="chevron-down"></i>
         </button>
+        </div>
+        <div class="tgroup">
         <button id="sync-scroll-button" class="icon-button active" data-requires-series type="button" aria-pressed="true" title="翻层联动：多窗格按患者空间位置同步翻层" aria-label="翻层联动">
           <i data-lucide="link"></i>
         </button>
@@ -192,6 +201,8 @@
             <i data-lucide="trash-2"></i>
           </button>
         </div>
+        </div>
+        <div class="tgroup">
         <div class="readouts" aria-live="polite">
           <span id="window-readout">WL -- WW --</span>
           <span id="zoom-readout">100%</span>
@@ -200,6 +211,7 @@
         <button id="more-menu-button" class="toolbar-menu-trigger toolbar-menu-trigger-icon" data-toolbar-menu-button data-menu-align="end" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="more-menu-panel" title="更多功能" aria-label="更多功能">
           <i data-lucide="ellipsis"></i>
         </button>
+        </div>
       </header>
 
       <section id="measurement-menu-panel" class="toolbar-menu-panel" role="menu" aria-label="测量工具" hidden>
@@ -964,6 +976,8 @@
             <button data-admin-tab="transform-tasks" type="button"><i data-lucide="list-checks"></i><span>转换任务</span></button>
             <button data-admin-tab="router-monitor" type="button"><i data-lucide="network"></i><span>Router 监控</span></button>
             <button data-admin-tab="lifecycle" type="button"><i data-lucide="archive-restore"></i><span>生命周期</span></button>
+            <span class="admin-nav-group">临床文书</span>
+            <button data-admin-tab="report-templates" type="button"><i data-lucide="file-pen-line"></i><span>报告模板</span></button>
             <span class="admin-nav-group">账号与权限</span>
             <button data-admin-tab="accounts" type="button"><i data-lucide="users"></i><span>账号管理</span></button>
             <button data-admin-tab="password-resets" type="button"><i data-lucide="key-round"></i><span>密码重置</span></button>
@@ -1096,37 +1110,74 @@
         <button id="rw-create" class="command-button" type="button" hidden>新建报告</button>
         <button id="rw-review-start" class="command-button" type="button" hidden>开始审核</button>
       </div>
-      <section class="rw-editor-block">
-        <div class="rw-editor-head">
-          <strong>影像所见</strong>
-          <div class="report-editor-toolbar" role="toolbar" aria-label="所见格式">
-            <button type="button" data-rich="bold" title="加粗"><i data-lucide="bold"></i></button>
-            <button type="button" data-rich="italic" title="斜体"><i data-lucide="italic"></i></button>
-            <button type="button" data-rich="underline" title="下划线"><i data-lucide="underline"></i></button>
-            <button type="button" data-rich="insertUnorderedList" title="无序列表"><i data-lucide="list"></i></button>
-            <button type="button" data-rich="insertOrderedList" title="有序列表"><i data-lucide="list-ordered"></i></button>
+      <div class="rw-report-layout">
+        <section class="rw-input-pane" aria-label="结构化录入">
+          <header class="rw-pane-heading">
+            <div><strong>结构化录入</strong><span>逐项填写 · 防漏诊</span></div>
+            <button id="rw-template-btn" class="icon-button" type="button" title="报告模板" aria-label="报告模板"><i data-lucide="layers-3"></i></button>
+          </header>
+          <section class="rw-input-block">
+            <div class="rw-input-heading"><strong>影像所见</strong><span>选择征象并补充描述</span></div>
+            <div id="rw-structured-form" class="rw-structured-form" hidden></div>
+          </section>
+          <section class="rw-input-block">
+            <div class="rw-input-heading">
+              <strong>诊断意见</strong><span>总结明确异常或正常选项</span>
+              <label class="report-positive"><input id="rw-positive" type="checkbox"> 阳性</label>
+            </div>
+            <div id="rw-structured-impression" class="rw-structured-form" hidden></div>
+          </section>
+          <section id="rw-recommendation-input" class="rw-input-block" hidden>
+            <div class="rw-input-heading"><strong>建议</strong><span>仅填写有明确依据的建议</span></div>
+            <div id="rw-structured-recommendation" class="rw-structured-form" hidden></div>
+          </section>
+          <p id="rw-structured-empty" class="rw-structured-empty" hidden>当前报告没有结构化模板，请在右侧预览区直接编辑报告内容。</p>
+        </section>
+
+        <section class="rw-preview-pane" aria-label="报告预览">
+          <header class="rw-pane-heading rw-preview-heading">
+            <div><strong>报告预览</strong><span>所见即所得</span></div>
+            <div class="rw-preview-heading-meta">
+              <span id="rw-ai-meta" class="rw-ai-inline-meta" hidden></span>
+              <span class="rw-preview-note">保存前请完成医生审核</span>
+            </div>
+          </header>
+          <section class="rw-preview-block">
+            <div class="rw-editor-head">
+              <strong>影像所见</strong><span class="rw-natural-caption">自然语言草稿</span>
+              <div class="report-editor-toolbar" role="toolbar" aria-label="所见格式">
+                <button type="button" data-rich="bold" title="加粗"><i data-lucide="bold"></i></button>
+                <button type="button" data-rich="italic" title="斜体"><i data-lucide="italic"></i></button>
+                <button type="button" data-rich="underline" title="下划线"><i data-lucide="underline"></i></button>
+                <button type="button" data-rich="insertUnorderedList" title="无序列表"><i data-lucide="list"></i></button>
+                <button type="button" data-rich="insertOrderedList" title="有序列表"><i data-lucide="list-ordered"></i></button>
+              </div>
+            </div>
+            <div id="rw-findings" class="report-editor" contenteditable="true" placeholder="影像所见…"></div>
+          </section>
+          <section class="rw-preview-block">
+            <div class="rw-editor-head">
+              <strong>诊断意见</strong><span class="rw-natural-caption">自然语言草稿</span>
+              <span class="report-qc">质控：无</span>
+            </div>
+            <div id="rw-impression" class="report-editor" contenteditable="true" placeholder="诊断意见…"></div>
+          </section>
+          <section id="rw-recommendation-block" class="rw-preview-block" hidden>
+            <div class="rw-editor-head"><strong>建议</strong><span class="rw-natural-caption">自然语言草稿</span></div>
+            <div id="rw-recommendation" class="report-editor" contenteditable="true" placeholder="检查建议…"></div>
+          </section>
+          <div class="rw-signatures">
+            <span>报告医生 <strong id="rw-author">--</strong></span>
+            <span>审核医生 <strong id="rw-reviewer">--</strong></span>
           </div>
-          <button id="rw-template-btn" class="icon-button" type="button" title="模板" aria-label="模板"><i data-lucide="layers-3"></i></button>
-        </div>
-        <div id="rw-findings" class="report-editor" contenteditable="true" placeholder="影像所见…"></div>
-      </section>
-      <section class="rw-editor-block">
-        <div class="rw-editor-head">
-          <strong>意见</strong>
-          <label class="report-positive"><input id="rw-positive" type="checkbox"> 阳性</label>
-          <span class="report-qc">质控：无</span>
-        </div>
-        <div id="rw-impression" class="report-editor" contenteditable="true" placeholder="诊断意见…"></div>
-      </section>
-      <div class="rw-signatures">
-        <span>报告医生 <strong id="rw-author">--</strong></span>
-        <span>审核医生 <strong id="rw-reviewer">--</strong></span>
+          <label id="rw-review-comment-row" class="rw-review-comment" hidden>
+            <span>审核意见（可选）</span>
+            <textarea id="rw-review-comment" rows="2" maxlength="1024" placeholder="记录审核意见"></textarea>
+          </label>
+        </section>
       </div>
-      <label id="rw-review-comment-row" class="rw-review-comment" hidden>
-        <span>审核意见（可选）</span>
-        <textarea id="rw-review-comment" rows="2" maxlength="1024" placeholder="记录审核意见"></textarea>
-      </label>
       <footer class="rw-actions">
+        <button id="rw-ai-generate" class="command-button" type="button" hidden title="将结构化字段整理为自然语言草稿"><i data-lucide="sparkles"></i><span>AI 整理成报告语言</span></button>
         <button id="rw-save" class="command-button" type="button" title="保存草稿（Ctrl+S）"><i data-lucide="save"></i><span>保存草稿</span></button>
         <button id="rw-submit" class="command-button" type="button" hidden>提交审核</button>
         <button id="rw-approve" class="command-button" type="button" hidden>无需修改，直接签发</button>

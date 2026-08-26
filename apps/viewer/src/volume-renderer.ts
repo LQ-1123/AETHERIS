@@ -33,6 +33,7 @@ export interface VolumeRenderSettings {
   windowWidth: number;
   preset: VolumePreset;
   quality: VolumeQuality;
+  inverted?: boolean;
 }
 
 const QUALITY_STEPS: Record<VolumeQuality, number> = {
@@ -105,6 +106,7 @@ export class VolumeRenderer {
         uWindowWidth: { value: Math.max(1, settings.windowWidth) },
         uPreset: { value: PRESET_INDEX[settings.preset] },
         uSteps: { value: QUALITY_STEPS[settings.quality] },
+        uInverted: { value: settings.inverted ? 1 : 0 },
       },
       vertexShader: VERTEX_SHADER,
       fragmentShader: FRAGMENT_SHADER,
@@ -153,6 +155,10 @@ export class VolumeRenderer {
 
   setPreset(preset: VolumePreset): void {
     this.material.uniforms.uPreset.value = PRESET_INDEX[preset];
+  }
+
+  setInverted(inverted: boolean): void {
+    this.material.uniforms.uInverted.value = inverted ? 1 : 0;
   }
 
   setQuality(quality: VolumeQuality): void {
@@ -211,6 +217,7 @@ const FRAGMENT_SHADER = `
   uniform float uWindowWidth;
   uniform float uPreset;
   uniform float uSteps;
+  uniform float uInverted;
   out vec4 outColor;
 
   vec2 hitBox(vec3 origin, vec3 direction) {
@@ -328,6 +335,7 @@ const FRAGMENT_SHADER = `
       accumulated.a += (1.0 - accumulated.a) * sampleColor.a;
       position += stepVector;
     }
+    if (uInverted > 0.5) accumulated.rgb = vec3(1.0) - accumulated.rgb;
     outColor = accumulated;
   }
 `;

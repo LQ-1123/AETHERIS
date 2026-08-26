@@ -12,7 +12,9 @@ const browser = await chromium.launch({
   headless: true,
   args: ['--enable-webgl', '--ignore-gpu-blocklist', '--use-angle=swiftshader'],
 });
-const page = await browser.newPage({ viewport: { width: 470, height: 800 } });
+const viewportWidth = Number(process.env.VIEWPORT_WIDTH ?? 470);
+const viewportHeight = Number(process.env.VIEWPORT_HEIGHT ?? 800);
+const page = await browser.newPage({ viewport: { width: viewportWidth, height: viewportHeight } });
 const pageErrors = [];
 page.on('pageerror', (error) => pageErrors.push(error.message));
 await page.goto(`${baseUrl}/?mode=report`, { waitUntil: 'networkidle' });
@@ -31,7 +33,8 @@ await page.evaluate(() => {
   set('rw-reviewer', '--');
   set('rw-workitem-text', '已领取任务');
   document.getElementById('rw-workitem').hidden = false;
-  document.getElementById('rw-release').hidden = false;
+  const release = document.getElementById('rw-release');
+  if (release) release.hidden = false;
   document.getElementById('rw-findings').innerHTML = '<p><b>双肺纹理清晰</b>，未见明显实变影。</p><ul><li>肺实质：未见明显异常</li><li>纵隔：未见明显异常</li></ul>';
   document.getElementById('rw-impression').innerHTML = '<p>胸部 CT 未见明显急性异常。</p>';
   document.getElementById('rw-positive').checked = true;

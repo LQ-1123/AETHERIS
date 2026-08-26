@@ -27,6 +27,8 @@ export class Renderer {
   private maskContext: CanvasRenderingContext2D;
   private frameData: Uint8Array | Uint16Array | null = null;
   private frame: FrameMetadata | null = null;
+  private lut: Uint8Array | null = null;
+  private inverted = false;
   private viewport: ViewportSize = { width: 1, height: 1 };
 
   constructor(
@@ -67,34 +69,13 @@ export class Renderer {
     }
     this.frameData = frame.pixel_format === 'gray16' ? new Uint16Array(buffer) : new Uint8Array(buffer);
     this.frame = frame;
-    const imageData = this.prepareSourceCanvas(frame);
-    if (frame.pixel_format === 'rgb8') {
-      const pixels = this.frameData as Uint8Array;
-      for (let index = 0; index < frame.rows * frame.cols; index += 1) {
-        const source = index * 3;
-        const target = index * 4;
-        imageData.data[target] = pixels[source];
-        imageData.data[target + 1] = pixels[source + 1];
-        imageData.data[target + 2] = pixels[source + 2];
-        imageData.data[target + 3] = 255;
-      }
-      this.sourceContext.putImageData(imageData, 0, 0);
-    }
+    this.bakeSource();
   }
 
   applyLut(lut: Uint8Array): void {
     if (!this.frameData || !this.frame || this.frame.pixel_format === 'rgb8') return;
-    const imageData = this.prepareSourceCanvas(this.frame);
-    const output = imageData.data;
-    for (let index = 0; index < this.frameData.length; index += 1) {
-      const gray = lut[this.frameData[index]] ?? 0;
-      const offset = index * 4;
-      output[offset] = gray;
-      output[offset + 1] = gray;
-      output[offset + 2] = gray;
-      output[offset + 3] = 255;
-    }
-    this.sourceContext.putImageData(imageData, 0, 0);
+    this.lut = lut;
+    this.bakeSource();
   }
 
   setGrayFrame(buffer: ArrayBuffer, frame: FrameMetadata): void {
@@ -105,15 +86,7 @@ export class Renderer {
     }
     this.frameData = pixels;
     this.frame = frame;
-    const imageData = this.prepareSourceCanvas(frame);
-    for (let index = 0; index < pixels.length; index += 1) {
-      const offset = index * 4;
-      imageData.data[offset] = pixels[index];
-      imageData.data[offset + 1] = pixels[index];
-      imageData.data[offset + 2] = pixels[index];
-      imageData.data[offset + 3] = 255;
-    }
-    this.sourceContext.putImageData(imageData, 0, 0);
+    this.bakeSource();
   }
 
   /** 将 GPU MPR 渲染结果直接绘制到图像 Canvas（与 Overlay 使用同一套视口变换）。 */
@@ -141,6 +114,7 @@ export class Renderer {
     const frame = state.metadata.frames[state.currentFrame];
     if (!frame || !this.frameData) return;
 
+    this.setInverted(state.inverted);
     this.renderView(state, frame, annotations, draft, selectedId, null, annotationsVisible, masks, crossLines);
   }
 
@@ -160,6 +134,7 @@ export class Renderer {
     this.overlayContext.setTransform(ratio, 0, 0, ratio, 0, 0);
     this.overlayContext.clearRect(0, 0, this.viewport.width, this.viewport.height);
     if (!this.frameData) return;
+    this.setInverted(view.inverted);
     this.renderView(view, frame, annotations, draft, selectedId, crosshair, annotationsVisible, masks, []);
   }
 
@@ -179,6 +154,46 @@ export class Renderer {
     this.renderOverlay(view, frame, annotations, draft, selectedId, crosshair, annotationsVisible, masks);
   }
 
+  setInverted(inverted: boolean): void {
+    if (this.inverted === inverted) return;
+    this.inverted = inverted;
+    if (this.frameData) this.bakeSource();
+  }
+
+  /** 把当前帧按窗宽窗位(或原始灰度)与反色标志烘焙进 sourceCanvas。 */
+  private bakeSource(): void {
+    if (!this.frameData || !this.frame) return;
+    const frame = this.frame;
+    const imageData = this.prepareSourceCanvas(frame);
+    const output = imageData.data;
+    const inverted = this.inverted;
+    if (frame.pixel_format === 'rgb8') {
+      const pixels = this.frameData as Uint8Array;
+      for (let index = 0; index < frame.rows * frame.cols; index += 1) {
+        const source = index * 3;
+        const target = index * 4;
+        output[target] = inverted ? 255 - pixels[source] : pixels[source];
+        output[target + 1] = inverted ? 255 - pixels[source + 1] : pixels[source + 1];
+        output[target + 2] = inverted ? 255 - pixels[source + 2] : pixels[source + 2];
+        output[target + 3] = 255;
+      }
+    } else {
+      for (let index = 0; index < this.frameData.length; index += 1) {
+        const raw = this.frameData[index];
+        const gray = this.lut
+          ? this.lut[raw] ?? 0
+          : (raw > 255 ? Math.min(255, raw >> 8) : raw);
+        const value = inverted ? 255 - gray : gray;
+        const target = index * 4;
+        output[target] = value;
+        output[target + 1] = value;
+        output[target + 2] = value;
+        output[target + 3] = 255;
+      }
+    }
+    this.sourceContext.putImageData(imageData, 0, 0);
+  }
+
   private renderView(
     view: ViewTransform,
     frame: FrameMetadata,
@@ -189,13 +204,10 @@ export class Renderer {
     annotationsVisible: boolean,
     masks: MaskLayer[],
     crossLines: CrossReferenceLine[] = [],
-  ): void {
-
-    const image = imageGeometry(frame);
+  ): void {    const image = imageGeometry(frame);
     const transform = renderTransform(this.viewport, image, view);
     this.imageContext.save();
     this.imageContext.imageSmoothingEnabled = false;
-    this.imageContext.filter = view.inverted ? 'invert(1)' : 'none';
     this.imageContext.translate(transform.centerX, transform.centerY);
     this.imageContext.scale(transform.scale, transform.scale);
     this.imageContext.rotate(view.rotation * Math.PI / 180);

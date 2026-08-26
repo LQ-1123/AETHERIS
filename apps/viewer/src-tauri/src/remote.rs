@@ -58,6 +58,30 @@ pub struct ReportTemplate {
     pub version: i32,
     pub structure: serde_json::Value,
     pub builtin: bool,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub active_version: i32,
+    #[serde(default)]
+    pub revision: i32,
+    #[serde(default)]
+    pub source: serde_json::Value,
+    #[serde(default)]
+    pub draft_exists: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportTemplateVersion {
+    pub id: String,
+    pub template_id: String,
+    pub version: i32,
+    pub name: String,
+    pub modality: String,
+    pub body_part: Option<String>,
+    pub structure: serde_json::Value,
+    pub source: serde_json::Value,
+    pub created_by: Option<i64>,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +108,17 @@ pub struct DiagnosticReport {
     pub can_review: bool,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportAiDraft {
+    pub run_id: String,
+    pub provider: String,
+    pub model_version: String,
+    pub prompt_version: String,
+    pub findings: String,
+    pub impression: String,
+    pub recommendation: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -253,6 +288,27 @@ pub struct AdminUser {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstitutionSettings {
     pub review_required: bool,
+    pub llm: InstitutionLlmSettings,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstitutionLlmSettings {
+    pub enabled: bool,
+    pub provider: String,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub api_key_configured: bool,
+    pub api_key_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstitutionLlmUpdate {
+    pub enabled: bool,
+    pub provider: String,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub api_key: Option<String>,
+    pub clear_api_key: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -526,6 +582,78 @@ impl RemoteState {
         self.get_json(url).await
     }
 
+    pub async fn list_admin_report_templates(
+        &self,
+        modality: Option<&str>,
+    ) -> Result<Vec<ReportTemplate>, RemoteError> {
+        let mut url = self.session_url("api/v1/report-templates/manage").await?;
+        if let Some(modality) = modality {
+            url.query_pairs_mut().append_pair("modality", modality);
+        }
+        self.get_json(url).await
+    }
+
+    pub async fn save_admin_report_template(
+        &self,
+        template_id: &str,
+        name: &str,
+        body_part: Option<&str>,
+        structure: &serde_json::Value,
+        source: &serde_json::Value,
+    ) -> Result<ReportTemplate, RemoteError> {
+        let url = self
+            .session_url(&format!("api/v1/report-templates/manage/{template_id}"))
+            .await?;
+        self.authorized_json(
+            Method::PUT,
+            url,
+            Some(serde_json::json!({
+                "name": name,
+                "body_part": body_part,
+                "structure": structure,
+                "source": source,
+            })),
+        )
+        .await
+    }
+
+    pub async fn publish_admin_report_template(
+        &self,
+        template_id: &str,
+    ) -> Result<ReportTemplate, RemoteError> {
+        let url = self
+            .session_url(&format!(
+                "api/v1/report-templates/manage/{template_id}/publish"
+            ))
+            .await?;
+        self.authorized_json(Method::POST, url, None).await
+    }
+
+    pub async fn archive_admin_report_template(
+        &self,
+        template_id: &str,
+    ) -> Result<(), RemoteError> {
+        let url = self
+            .session_url(&format!(
+                "api/v1/report-templates/manage/{template_id}/archive"
+            ))
+            .await?;
+        self.authorized_request(Method::POST, url, None).await?;
+        Ok(())
+    }
+
+    pub async fn list_admin_report_template_versions(
+        &self,
+        template_id: &str,
+    ) -> Result<Vec<ReportTemplateVersion>, RemoteError> {
+        let url = self
+            .session_url(&format!(
+                "api/v1/report-templates/manage/{template_id}/versions"
+            ))
+            .await?;
+        self.get_json(url).await
+    }
+
     pub async fn list_reports(
         &self,
         study_uid: &str,
@@ -545,8 +673,10 @@ impl RemoteState {
         if let Some(status) = status.filter(|value| !value.is_empty()) {
             url.query_pairs_mut().append_pair("status", status);
         }
-        url.query_pairs_mut().append_pair("limit", &limit.to_string());
-        url.query_pairs_mut().append_pair("offset", &offset.to_string());
+        url.query_pairs_mut()
+            .append_pair("limit", &limit.to_string());
+        url.query_pairs_mut()
+            .append_pair("offset", &offset.to_string());
         self.get_json(url).await
     }
 
@@ -558,7 +688,9 @@ impl RemoteState {
         error_type: Option<&str>,
         comment: Option<&str>,
     ) -> Result<StudyQcQueueRow, RemoteError> {
-        let url = self.session_url(&format!("api/v1/studies/{study_uid}/qc")).await?;
+        let url = self
+            .session_url(&format!("api/v1/studies/{study_uid}/qc"))
+            .await?;
         self.authorized_json(
             Method::PUT,
             url,
@@ -621,6 +753,40 @@ impl RemoteState {
             })),
         )
         .await
+    }
+
+    pub async fn generate_report_ai_draft(
+        &self,
+        report_id: &str,
+        revision: i32,
+        idempotency_key: &str,
+    ) -> Result<ReportAiDraft, RemoteError> {
+        let url = self
+            .session_url(&format!("api/v1/reports/{report_id}/ai-draft"))
+            .await?;
+        self.authorized_json(
+            Method::POST,
+            url,
+            Some(serde_json::json!({
+                "revision": revision,
+                "idempotency_key": idempotency_key,
+            })),
+        )
+        .await
+    }
+
+    pub async fn apply_report_ai_draft(
+        &self,
+        report_id: &str,
+        run_id: &str,
+    ) -> Result<(), RemoteError> {
+        let url = self
+            .session_url(&format!(
+                "api/v1/reports/{report_id}/ai-runs/{run_id}/apply"
+            ))
+            .await?;
+        self.authorized_request(Method::POST, url, None).await?;
+        Ok(())
     }
 
     pub async fn sign_report(&self, report_id: &str, revision: i32) -> Result<(), RemoteError> {
@@ -1113,12 +1279,13 @@ impl RemoteState {
     pub async fn update_institution_settings(
         &self,
         review_required: bool,
+        llm: Option<&InstitutionLlmUpdate>,
     ) -> Result<InstitutionSettings, RemoteError> {
         let url = self.session_url("api/v1/institution/settings").await?;
         self.authorized_json(
             Method::PATCH,
             url,
-            Some(serde_json::json!({ "review_required": review_required })),
+            Some(serde_json::json!({ "review_required": review_required, "llm": llm })),
         )
         .await
     }
@@ -1761,7 +1928,9 @@ impl RemoteState {
     }
 
     pub async fn retrieval_get(&self, path: &str) -> Result<serde_json::Value, RemoteError> {
-        let url = self.session_url(&format!("api/v1/retrieval/{path}")).await?;
+        let url = self
+            .session_url(&format!("api/v1/retrieval/{path}"))
+            .await?;
         self.get_json(url).await
     }
 
@@ -1771,7 +1940,9 @@ impl RemoteState {
         path: &str,
         body: Option<serde_json::Value>,
     ) -> Result<serde_json::Value, RemoteError> {
-        let url = self.session_url(&format!("api/v1/retrieval/{path}")).await?;
+        let url = self
+            .session_url(&format!("api/v1/retrieval/{path}"))
+            .await?;
         self.authorized_json(method, url, body).await
     }
 
