@@ -1048,6 +1048,231 @@ pub struct DiagnosticReport {
     pub updated_at: DateTime<Utc>,
 }
 
+/// 一次 LLM 起草调用的不可变追踪摘要。候选正文受报告访问权限保护，
+/// 不把原始 prompt 或 provider 响应写入普通日志。
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct ReportAiRun {
+    pub id: Uuid,
+    pub report_id: Uuid,
+    pub requested_by: i64,
+    pub template_id: Uuid,
+    pub template_version: i32,
+    pub idempotency_key: String,
+    pub provider: String,
+    pub model_version: String,
+    pub prompt_version: String,
+    pub input_schema_hash: String,
+    pub input_content_hash: String,
+    pub output_content_hash: Option<String>,
+    pub output_payload: Option<Value>,
+    pub status: String,
+    pub error_code: Option<String>,
+    pub latency_ms: Option<i32>,
+    pub applied_by: Option<i64>,
+    pub applied_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReportAiContext {
+    pub report_id: Uuid,
+    pub study_uid: String,
+    pub revision: i32,
+    pub author_id: i64,
+    pub template_id: Uuid,
+    pub template_version: i32,
+    pub template_payload: Value,
+}
+
+/// 锁定作者当前草稿并创建一次 running AI 记录。
+/// 同一幂等键若已经成功，直接返回历史结果，避免重复向 provider 发送临床文本。
+pub async fn prepare_report_ai_run(
+    pool: &PgPool,
+    institution_id: i64,
+    report_id: Uuid,
+    author_id: i64,
+    revision: i32,
+    idempotency_key: &str,
+    provider: &str,
+    model_version: &str,
+    prompt_version: &str,
+    input_schema_hash: &str,
+    input_content_hash: &str,
+) -> Result<(ReportAiContext, ReportAiRun), DbError> {
+    if idempotency_key.trim().is_empty() || idempotency_key.chars().count() > 128 {
+        return Err(DbError::Invalid("AI 幂等键无效".to_owned()));
+    }
+    let mut tx = pool.begin().await?;
+    let row = sqlx::query(
+        r#"SELECT r.id,r.revision,r.author_fk,r.status,st.study_instance_uid,
+                  r.template_payload
+           FROM diagnostic_reports r
+           JOIN studies st ON st.id=r.study_fk AND st.institution_id=r.institution_id
+           WHERE r.id=$1 AND r.institution_id=$2 AND r.author_fk=$3
+           FOR UPDATE OF r"#,
+    )
+    .bind(report_id)
+    .bind(institution_id)
+    .bind(author_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(DbError::NotFound)?;
+    let current_revision: i32 = row.try_get("revision")?;
+    let status: String = row.try_get("status")?;
+    if current_revision != revision || !matches!(status.as_str(), "draft" | "returned" | "amending")
+    {
+        return Err(DbError::Conflict(
+            "报告版本已变化或当前不可生成 AI 草稿".to_owned(),
+        ));
+    }
+    let template_payload: Value = row
+        .try_get::<Option<Value>, _>("template_payload")?
+        .ok_or_else(|| DbError::Invalid("AI 起草要求先选择结构化模板".to_owned()))?;
+    let template_id = template_payload
+        .get("template_id")
+        .and_then(Value::as_str)
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .ok_or_else(|| DbError::Invalid("结构化报告缺少有效模板 ID".to_owned()))?;
+    let template_version = template_payload
+        .get("template_version")
+        .and_then(Value::as_i64)
+        .filter(|value| *value > 0 && *value <= i32::MAX as i64)
+        .map(|value| value as i32)
+        .ok_or_else(|| DbError::Invalid("结构化报告缺少有效模板版本".to_owned()))?;
+
+    let existing: Option<ReportAiRun> = sqlx::query_as(
+        r#"SELECT id,report_fk report_id,requested_by,template_id,template_version,
+                  idempotency_key,provider,model_version,prompt_version,
+                  input_schema_hash,input_content_hash,output_content_hash,
+                  output_payload,status,error_code,latency_ms,applied_by,applied_at,
+                  created_at,completed_at
+           FROM report_ai_runs
+           WHERE institution_id=$1 AND report_fk=$2 AND idempotency_key=$3"#,
+    )
+    .bind(institution_id)
+    .bind(report_id)
+    .bind(idempotency_key)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(run) = existing {
+        if run.status == "succeeded" {
+            tx.commit().await?;
+            let context = ReportAiContext {
+                report_id,
+                study_uid: row.try_get("study_instance_uid")?,
+                revision,
+                author_id,
+                template_id,
+                template_version,
+                template_payload,
+            };
+            return Ok((context, run));
+        }
+        return Err(DbError::Conflict("该 AI 幂等键已有进行中的调用".to_owned()));
+    }
+
+    let run: ReportAiRun = sqlx::query_as(
+        r#"INSERT INTO report_ai_runs(
+             institution_id,report_fk,requested_by,template_id,template_version,
+             idempotency_key,provider,model_version,prompt_version,
+             input_schema_hash,input_content_hash,status)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'running')
+           RETURNING id,report_fk report_id,requested_by,template_id,template_version,
+                     idempotency_key,provider,model_version,prompt_version,
+                     input_schema_hash,input_content_hash,output_content_hash,
+                     output_payload,status,error_code,latency_ms,applied_by,applied_at,
+                     created_at,completed_at"#,
+    )
+    .bind(institution_id)
+    .bind(report_id)
+    .bind(author_id)
+    .bind(template_id)
+    .bind(template_version)
+    .bind(idempotency_key)
+    .bind(provider)
+    .bind(model_version)
+    .bind(prompt_version)
+    .bind(input_schema_hash)
+    .bind(input_content_hash)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|error| match error {
+        sqlx::Error::Database(db) if db.is_unique_violation() => {
+            DbError::Conflict("该 AI 幂等键已有进行中的调用".to_owned())
+        }
+        other => DbError::from(other),
+    })?;
+    let context = ReportAiContext {
+        report_id,
+        study_uid: row.try_get("study_instance_uid")?,
+        revision,
+        author_id,
+        template_id,
+        template_version,
+        template_payload,
+    };
+    tx.commit().await?;
+    Ok((context, run))
+}
+
+pub async fn complete_report_ai_run(
+    pool: &PgPool,
+    institution_id: i64,
+    run_id: Uuid,
+    output_payload: Option<&Value>,
+    output_content_hash: Option<&str>,
+    status: &str,
+    error_code: Option<&str>,
+    latency_ms: i32,
+) -> Result<(), DbError> {
+    if !matches!(status, "succeeded" | "failed" | "cancelled") {
+        return Err(DbError::Invalid("AI 运行状态无效".to_owned()));
+    }
+    sqlx::query(
+        r#"UPDATE report_ai_runs
+           SET status=$3,output_payload=$4,output_content_hash=$5,error_code=$6,
+               latency_ms=$7,completed_at=now()
+           WHERE id=$1 AND institution_id=$2 AND status='running'"#,
+    )
+    .bind(run_id)
+    .bind(institution_id)
+    .bind(status)
+    .bind(output_payload)
+    .bind(output_content_hash)
+    .bind(error_code)
+    .bind(latency_ms)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn mark_report_ai_applied(
+    pool: &PgPool,
+    institution_id: i64,
+    report_id: Uuid,
+    run_id: Uuid,
+    user_id: i64,
+) -> Result<(), DbError> {
+    let updated = sqlx::query(
+        r#"UPDATE report_ai_runs
+           SET applied_by=$5,applied_at=now()
+           WHERE id=$1 AND institution_id=$2 AND report_fk=$3
+             AND requested_by=$4 AND status='succeeded'"#,
+    )
+    .bind(run_id)
+    .bind(institution_id)
+    .bind(report_id)
+    .bind(user_id)
+    .bind(user_id)
+    .execute(pool)
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Err(DbError::Conflict("AI 候选不存在或已失效".to_owned()));
+    }
+    Ok(())
+}
+
 pub async fn create_report(
     pool: &PgPool,
     institution_id: i64,
@@ -1233,6 +1458,25 @@ pub struct ReportTemplate {
     pub version: i32,
     pub structure: Value,
     pub builtin: bool,
+    pub status: String,
+    pub active_version: i32,
+    pub revision: i32,
+    pub source: Value,
+    pub draft_exists: bool,
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct ReportTemplateVersion {
+    pub id: Uuid,
+    pub template_id: Uuid,
+    pub version: i32,
+    pub name: String,
+    pub modality: String,
+    pub body_part: Option<String>,
+    pub structure: Value,
+    pub source: Value,
+    pub created_by: Option<i64>,
+    pub created_at: DateTime<Utc>,
 }
 
 /// 列出机构内的报告模板；`modality` 为 None 时返回全部。
@@ -1243,15 +1487,219 @@ pub async fn list_report_templates(
     modality: Option<&str>,
 ) -> Result<Vec<ReportTemplate>, DbError> {
     Ok(sqlx::query_as(
-        r#"SELECT id,name,modality,body_part,version,structure,builtin
-           FROM report_templates
-           WHERE institution_id=$1 AND ($2::text IS NULL OR modality=$2)
-           ORDER BY modality,name"#,
+        r#"SELECT t.id,t.name,t.modality,t.body_part,t.version,t.structure,t.builtin,
+                  t.status,t.active_version,t.revision,t.source,
+                  false AS draft_exists
+           FROM report_templates t
+           WHERE t.institution_id=$1 AND t.status='active'
+             AND ($2::text IS NULL OR t.modality=$2)
+           ORDER BY t.modality,t.name"#,
     )
     .bind(institution_id)
     .bind(modality)
     .fetch_all(pool)
     .await?)
+}
+
+/// 管理员工作台使用的模板清单，包含生命周期和来源信息。
+pub async fn list_report_templates_admin(
+    pool: &PgPool,
+    institution_id: i64,
+    actor_id: i64,
+    modality: Option<&str>,
+) -> Result<Vec<ReportTemplate>, DbError> {
+    Ok(sqlx::query_as(
+        r#"SELECT t.id,COALESCE(d.name,t.name) AS name,
+                  COALESCE(d.modality,t.modality) AS modality,
+                  COALESCE(d.body_part,t.body_part) AS body_part,
+                  t.version,COALESCE(d.structure,t.structure) AS structure,t.builtin,
+                  t.status,t.active_version,t.revision,COALESCE(d.source,t.source) AS source,
+                  (d.id IS NOT NULL) AS draft_exists
+           FROM report_templates t
+           LEFT JOIN report_template_drafts d
+             ON d.template_fk=t.id AND d.created_by=$2
+           WHERE t.institution_id=$1 AND ($3::text IS NULL OR t.modality=$3)
+           ORDER BY t.status,t.modality,t.name"#,
+    )
+    .bind(institution_id)
+    .bind(actor_id)
+    .bind(modality)
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn list_report_template_versions(
+    pool: &PgPool,
+    institution_id: i64,
+    template_id: Uuid,
+) -> Result<Vec<ReportTemplateVersion>, DbError> {
+    Ok(sqlx::query_as(
+        r#"SELECT v.id,v.template_fk AS template_id,v.version,v.name,v.modality,v.body_part,
+                  v.structure,v.source,v.created_by,v.created_at
+           FROM report_template_versions v
+           JOIN report_templates t ON t.id=v.template_fk
+           WHERE t.id=$1 AND t.institution_id=$2
+           ORDER BY v.version DESC"#,
+    )
+    .bind(template_id)
+    .bind(institution_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn save_report_template_draft(
+    pool: &PgPool,
+    institution_id: i64,
+    template_id: Uuid,
+    actor_id: i64,
+    name: &str,
+    body_part: Option<&str>,
+    structure: &Value,
+    source: &Value,
+) -> Result<ReportTemplate, DbError> {
+    let mut tx = pool.begin().await?;
+    let template = sqlx::query_as::<_, ReportTemplate>(
+        r#"SELECT t.id,t.name,t.modality,t.body_part,t.version,t.structure,t.builtin,
+                  t.status,t.active_version,t.revision,t.source,
+                  false AS draft_exists
+           FROM report_templates t
+           WHERE t.id=$1 AND t.institution_id=$2
+           FOR UPDATE"#,
+    )
+    .bind(template_id)
+    .bind(institution_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(DbError::NotFound)?;
+    if template.status == "archived" {
+        return Err(DbError::Conflict("归档模板不能编辑".into()));
+    }
+    sqlx::query(
+        r#"INSERT INTO report_template_drafts
+             (template_fk,base_version,name,modality,body_part,structure,source,created_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+           ON CONFLICT (template_fk,created_by) DO UPDATE SET
+             base_version=EXCLUDED.base_version,name=EXCLUDED.name,modality=EXCLUDED.modality,
+             body_part=EXCLUDED.body_part,structure=EXCLUDED.structure,source=EXCLUDED.source,
+             updated_at=now()"#,
+    )
+    .bind(template_id)
+    .bind(template.active_version)
+    .bind(name)
+    .bind(&template.modality)
+    .bind(body_part)
+    .bind(structure)
+    .bind(source)
+    .bind(actor_id)
+    .execute(&mut *tx)
+    .await?;
+    let result = sqlx::query_as::<_, ReportTemplate>(
+        r#"SELECT t.id,t.name,t.modality,t.body_part,t.version,t.structure,t.builtin,
+                  t.status,t.active_version,t.revision,t.source,
+                  true AS draft_exists
+           FROM report_templates t WHERE t.id=$1"#,
+    )
+    .bind(template_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(result)
+}
+
+pub async fn publish_report_template(
+    pool: &PgPool,
+    institution_id: i64,
+    template_id: Uuid,
+    actor_id: i64,
+) -> Result<ReportTemplate, DbError> {
+    let mut tx = pool.begin().await?;
+    let draft = sqlx::query_as::<_, (Uuid, i32, String, String, Option<String>, Value, Value, i32)>(
+        r#"SELECT d.id,d.base_version,d.name,d.modality,d.body_part,d.structure,d.source,t.active_version
+           FROM report_template_drafts d JOIN report_templates t ON t.id=d.template_fk
+           WHERE d.template_fk=$1 AND t.institution_id=$2 AND d.created_by=$3
+             AND t.status <> 'archived'
+           FOR UPDATE OF d"#,
+    )
+    .bind(template_id)
+    .bind(institution_id)
+    .bind(actor_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(DbError::NotFound)?;
+    if draft.1 != draft.7 {
+        return Err(DbError::Conflict(
+            "草稿基于旧模板版本，请重新加载并保存后再发布".into(),
+        ));
+    }
+    let next_version: i32 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(version),0)+1 FROM report_template_versions WHERE template_fk=$1",
+    )
+    .bind(template_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        r#"INSERT INTO report_template_versions
+             (template_fk,version,name,modality,body_part,structure,source,created_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)"#,
+    )
+    .bind(template_id)
+    .bind(next_version)
+    .bind(&draft.2)
+    .bind(&draft.3)
+    .bind(&draft.4)
+    .bind(&draft.5)
+    .bind(&draft.6)
+    .bind(actor_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        r#"UPDATE report_templates SET name=$2,modality=$3,body_part=$4,structure=$5,
+                  source=$6,version=$7,active_version=$7,status='active',revision=revision+1
+           WHERE id=$1 AND institution_id=$8"#,
+    )
+    .bind(template_id)
+    .bind(&draft.2)
+    .bind(&draft.3)
+    .bind(&draft.4)
+    .bind(&draft.5)
+    .bind(&draft.6)
+    .bind(next_version)
+    .bind(institution_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM report_template_drafts WHERE id=$1")
+        .bind(draft.0)
+        .execute(&mut *tx)
+        .await?;
+    let result = sqlx::query_as::<_, ReportTemplate>(
+        r#"SELECT t.id,t.name,t.modality,t.body_part,t.version,t.structure,t.builtin,
+                  t.status,t.active_version,t.revision,t.source,false AS draft_exists
+           FROM report_templates t WHERE t.id=$1 AND t.institution_id=$2"#,
+    )
+    .bind(template_id)
+    .bind(institution_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(result)
+}
+
+pub async fn archive_report_template(
+    pool: &PgPool,
+    institution_id: i64,
+    template_id: Uuid,
+) -> Result<(), DbError> {
+    let result = sqlx::query(
+        "UPDATE report_templates SET status='archived',revision=revision+1 WHERE id=$1 AND institution_id=$2",
+    )
+    .bind(template_id)
+    .bind(institution_id)
+    .execute(pool)
+    .await?;
+    if result.rows_affected() == 0 {
+        return Err(DbError::NotFound);
+    }
+    Ok(())
 }
 
 pub async fn list_report_versions(

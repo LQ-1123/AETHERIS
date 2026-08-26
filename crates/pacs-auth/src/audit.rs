@@ -55,9 +55,13 @@ pub enum Action {
     ExamRequestUpdated,
     ExamRequestBound,
     ReportDrafted,
+    ReportAiGenerated,
     ReportReturned,
     ReportSigned,
     ReportAmendmentStarted,
+    ReportTemplateDrafted,
+    ReportTemplatePublished,
+    ReportTemplateArchived,
     StudyQcChanged,
 }
 
@@ -97,9 +101,13 @@ impl Action {
             Self::ExamRequestUpdated => "exam_request_updated",
             Self::ExamRequestBound => "exam_request_bound",
             Self::ReportDrafted => "report_drafted",
+            Self::ReportAiGenerated => "report_ai_generated",
             Self::ReportReturned => "report_returned",
             Self::ReportSigned => "report_signed",
             Self::ReportAmendmentStarted => "report_amendment_started",
+            Self::ReportTemplateDrafted => "report_template_drafted",
+            Self::ReportTemplatePublished => "report_template_published",
+            Self::ReportTemplateArchived => "report_template_archived",
             Self::StudyQcChanged => "study_qc_changed",
         }
     }
@@ -265,9 +273,13 @@ mod tests {
             Action::SegmentationMaskUpdated,
             Action::InstitutionSettingsChanged,
             Action::ReportDrafted,
+            Action::ReportAiGenerated,
             Action::ReportReturned,
             Action::ReportSigned,
             Action::ReportAmendmentStarted,
+            Action::ReportTemplateDrafted,
+            Action::ReportTemplatePublished,
+            Action::ReportTemplateArchived,
             Action::StudyQcChanged,
         ];
         let unique: std::collections::HashSet<_> = actions.iter().map(|a| a.as_str()).collect();

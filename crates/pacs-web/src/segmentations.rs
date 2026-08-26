@@ -194,7 +194,7 @@ async fn create_project(
     Json(request): Json<CreateProjectRequest>,
 ) -> Result<(StatusCode, Json<CreatedProject>), SegmentationError> {
     validate_series(&path.study_uid, &path.series_uid)?;
-    authorize_diagnosis(&state, &identity, &path.study_uid).await?;
+    authorize(&state, &identity, &path.series_uid).await?;
     let name = request.name.trim();
     let label = request.segment_label.trim();
     let description = request
@@ -278,7 +278,7 @@ async fn delete_project(
     Path(path): Path<ProjectPath>,
 ) -> Result<StatusCode, SegmentationError> {
     validate_series(&path.study_uid, &path.series_uid)?;
-    authorize_diagnosis(&state, &identity, &path.study_uid).await?;
+    authorize(&state, &identity, &path.series_uid).await?;
     let deleted = pacs_db::delete_segmentation_project(
         &state.pool,
         identity.institution_id,
@@ -346,7 +346,7 @@ async fn update_segment(
     Json(request): Json<UpdateSegmentRequest>,
 ) -> Result<Json<pacs_db::SegmentationSegment>, SegmentationError> {
     validate_series(&path.study_uid, &path.series_uid)?;
-    authorize_diagnosis(&state, &identity, &path.study_uid).await?;
+    authorize(&state, &identity, &path.series_uid).await?;
     let tags = normalize_tags(request.tags)?;
     let segment = pacs_db::update_segmentation_segment_tags(
         &state.pool,
@@ -430,7 +430,7 @@ async fn upsert_mask(
     Json(request): Json<UpsertMaskRequest>,
 ) -> Result<Json<MaskResponse>, SegmentationError> {
     validate_series(&path.study_uid, &path.series_uid)?;
-    authorize_diagnosis(&state, &identity, &path.study_uid).await?;
+    authorize(&state, &identity, &path.series_uid).await?;
     validate_mask_target(
         &request.sop_instance_uid,
         request.frame_number,
@@ -509,7 +509,7 @@ async fn upsert_masks_batch(
     Json(request): Json<UpsertMasksRequest>,
 ) -> Result<Json<Vec<MaskResponse>>, SegmentationError> {
     validate_series(&path.study_uid, &path.series_uid)?;
-    authorize_diagnosis(&state, &identity, &path.study_uid).await?;
+    authorize(&state, &identity, &path.series_uid).await?;
     if request.updates.is_empty() || request.updates.len() > 2048 {
         return Err(SegmentationError::BadRequest(
             "一次 Mask 批量更新必须包含 1–2048 个来源层".to_owned(),
@@ -669,30 +669,6 @@ async fn authorize(
         identity.user_id,
         identity.role == pacs_auth::Role::Admin,
         series_uid,
-    )
-    .await
-    .map_err(SegmentationError::db)?;
-    if allowed {
-        Ok(())
-    } else {
-        Err(SegmentationError::NotFound)
-    }
-}
-
-async fn authorize_diagnosis(
-    state: &WebState,
-    identity: &Identity,
-    study_uid: &str,
-) -> Result<(), SegmentationError> {
-    if identity.role != pacs_auth::Role::Radiologist {
-        return Err(SegmentationError::NotFound);
-    }
-    let allowed = pacs_db::can_diagnose_study(
-        &state.pool,
-        identity.institution_id,
-        identity.user_id,
-        identity.role == pacs_auth::Role::Admin,
-        study_uid,
     )
     .await
     .map_err(SegmentationError::db)?;

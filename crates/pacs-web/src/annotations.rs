@@ -96,7 +96,7 @@ async fn create(
     Json(request): Json<CreateAnnotation>,
 ) -> Result<(StatusCode, Json<pacs_db::AnnotationRecord>), AnnotationError> {
     validate_path(&path.study_uid, &path.series_uid)?;
-    authorize_diagnosis(&state, &identity, &path.study_uid).await?;
+    authorize(&state, &identity, &path.series_uid).await?;
     validate_annotation(
         request.schema_version,
         &request.kind,
@@ -136,7 +136,7 @@ async fn update(
     Json(request): Json<UpdateAnnotation>,
 ) -> Result<Json<pacs_db::AnnotationRecord>, AnnotationError> {
     validate_path(&path.study_uid, &path.series_uid)?;
-    authorize_diagnosis(&state, &identity, &path.study_uid).await?;
+    authorize(&state, &identity, &path.series_uid).await?;
     if request.expected_revision <= 0 || !request.geometry.is_object() {
         return Err(AnnotationError::BadRequest(
             "expected_revision 必须为正数且 geometry 必须是对象".to_owned(),
@@ -187,30 +187,6 @@ async fn authorize(
         identity.user_id,
         identity.role == pacs_auth::Role::Admin,
         series_uid,
-    )
-    .await
-    .map_err(AnnotationError::db)?;
-    if allowed {
-        Ok(())
-    } else {
-        Err(AnnotationError::NotFound)
-    }
-}
-
-async fn authorize_diagnosis(
-    state: &WebState,
-    identity: &Identity,
-    study_uid: &str,
-) -> Result<(), AnnotationError> {
-    if identity.role != pacs_auth::Role::Radiologist {
-        return Err(AnnotationError::NotFound);
-    }
-    let allowed = pacs_db::can_diagnose_study(
-        &state.pool,
-        identity.institution_id,
-        identity.user_id,
-        identity.role == pacs_auth::Role::Admin,
-        study_uid,
     )
     .await
     .map_err(AnnotationError::db)?;

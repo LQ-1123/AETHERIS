@@ -53,7 +53,7 @@ async fn drop_isolated_database(pool: PgPool, base: PgConnectOptions, database: 
 }
 
 #[tokio::test]
-async fn migrations_apply_to_empty_database_through_0037() {
+async fn migrations_apply_to_empty_database() {
     let Some((pool, base, database)) = isolated_database("pacs_empty_migration").await else {
         return;
     };
@@ -67,7 +67,9 @@ async fn migrations_apply_to_empty_database_through_0037() {
             .fetch_one(&pool)
             .await
             .expect("应能读取 SQLx 迁移版本");
-    assert_eq!(latest, 37);
+    // Keep this explicit so adding a migration requires updating the migration
+    // acceptance test instead of silently validating only an older baseline.
+    assert_eq!(latest, 44);
     let device_fk_exists: bool = sqlx::query_scalar(
         "SELECT EXISTS (
            SELECT 1 FROM information_schema.columns
@@ -121,7 +123,7 @@ async fn migration_0035_upgrade_preserves_routes_and_enforces_device_delete_poli
     migrator
         .run(&pool)
         .await
-        .expect("0035 数据库升级到 0037 应成功");
+        .expect("0035 数据库应能升级到当前迁移版本");
 
     let linked_device: Option<Uuid> =
         sqlx::query_scalar("SELECT device_fk FROM dicom_route_destinations WHERE id=$1")

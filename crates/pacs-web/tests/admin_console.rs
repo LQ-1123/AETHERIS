@@ -817,6 +817,46 @@ async fn institution_review_setting_is_persistent_and_admin_only() {
     assert_eq!(updated.status(), StatusCode::OK);
     assert_eq!(response_json(updated).await["review_required"], true);
 
+    let llm_updated = app
+        .clone()
+        .oneshot(
+            Request::patch("/institution/settings")
+                .header(header::AUTHORIZATION, &admin_bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "review_required": true,
+                        "llm": {
+                            "enabled": true,
+                            "provider": "openai_compatible",
+                            "base_url": "https://api.example.test/v1",
+                            "model": "example-model",
+                            "api_key": "test-key-not-returned",
+                            "clear_api_key": false
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(llm_updated.status(), StatusCode::OK);
+    let llm_json = response_json(llm_updated).await;
+    assert_eq!(llm_json["llm"]["enabled"], true);
+    assert_eq!(llm_json["llm"]["api_key_configured"], true);
+    assert!(!llm_json.to_string().contains("test-key-not-returned"));
+    let (ciphertext, hint): (String, String) = sqlx::query_as(
+        "SELECT llm_api_key_ciphertext,llm_api_key_hint FROM institutions WHERE id=$1",
+    )
+    .bind(institution_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_ne!(ciphertext, "test-key-not-returned");
+    assert!(ciphertext.starts_with("v1."));
+    assert_eq!(hint, "末四位 rned");
+
     let persisted: bool =
         sqlx::query_scalar("SELECT review_required FROM institutions WHERE id=$1")
             .bind(institution_id)

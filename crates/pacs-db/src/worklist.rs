@@ -79,7 +79,7 @@ pub struct StudySummary {
     pub modalities: Vec<String>,
     pub series_count: i32,
     pub instance_count: i32,
-    /// 报告状态：pending（待书写）| writing（书写中）| signed（已签发）。
+    /// 检查级报告状态；报告按 study 关联，不按 series 关联。
     pub report_status: String,
 }
 
@@ -516,7 +516,11 @@ pub async fn list_patient_studies(
                 st.number_of_series, st.number_of_instances,
                 CASE WHEN r.id IS NULL THEN 'pending'
                      WHEN r.status = 'signed' THEN 'signed'
-                     ELSE 'writing' END
+                     WHEN r.status = 'submitted' THEN 'submitted'
+                     WHEN r.status = 'under_review' THEN 'under_review'
+                     WHEN r.author_fk = $3
+                          AND r.status IN ('draft', 'returned', 'amending') THEN 'writing'
+                     ELSE 'locked' END
          FROM studies st
          JOIN patients p ON st.patient_fk = p.id
          LEFT JOIN diagnostic_reports r ON r.study_fk = st.id

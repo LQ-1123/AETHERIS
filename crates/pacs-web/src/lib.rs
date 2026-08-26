@@ -16,6 +16,7 @@ pub mod api_checker;
 pub mod clinical;
 pub mod ingest;
 pub mod lifecycle;
+pub mod llm;
 pub mod qido;
 pub mod retrieval;
 pub mod router;

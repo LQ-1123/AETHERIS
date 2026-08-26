@@ -10,6 +10,7 @@ use axum::{Json, Router};
 use chrono::{DateTime, NaiveDate, Utc};
 use pacs_auth::{AuthService, Identity, Permission, Role};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::WebState;
@@ -48,6 +49,23 @@ pub fn routes(state: WebState, auth: Arc<AuthService>) -> Router {
         .route(
             "/institution/settings",
             get(institution_settings).patch(update_institution_settings),
+        )
+        .route("/report-templates/manage", get(admin_report_templates))
+        .route(
+            "/report-templates/manage/{template_id}",
+            put(save_admin_report_template),
+        )
+        .route(
+            "/report-templates/manage/{template_id}/publish",
+            post(publish_admin_report_template),
+        )
+        .route(
+            "/report-templates/manage/{template_id}/archive",
+            post(archive_admin_report_template),
+        )
+        .route(
+            "/report-templates/manage/{template_id}/versions",
+            get(admin_report_template_versions),
         )
         .with_state(state.clone())
         .layer(axum::middleware::from_fn(move |request, next| {
@@ -90,6 +108,11 @@ pub fn routes(state: WebState, auth: Arc<AuthService>) -> Router {
         .route("/studies/{study_uid}/qc/events", get(study_qc_events))
         .route("/reports", get(list_reports).post(create_report))
         .route("/reports/{report_id}/draft", put(update_draft))
+        .route("/reports/{report_id}/ai-draft", post(generate_ai_draft))
+        .route(
+            "/reports/{report_id}/ai-runs/{run_id}/apply",
+            post(apply_ai_draft),
+        )
         .route("/reports/{report_id}/sign", post(sign_report))
         .route("/reports/{report_id}/submit", post(submit_report))
         .route("/reports/{report_id}/review/start", post(review_start))
@@ -1249,28 +1272,113 @@ struct WorkloadQuery {
 #[derive(Serialize)]
 struct InstitutionSettings {
     review_required: bool,
+    llm: InstitutionLlmSettings,
 }
 
 #[derive(Deserialize)]
 struct UpdateInstitutionSettingsRequest {
     review_required: bool,
+    #[serde(default)]
+    llm: Option<UpdateInstitutionLlmSettings>,
+}
+
+#[derive(Serialize)]
+struct InstitutionLlmSettings {
+    enabled: bool,
+    provider: String,
+    base_url: Option<String>,
+    model: Option<String>,
+    api_key_configured: bool,
+    api_key_hint: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UpdateInstitutionLlmSettings {
+    enabled: bool,
+    provider: String,
+    base_url: Option<String>,
+    model: Option<String>,
+    api_key: Option<String>,
+    #[serde(default)]
+    clear_api_key: bool,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct InstitutionSettingsRow {
+    review_required: bool,
+    llm_enabled: bool,
+    llm_provider: String,
+    llm_base_url: Option<String>,
+    llm_model: Option<String>,
+    llm_api_key_ciphertext: Option<String>,
+    llm_api_key_hint: Option<String>,
+}
+
+fn llm_public_settings(row: &InstitutionSettingsRow) -> InstitutionLlmSettings {
+    InstitutionLlmSettings {
+        enabled: row.llm_enabled,
+        provider: row.llm_provider.clone(),
+        base_url: row.llm_base_url.clone(),
+        model: row.llm_model.clone(),
+        api_key_configured: row.llm_api_key_ciphertext.is_some(),
+        api_key_hint: row.llm_api_key_hint.clone(),
+    }
+}
+
+async fn institution_settings_row(
+    pool: &sqlx::PgPool,
+    institution_id: i64,
+) -> Result<InstitutionSettingsRow, ApiError> {
+    sqlx::query_as(
+        "SELECT review_required,llm_enabled,llm_provider,llm_base_url,llm_model,
+                llm_api_key_ciphertext,llm_api_key_hint
+         FROM institutions WHERE id=$1",
+    )
+    .bind(institution_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| {
+        tracing::error!(%error, "读取机构设置失败");
+        ApiError::internal()
+    })?
+    .ok_or_else(ApiError::not_found)
+}
+
+async fn institution_llm_config(
+    pool: &sqlx::PgPool,
+    institution_id: i64,
+) -> Result<crate::llm::LlmConfig, ApiError> {
+    let row = institution_settings_row(pool, institution_id).await?;
+    let api_key = row
+        .llm_api_key_ciphertext
+        .as_deref()
+        .map(crate::llm::open_api_key)
+        .transpose()
+        .map_err(|_| {
+            tracing::error!(institution_id, "机构 LLM API key 解密失败");
+            ApiError::service_unavailable("llm_configuration_error", "LLM 密钥无法解密，请重新配置")
+        })?;
+    crate::llm::LlmConfig::from_stored(
+        row.llm_enabled,
+        &row.llm_provider,
+        row.llm_base_url.as_deref(),
+        row.llm_model.as_deref(),
+        api_key,
+    )
+    .map_err(|_| {
+        ApiError::service_unavailable("llm_configuration_error", "LLM 配置无效，请联系管理员")
+    })
 }
 
 async fn institution_settings(
     State(state): State<WebState>,
     Extension(identity): Extension<Identity>,
 ) -> Result<Json<InstitutionSettings>, ApiError> {
-    let review_required =
-        sqlx::query_scalar("SELECT review_required FROM institutions WHERE id=$1")
-            .bind(identity.institution_id)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(|error| {
-                tracing::error!(%error, "读取机构设置失败");
-                ApiError::internal()
-            })?
-            .ok_or_else(ApiError::not_found)?;
-    Ok(Json(InstitutionSettings { review_required }))
+    let row = institution_settings_row(&state.pool, identity.institution_id).await?;
+    Ok(Json(InstitutionSettings {
+        review_required: row.review_required,
+        llm: llm_public_settings(&row),
+    }))
 }
 
 async fn update_institution_settings(
@@ -1278,26 +1386,118 @@ async fn update_institution_settings(
     Extension(identity): Extension<Identity>,
     Json(req): Json<UpdateInstitutionSettingsRequest>,
 ) -> Result<Json<InstitutionSettings>, ApiError> {
-    let review_required = sqlx::query_scalar(
-        "UPDATE institutions SET review_required=$2 WHERE id=$1 RETURNING review_required",
+    let mut tx = state.pool.begin().await.map_err(|_| ApiError::internal())?;
+    let current: InstitutionSettingsRow = sqlx::query_as(
+        "SELECT review_required,llm_enabled,llm_provider,llm_base_url,llm_model,
+                llm_api_key_ciphertext,llm_api_key_hint
+         FROM institutions WHERE id=$1 FOR UPDATE",
+    )
+    .bind(identity.institution_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|error| {
+        tracing::error!(%error, "锁定机构设置失败");
+        ApiError::internal()
+    })?
+    .ok_or_else(ApiError::not_found)?;
+
+    let mut llm_enabled = current.llm_enabled;
+    let mut llm_provider = current.llm_provider.clone();
+    let mut llm_base_url = current.llm_base_url.clone();
+    let mut llm_model = current.llm_model.clone();
+    let mut llm_api_key_ciphertext = current.llm_api_key_ciphertext.clone();
+    let mut llm_api_key_hint = current.llm_api_key_hint.clone();
+    let has_llm_update = req.llm.is_some();
+    if let Some(llm) = req.llm {
+        if llm.provider != "openai_compatible" {
+            return Err(ApiError::bad(
+                "llm_provider_invalid",
+                "当前仅支持 OpenAI-compatible provider",
+            ));
+        }
+        llm_provider = llm.provider;
+        llm_base_url = llm
+            .base_url
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if let Some(base_url) = llm_base_url.as_deref() {
+            if crate::llm::normalize_base_url_for_validation(base_url).is_none() {
+                return Err(ApiError::bad(
+                    "llm_base_url_invalid",
+                    "LLM Base URL 必须是 HTTP(S) 地址",
+                ));
+            }
+        }
+        llm_model = llm
+            .model
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if llm_model
+            .as_deref()
+            .is_some_and(|value| value.chars().count() > 128)
+        {
+            return Err(ApiError::bad(
+                "llm_model_invalid",
+                "LLM 模型名不能超过 128 个字符",
+            ));
+        }
+        llm_enabled = llm.enabled;
+        if llm_enabled && (llm_base_url.is_none() || llm_model.is_none()) {
+            return Err(ApiError::bad(
+                "llm_configuration_incomplete",
+                "启用 LLM 前必须填写 Base URL 和模型",
+            ));
+        }
+        if llm.clear_api_key {
+            llm_api_key_ciphertext = None;
+            llm_api_key_hint = None;
+        }
+        if let Some(api_key) = llm.api_key.filter(|value| !value.trim().is_empty()) {
+            let (ciphertext, hint) =
+                crate::llm::seal_api_key(&api_key).map_err(|_| ApiError::internal())?;
+            llm_api_key_ciphertext = Some(ciphertext);
+            llm_api_key_hint = Some(hint);
+        }
+    }
+    sqlx::query(
+        "UPDATE institutions SET review_required=$2,llm_enabled=$3,llm_provider=$4,
+         llm_base_url=$5,llm_model=$6,llm_api_key_ciphertext=$7,llm_api_key_hint=$8,
+         llm_updated_at=CASE WHEN $9 THEN now() ELSE llm_updated_at END WHERE id=$1",
     )
     .bind(identity.institution_id)
     .bind(req.review_required)
-    .fetch_optional(&state.pool)
+    .bind(llm_enabled)
+    .bind(&llm_provider)
+    .bind(&llm_base_url)
+    .bind(&llm_model)
+    .bind(&llm_api_key_ciphertext)
+    .bind(&llm_api_key_hint)
+    .bind(has_llm_update)
+    .execute(&mut *tx)
     .await
     .map_err(|error| {
         tracing::error!(%error, "更新机构设置失败");
         ApiError::internal()
-    })?
-    .ok_or_else(ApiError::not_found)?;
+    })?;
+    tx.commit().await.map_err(|_| ApiError::internal())?;
+    let row = institution_settings_row(&state.pool, identity.institution_id).await?;
     audit(
         &state,
         &identity,
         pacs_auth::audit::Action::InstitutionSettingsChanged,
-        serde_json::json!({"review_required": review_required}),
+        serde_json::json!({
+            "review_required": req.review_required,
+            "llm_enabled": row.llm_enabled,
+            "llm_provider": row.llm_provider,
+            "llm_model": row.llm_model,
+            "llm_api_key_configured": row.llm_api_key_ciphertext.is_some(),
+        }),
     )
     .await;
-    Ok(Json(InstitutionSettings { review_required }))
+    Ok(Json(InstitutionSettings {
+        review_required: row.review_required,
+        llm: llm_public_settings(&row),
+    }))
 }
 
 async fn workload(
@@ -1328,6 +1528,183 @@ struct TemplatesQuery {
     modality: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct AdminTemplateUpdateRequest {
+    name: String,
+    body_part: Option<String>,
+    structure: serde_json::Value,
+    source: Option<serde_json::Value>,
+}
+
+fn validate_template_structure(structure: &serde_json::Value) -> Result<(), ApiError> {
+    let object = structure
+        .as_object()
+        .ok_or_else(|| ApiError::bad("template_structure_invalid", "模板结构必须是 JSON 对象"))?;
+    if object.get("schema_version").and_then(|v| v.as_i64()) != Some(1) {
+        return Err(ApiError::bad(
+            "template_structure_invalid",
+            "模板 schema_version 必须为 1",
+        ));
+    }
+    let sections = object
+        .get("sections")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| ApiError::bad("template_structure_invalid", "sections 必须是数组"))?;
+    if sections.is_empty() || sections.len() > 3 {
+        return Err(ApiError::bad(
+            "template_structure_invalid",
+            "sections 必须包含 1-3 个章节",
+        ));
+    }
+    let allowed = ["findings", "impression", "recommendation"];
+    let mut section_ids = std::collections::HashSet::new();
+    let mut field_ids = std::collections::HashSet::new();
+    for (section_index, section) in sections.iter().enumerate() {
+        let section_obj = section.as_object().ok_or_else(|| {
+            ApiError::bad(
+                "template_structure_invalid",
+                format!("sections[{section_index}] 必须是对象"),
+            )
+        })?;
+        let section_id = section_obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ApiError::bad("template_structure_invalid", "章节缺少 id"))?;
+        if !allowed.contains(&section_id) || !section_ids.insert(section_id.to_owned()) {
+            return Err(ApiError::bad(
+                "template_structure_invalid",
+                format!("非法或重复章节 id: {section_id}"),
+            ));
+        }
+        let fields = section_obj
+            .get("fields")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| ApiError::bad("template_structure_invalid", "章节 fields 必须是数组"))?;
+        if fields.len() > 64 {
+            return Err(ApiError::bad(
+                "template_structure_invalid",
+                "单章节字段数不能超过 64",
+            ));
+        }
+        for field in fields {
+            let field_obj = field
+                .as_object()
+                .ok_or_else(|| ApiError::bad("template_structure_invalid", "字段必须是对象"))?;
+            let id = field_obj
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| ApiError::bad("template_structure_invalid", "字段缺少 id"))?;
+            if !field_ids.insert(id.to_owned()) {
+                return Err(ApiError::bad(
+                    "template_structure_invalid",
+                    format!("字段 id 重复: {id}"),
+                ));
+            }
+            let label = field_obj
+                .get("label")
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.trim().is_empty() && v.len() <= 120)
+                .ok_or_else(|| {
+                    ApiError::bad(
+                        "template_structure_invalid",
+                        format!("字段 {id} 的 label 不能为空且不能超过 120 个字符"),
+                    )
+                })?;
+            let _ = label;
+            if field_obj
+                .get("required")
+                .is_some_and(|value| !value.is_boolean())
+            {
+                return Err(ApiError::bad(
+                    "template_structure_invalid",
+                    format!("字段 {id} 的 required 必须是布尔值"),
+                ));
+            }
+            let kind = field_obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            if !["text", "choice", "number"].contains(&kind) {
+                return Err(ApiError::bad(
+                    "template_structure_invalid",
+                    format!("字段 {id} 的 kind 不支持"),
+                ));
+            }
+            if kind == "choice"
+                && field_obj
+                    .get("options")
+                    .and_then(|v| v.as_array())
+                    .map(|options| options.is_empty() || options.len() > 64)
+                    .unwrap_or(true)
+            {
+                return Err(ApiError::bad(
+                    "template_structure_invalid",
+                    format!("选择字段 {id} 必须有 1-64 个 options"),
+                ));
+            }
+            if kind == "choice" {
+                let mut option_ids = std::collections::HashSet::new();
+                for option in field_obj["options"].as_array().unwrap() {
+                    let option = option.as_object().ok_or_else(|| {
+                        ApiError::bad(
+                            "template_structure_invalid",
+                            format!("选择字段 {id} 的 option 必须是对象"),
+                        )
+                    })?;
+                    let option_id = option
+                        .get("id")
+                        .and_then(|value| value.as_str())
+                        .filter(|value| !value.trim().is_empty())
+                        .ok_or_else(|| {
+                            ApiError::bad(
+                                "template_structure_invalid",
+                                format!("选择字段 {id} 的 option 缺少 id"),
+                            )
+                        })?;
+                    let option_label = option
+                        .get("label")
+                        .and_then(|value| value.as_str())
+                        .filter(|value| !value.trim().is_empty() && value.len() <= 160)
+                        .ok_or_else(|| {
+                            ApiError::bad(
+                                "template_structure_invalid",
+                                format!("选择字段 {id} 的 option label 无效"),
+                            )
+                        })?;
+                    let _ = option_label;
+                    if !option_ids.insert(option_id.to_owned()) {
+                        return Err(ApiError::bad(
+                            "template_structure_invalid",
+                            format!("选择字段 {id} 的 option id 重复: {option_id}"),
+                        ));
+                    }
+                    if option
+                        .get("expands")
+                        .is_some_and(|value| !value.is_boolean())
+                    {
+                        return Err(ApiError::bad(
+                            "template_structure_invalid",
+                            format!("选择字段 {id} 的 option expands 必须是布尔值"),
+                        ));
+                    }
+                }
+            }
+            if kind == "number" {
+                let min = field_obj.get("min").and_then(|value| value.as_f64());
+                let max = field_obj.get("max").and_then(|value| value.as_f64());
+                if (field_obj.get("min").is_some() && min.is_none())
+                    || (field_obj.get("max").is_some() && max.is_none())
+                    || min.zip(max).is_some_and(|(min, max)| min > max)
+                {
+                    return Err(ApiError::bad(
+                        "template_structure_invalid",
+                        format!("数值字段 {id} 的 min/max 无效"),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 结构化模板快照大小上限（1 MiB），超限直接 400。
 const MAX_TEMPLATE_PAYLOAD_BYTES: usize = 1_048_576;
 
@@ -1345,7 +1722,190 @@ fn validate_template_payload(payload: &Option<serde_json::Value>) -> Result<(), 
             "template_payload 超过 1 MiB 上限",
         ));
     }
+    let object = payload.as_object().ok_or_else(|| {
+        ApiError::bad(
+            "template_payload_invalid",
+            "template_payload 必须是 JSON 对象",
+        )
+    })?;
+    let template_id = object
+        .get("template_id")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| ApiError::bad("template_payload_invalid", "/template_id 缺失"))?;
+    Uuid::parse_str(template_id)
+        .map_err(|_| ApiError::bad("template_payload_invalid", "/template_id 不是 UUID"))?;
+    if object
+        .get("template_version")
+        .and_then(|value| value.as_i64())
+        .unwrap_or(0)
+        < 1
+    {
+        return Err(ApiError::bad(
+            "template_payload_invalid",
+            "/template_version 必须是正整数",
+        ));
+    }
+    let structure = object
+        .get("structure")
+        .ok_or_else(|| ApiError::bad("template_payload_invalid", "/structure 缺失"))?;
+    validate_template_structure(structure)?;
+    let values = object
+        .get("values")
+        .and_then(|value| value.as_object())
+        .ok_or_else(|| ApiError::bad("template_payload_invalid", "/values 必须是对象"))?;
+    let mut known = std::collections::HashMap::new();
+    for section in structure["sections"].as_array().unwrap() {
+        let section_id = section["id"].as_str().unwrap();
+        for field in section["fields"].as_array().unwrap() {
+            known.insert(
+                format!("{section_id}.{}", field["id"].as_str().unwrap()),
+                field,
+            );
+        }
+    }
+    for key in values.keys() {
+        if !known.contains_key(key) {
+            return Err(ApiError::bad(
+                "template_payload_invalid",
+                format!("/values/{key} 不是模板字段"),
+            ));
+        }
+    }
+    for (key, field) in known {
+        let value = values.get(&key);
+        if field.get("required").and_then(|value| value.as_bool()) == Some(true)
+            && value.map(json_value_present).unwrap_or(false) == false
+        {
+            return Err(ApiError::bad(
+                "template_payload_invalid",
+                format!("/values/{key} 为必填字段"),
+            ));
+        }
+        let Some(value) = value else { continue };
+        match field["kind"].as_str().unwrap() {
+            "text" if !value.is_string() => {
+                return Err(ApiError::bad(
+                    "template_payload_invalid",
+                    format!("/values/{key} 必须是字符串"),
+                ));
+            }
+            "choice" => {
+                let choice = value
+                    .get("choice")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("");
+                let valid = field["options"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|option| option["id"] == choice);
+                if !valid {
+                    return Err(ApiError::bad(
+                        "template_payload_invalid",
+                        format!("/values/{key}/choice 不是有效选项"),
+                    ));
+                }
+                if value
+                    .get("description")
+                    .is_some_and(|value| !value.is_string())
+                {
+                    return Err(ApiError::bad(
+                        "template_payload_invalid",
+                        format!("/values/{key}/description 必须是字符串"),
+                    ));
+                }
+            }
+            "number" => {
+                let number = value
+                    .get("value")
+                    .and_then(|value| value.as_f64())
+                    .ok_or_else(|| {
+                        ApiError::bad(
+                            "template_payload_invalid",
+                            format!("/values/{key}/value 必须是数值"),
+                        )
+                    })?;
+                if field
+                    .get("min")
+                    .and_then(|value| value.as_f64())
+                    .is_some_and(|min| number < min)
+                    || field
+                        .get("max")
+                        .and_then(|value| value.as_f64())
+                        .is_some_and(|max| number > max)
+                {
+                    return Err(ApiError::bad(
+                        "template_payload_invalid",
+                        format!("/values/{key}/value 超出允许范围"),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(narrative) = object.get("narrative") {
+        let narrative = narrative
+            .as_object()
+            .ok_or_else(|| ApiError::bad("template_payload_invalid", "/narrative 必须是对象"))?;
+        for key in ["findings", "impression"] {
+            let text = narrative
+                .get(key)
+                .and_then(|value| value.as_str())
+                .filter(|value| !value.trim().is_empty() && value.chars().count() <= 20_000)
+                .ok_or_else(|| {
+                    ApiError::bad(
+                        "template_payload_invalid",
+                        format!("/narrative/{key} 必须是 1-20000 个字符"),
+                    )
+                })?;
+            let _ = text;
+        }
+        if narrative
+            .get("recommendation")
+            .is_some_and(|value| !value.is_null() && value.as_str().is_none())
+        {
+            return Err(ApiError::bad(
+                "template_payload_invalid",
+                "/narrative/recommendation 必须是字符串或 null",
+            ));
+        }
+        if narrative
+            .get("source")
+            .and_then(Value::as_str)
+            .is_some_and(|source| !matches!(source, "llm" | "manual" | "template"))
+        {
+            return Err(ApiError::bad(
+                "template_payload_invalid",
+                "/narrative/source 无效",
+            ));
+        }
+        if narrative
+            .get("ai_run_id")
+            .and_then(Value::as_str)
+            .is_some_and(|value| Uuid::parse_str(value).is_err())
+        {
+            return Err(ApiError::bad(
+                "template_payload_invalid",
+                "/narrative/ai_run_id 不是 UUID",
+            ));
+        }
+    }
     Ok(())
+}
+
+fn json_value_present(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => false,
+        serde_json::Value::String(value) => !value.trim().is_empty(),
+        serde_json::Value::Object(value) if value.contains_key("choice") => value
+            .get("choice")
+            .and_then(|choice| choice.as_str())
+            .is_some_and(|choice| !choice.is_empty()),
+        serde_json::Value::Object(value) if value.contains_key("value") => {
+            value.get("value").is_some_and(|number| number.is_number())
+        }
+        _ => true,
+    }
 }
 
 async fn report_templates(
@@ -1355,6 +1915,122 @@ async fn report_templates(
 ) -> Result<Json<Vec<pacs_db::ReportTemplate>>, ApiError> {
     Ok(Json(
         pacs_db::list_report_templates(&state.pool, identity.institution_id, q.modality.as_deref())
+            .await
+            .map_err(ApiError::db)?,
+    ))
+}
+
+async fn admin_report_templates(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+    Query(q): Query<TemplatesQuery>,
+) -> Result<Json<Vec<pacs_db::ReportTemplate>>, ApiError> {
+    Ok(Json(
+        pacs_db::list_report_templates_admin(
+            &state.pool,
+            identity.institution_id,
+            identity.user_id,
+            q.modality.as_deref(),
+        )
+        .await
+        .map_err(ApiError::db)?,
+    ))
+}
+
+async fn save_admin_report_template(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+    Path(template_id): Path<Uuid>,
+    Json(req): Json<AdminTemplateUpdateRequest>,
+) -> Result<Json<pacs_db::ReportTemplate>, ApiError> {
+    if req.name.trim().is_empty() || req.name.len() > 120 {
+        return Err(ApiError::bad(
+            "template_name_invalid",
+            "模板名称不能为空且不能超过 120 个字符",
+        ));
+    }
+    validate_template_structure(&req.structure)?;
+    if serde_json::to_vec(&req.structure)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX)
+        > MAX_TEMPLATE_PAYLOAD_BYTES
+    {
+        return Err(ApiError::bad(
+            "template_structure_too_large",
+            "模板结构超过 1 MiB 上限",
+        ));
+    }
+    let source = req.source.unwrap_or_else(|| serde_json::json!({}));
+    let template = pacs_db::save_report_template_draft(
+        &state.pool,
+        identity.institution_id,
+        template_id,
+        identity.user_id,
+        req.name.trim(),
+        req.body_part.as_deref(),
+        &req.structure,
+        &source,
+    )
+    .await
+    .map_err(ApiError::db)?;
+    audit(
+        &state,
+        &identity,
+        pacs_auth::audit::Action::ReportTemplateDrafted,
+        serde_json::json!({"template_id": template_id}),
+    )
+    .await;
+    Ok(Json(template))
+}
+
+async fn publish_admin_report_template(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+    Path(template_id): Path<Uuid>,
+) -> Result<Json<pacs_db::ReportTemplate>, ApiError> {
+    let template = pacs_db::publish_report_template(
+        &state.pool,
+        identity.institution_id,
+        template_id,
+        identity.user_id,
+    )
+    .await
+    .map_err(ApiError::db)?;
+    audit(
+        &state,
+        &identity,
+        pacs_auth::audit::Action::ReportTemplatePublished,
+        serde_json::json!({"template_id": template_id, "version": template.version}),
+    )
+    .await;
+    Ok(Json(template))
+}
+
+async fn archive_admin_report_template(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+    Path(template_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    pacs_db::archive_report_template(&state.pool, identity.institution_id, template_id)
+        .await
+        .map_err(ApiError::db)?;
+    audit(
+        &state,
+        &identity,
+        pacs_auth::audit::Action::ReportTemplateArchived,
+        serde_json::json!({"template_id": template_id}),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn admin_report_template_versions(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+    Path(template_id): Path<Uuid>,
+) -> Result<Json<Vec<pacs_db::ReportTemplateVersion>>, ApiError> {
+    Ok(Json(
+        pacs_db::list_report_template_versions(&state.pool, identity.institution_id, template_id)
             .await
             .map_err(ApiError::db)?,
     ))
@@ -1525,6 +2201,199 @@ struct DraftRequest {
     is_positive: Option<bool>,
     clear_template_payload: Option<bool>,
 }
+
+#[derive(Deserialize)]
+struct AiDraftRequest {
+    revision: i32,
+    idempotency_key: String,
+}
+
+#[derive(Serialize)]
+struct AiDraftResponse {
+    run_id: Uuid,
+    provider: String,
+    model_version: String,
+    prompt_version: String,
+    findings: String,
+    impression: String,
+    recommendation: Option<String>,
+}
+
+async fn generate_ai_draft(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+    Path(report_id): Path<Uuid>,
+    Json(req): Json<AiDraftRequest>,
+) -> Result<Json<AiDraftResponse>, ApiError> {
+    if identity.role != Role::Radiologist {
+        return Err(ApiError::forbidden("radiologist_required"));
+    }
+    require_report_access(&state, &identity, report_id).await?;
+    require_report_diagnosis(&state, &identity, report_id).await?;
+    let llm = institution_llm_config(&state.pool, identity.institution_id).await?;
+    if !llm.enabled() {
+        return Err(ApiError::service_unavailable(
+            "llm_not_configured",
+            "LLM 尚未启用，请管理员在机构设置中完成配置",
+        ));
+    }
+    let hashes = {
+        // prepare_report_ai_run 会从服务端锁定并读取 payload，客户端不能伪造输入。
+        let reports = report_for_ai(&state, &identity, report_id).await?;
+        crate::llm::LlmConfig::input_hashes(
+            reports
+                .template_payload
+                .as_ref()
+                .ok_or_else(|| ApiError::bad("template_required", "AI 起草要求先选择结构化模板"))?,
+        )
+        .map_err(|_| ApiError::llm("llm_invalid_input"))?
+    };
+    let (context, run) = pacs_db::prepare_report_ai_run(
+        &state.pool,
+        identity.institution_id,
+        report_id,
+        identity.user_id,
+        req.revision,
+        &req.idempotency_key,
+        llm.provider(),
+        llm.model(),
+        crate::llm::PROMPT_VERSION,
+        &hashes.0,
+        &hashes.1,
+    )
+    .await
+    .map_err(ApiError::db)?;
+    if run.status == "succeeded" {
+        let output = run.output_payload.ok_or_else(ApiError::internal)?;
+        let generated: crate::llm::GeneratedReport =
+            serde_json::from_value(output).map_err(|_| ApiError::internal())?;
+        return Ok(Json(AiDraftResponse {
+            run_id: run.id,
+            provider: run.provider,
+            model_version: run.model_version,
+            prompt_version: run.prompt_version,
+            findings: generated.findings,
+            impression: generated.impression,
+            recommendation: generated.recommendation,
+        }));
+    }
+
+    let started = std::time::Instant::now();
+    match llm.generate(&context.template_payload).await {
+        Ok(generated) => {
+            let output = serde_json::to_value(&generated).map_err(|_| ApiError::internal())?;
+            let output_hash = sha256_value(&output);
+            pacs_db::complete_report_ai_run(
+                &state.pool,
+                identity.institution_id,
+                run.id,
+                Some(&output),
+                Some(&output_hash),
+                "succeeded",
+                None,
+                started.elapsed().as_millis().min(i32::MAX as u128) as i32,
+            )
+            .await
+            .map_err(ApiError::db)?;
+            audit(
+                &state,
+                &identity,
+                pacs_auth::audit::Action::ReportAiGenerated,
+                serde_json::json!({
+                    "report_id": report_id,
+                    "run_id": run.id,
+                    "template_version": context.template_version,
+                    "provider": llm.provider(),
+                    "model": llm.model(),
+                }),
+            )
+            .await;
+            Ok(Json(AiDraftResponse {
+                run_id: run.id,
+                provider: run.provider,
+                model_version: run.model_version,
+                prompt_version: run.prompt_version,
+                findings: generated.findings,
+                impression: generated.impression,
+                recommendation: generated.recommendation,
+            }))
+        }
+        Err(error) => {
+            let error_code = match error {
+                crate::llm::LlmError::NotConfigured => "llm_not_configured",
+                crate::llm::LlmError::Upstream | crate::llm::LlmError::UpstreamStatus(_) => {
+                    "llm_upstream_error"
+                }
+                crate::llm::LlmError::InvalidResponse => "llm_invalid_response",
+                crate::llm::LlmError::InvalidInput => "llm_invalid_input",
+                crate::llm::LlmError::Configuration => "llm_configuration_error",
+            };
+            let _ = pacs_db::complete_report_ai_run(
+                &state.pool,
+                identity.institution_id,
+                run.id,
+                None,
+                None,
+                "failed",
+                Some(error_code),
+                started.elapsed().as_millis().min(i32::MAX as u128) as i32,
+            )
+            .await;
+            Err(ApiError::llm(error_code))
+        }
+    }
+}
+
+async fn apply_ai_draft(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+    Path((report_id, run_id)): Path<(Uuid, Uuid)>,
+) -> Result<StatusCode, ApiError> {
+    if identity.role != Role::Radiologist {
+        return Err(ApiError::forbidden("radiologist_required"));
+    }
+    require_report_access(&state, &identity, report_id).await?;
+    pacs_db::mark_report_ai_applied(
+        &state.pool,
+        identity.institution_id,
+        report_id,
+        run_id,
+        identity.user_id,
+    )
+    .await
+    .map_err(ApiError::db)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct ReportAiPayload {
+    template_payload: Option<serde_json::Value>,
+}
+
+async fn report_for_ai(
+    state: &WebState,
+    identity: &Identity,
+    report_id: Uuid,
+) -> Result<ReportAiPayload, ApiError> {
+    sqlx::query_as(
+        "SELECT template_payload FROM diagnostic_reports WHERE id=$1 AND institution_id=$2 AND author_fk=$3",
+    )
+    .bind(report_id)
+    .bind(identity.institution_id)
+    .bind(identity.user_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|_| ApiError::internal())?
+    .ok_or_else(ApiError::not_found)
+}
+
+fn sha256_value(value: &serde_json::Value) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(serde_json::to_vec(value).unwrap_or_default());
+    format!("{:x}", digest.finalize())
+}
+
 async fn update_draft(
     State(state): State<WebState>,
     Extension(identity): Extension<Identity>,
@@ -1887,6 +2756,24 @@ impl ApiError {
             code,
             message: "权限不足".to_owned(),
         }
+    }
+    fn service_unavailable(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code,
+            message: message.into(),
+        }
+    }
+    fn llm(code: &'static str) -> Self {
+        let message = match code {
+            "llm_not_configured" => "LLM 尚未配置或启用",
+            "llm_invalid_response" => "LLM 返回内容无法解析，请重试或改为人工书写",
+            "llm_upstream_error" => "LLM 服务暂时不可用，请稍后重试",
+            "llm_invalid_input" => "结构化报告内容无效，请重新载入模板",
+            "llm_configuration_error" => "LLM 配置无效，请联系管理员",
+            _ => "LLM 起草失败，请改为人工书写",
+        };
+        Self::service_unavailable(code, message)
     }
     fn not_found() -> Self {
         Self {
