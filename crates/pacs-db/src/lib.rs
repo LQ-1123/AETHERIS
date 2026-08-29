@@ -16,6 +16,7 @@ mod annotations;
 mod clinical;
 mod exam_requests;
 pub mod find;
+mod hotkeys;
 pub mod ingest;
 mod jobs;
 mod lifecycle;
@@ -35,6 +36,7 @@ use sqlx::postgres::PgPoolOptions;
 use thiserror::Error;
 
 pub use find::{DEFAULT_LIMIT, FindResults, find, find_for_institution};
+pub use hotkeys::{UserHotkeyPreferences, get_user_hotkeys, upsert_user_hotkeys};
 pub use ingest::{
     IngestPreflight, Ingested, StorageRecord, ingest_instance, ingest_instance_for_institution,
     preflight_instance_for_institution,
@@ -155,8 +157,9 @@ pub use annotations::{
     update_annotation,
 };
 pub use clinical::{
-    ApproveDevice, ClinicalWorkItem, DiagnosticReport, DicomDevice, ReportAiContext, ReportAiRun,
-    ReportReviewEvent, ReportTemplate, ReportTemplateVersion, ReportVersion, SeriesSourceEntry,
+    ApproveDevice, ClinicalWorkItem, CompleteReportAiRunParams, DiagnosticReport, DicomDevice,
+    PrepareReportAiRunParams, ReportAiContext, ReportAiRun, ReportReviewEvent, ReportTemplate,
+    ReportTemplateVersion, ReportVersion, SaveReportTemplateDraftParams, SeriesSourceEntry,
     approve_device, approve_report, archive_report_template, assign_work_item,
     begin_report_amendment, can_access_report, can_access_series, can_access_study,
     can_diagnose_report, can_diagnose_study, claim_study, claim_work_item, complete_report_ai_run,

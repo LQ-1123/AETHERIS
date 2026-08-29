@@ -1420,13 +1420,13 @@ async fn update_institution_settings(
             .base_url
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty());
-        if let Some(base_url) = llm_base_url.as_deref() {
-            if crate::llm::normalize_base_url_for_validation(base_url).is_none() {
-                return Err(ApiError::bad(
-                    "llm_base_url_invalid",
-                    "LLM Base URL 必须是 HTTP(S) 地址",
-                ));
-            }
+        if let Some(base_url) = llm_base_url.as_deref()
+            && crate::llm::normalize_base_url_for_validation(base_url).is_none()
+        {
+            return Err(ApiError::bad(
+                "llm_base_url_invalid",
+                "LLM Base URL 必须是 HTTP(S) 地址",
+            ));
         }
         llm_model = llm
             .model
@@ -1774,7 +1774,7 @@ fn validate_template_payload(payload: &Option<serde_json::Value>) -> Result<(), 
     for (key, field) in known {
         let value = values.get(&key);
         if field.get("required").and_then(|value| value.as_bool()) == Some(true)
-            && value.map(json_value_present).unwrap_or(false) == false
+            && !value.map(json_value_present).unwrap_or(false)
         {
             return Err(ApiError::bad(
                 "template_payload_invalid",
@@ -1963,13 +1963,15 @@ async fn save_admin_report_template(
     let source = req.source.unwrap_or_else(|| serde_json::json!({}));
     let template = pacs_db::save_report_template_draft(
         &state.pool,
-        identity.institution_id,
-        template_id,
-        identity.user_id,
-        req.name.trim(),
-        req.body_part.as_deref(),
-        &req.structure,
-        &source,
+        pacs_db::SaveReportTemplateDraftParams {
+            institution_id: identity.institution_id,
+            template_id,
+            actor_id: identity.user_id,
+            name: req.name.trim(),
+            body_part: req.body_part.as_deref(),
+            structure: &req.structure,
+            source: &source,
+        },
     )
     .await
     .map_err(ApiError::db)?;
@@ -2250,16 +2252,18 @@ async fn generate_ai_draft(
     };
     let (context, run) = pacs_db::prepare_report_ai_run(
         &state.pool,
-        identity.institution_id,
-        report_id,
-        identity.user_id,
-        req.revision,
-        &req.idempotency_key,
-        llm.provider(),
-        llm.model(),
-        crate::llm::PROMPT_VERSION,
-        &hashes.0,
-        &hashes.1,
+        pacs_db::PrepareReportAiRunParams {
+            institution_id: identity.institution_id,
+            report_id,
+            author_id: identity.user_id,
+            revision: req.revision,
+            idempotency_key: &req.idempotency_key,
+            provider: llm.provider(),
+            model_version: llm.model(),
+            prompt_version: crate::llm::PROMPT_VERSION,
+            input_schema_hash: &hashes.0,
+            input_content_hash: &hashes.1,
+        },
     )
     .await
     .map_err(ApiError::db)?;
@@ -2285,13 +2289,15 @@ async fn generate_ai_draft(
             let output_hash = sha256_value(&output);
             pacs_db::complete_report_ai_run(
                 &state.pool,
-                identity.institution_id,
-                run.id,
-                Some(&output),
-                Some(&output_hash),
-                "succeeded",
-                None,
-                started.elapsed().as_millis().min(i32::MAX as u128) as i32,
+                pacs_db::CompleteReportAiRunParams {
+                    institution_id: identity.institution_id,
+                    run_id: run.id,
+                    output_payload: Some(&output),
+                    output_content_hash: Some(&output_hash),
+                    status: "succeeded",
+                    error_code: None,
+                    latency_ms: started.elapsed().as_millis().min(i32::MAX as u128) as i32,
+                },
             )
             .await
             .map_err(ApiError::db)?;
@@ -2330,13 +2336,15 @@ async fn generate_ai_draft(
             };
             let _ = pacs_db::complete_report_ai_run(
                 &state.pool,
-                identity.institution_id,
-                run.id,
-                None,
-                None,
-                "failed",
-                Some(error_code),
-                started.elapsed().as_millis().min(i32::MAX as u128) as i32,
+                pacs_db::CompleteReportAiRunParams {
+                    institution_id: identity.institution_id,
+                    run_id: run.id,
+                    output_payload: None,
+                    output_content_hash: None,
+                    status: "failed",
+                    error_code: Some(error_code),
+                    latency_ms: started.elapsed().as_millis().min(i32::MAX as u128) as i32,
+                },
             )
             .await;
             Err(ApiError::llm(error_code))

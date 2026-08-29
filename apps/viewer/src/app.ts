@@ -18,6 +18,7 @@ import {
   createSegmentationProject,
   deleteWindowPreset,
   deleteSegmentationProject,
+  discoverCaCertificate,
   exportFromPacs,
   createSharedAnnotation,
   getTransformSchema,
@@ -59,6 +60,9 @@ import {
   openReportWindow,
   openQcWindow,
   updateReportContext,
+  savePng,
+  getHotkeyPreferences,
+  updateHotkeyPreferences,
   type ReportWindowContext,
 } from './api';
 import { Download, Edit3, Share2, createIcons } from 'lucide';
@@ -72,7 +76,7 @@ import {
   updateAnnotationPoint,
   type AnnotationHit,
 } from './annotations';
-import { clampToImage, zoomAt } from './geometry';
+import { clampToImage, fitScale, zoomAt } from './geometry';
 import { GpuMprRenderer } from './gpu-mpr-renderer';
 import { framePrefetchGroups } from './frame-prefetch';
 import {
@@ -102,6 +106,16 @@ import { imageGeometry, Renderer, type CrossReferenceLine } from './renderer';
 import { RequestVersion } from './request-version';
 import { QueuePage } from './queue-page';
 import { ExamRequestPage } from './exam-request-page';
+import {
+  HOTKEY_ACTIONS,
+  detectConflicts,
+  displayHotkey,
+  eventHotkey,
+  isEditableTarget,
+  normalizeHotkey,
+  platformForUserAgent,
+  type HotkeyPlatform,
+} from './hotkeys';
 
 import { AdminConsole } from './admin-console';
 import { volumeCapabilityReason } from './volume-capability';
@@ -400,13 +414,20 @@ export class App {
     oblique: { x: 0, y: 0 },
   };
   private mprWindowFrameRequest: number | null = null;
+  private mprResizeFrame: number | null = null;
+  private mprGpuCopyGeneration: Record<MprPlane, number> = {
+    axial: 0,
+    coronal: 0,
+    sagittal: 0,
+    oblique: 0,
+  };
   private mprPrefetchTimer: number | null = null;
   private mprPrefetchRun = 0;
   private mprPrefetchActive = false;
   private mprPrefetchCancellation: Promise<void> = Promise.resolve();
   private mprBuildActive = false;
   private mprProjection: MprProjectionMode = 'slice';
-  private mprSlabThicknessMm = 10;
+  private readonly mprSlabThicknessMm = 10;
   private mprObliqueMode = false;
   private mprObliqueVolumePromise: Promise<void> | null = null;
   private mprObliqueAbort: AbortController | null = null;
@@ -494,6 +515,14 @@ export class App {
   private adminConsole: AdminConsole;
   private shareStudyUid: string | null = null;
   private syncScrollEnabled = true;
+  private syncMode: 'off' | 'position' | 'index' = 'position';
+  private showLocalizationLines = true;
+  private showCornerInfo = true;
+  private continuousAnnotation = true;
+  private smoothScaling = false;
+  private hotkeyPlatform: HotkeyPlatform = platformForUserAgent();
+  private hotkeyOverrides: Record<string, string | null> = {};
+  private hotkeyDraft: Record<string, string | null> = {};
   private syncWindowEnabled = true;
   private syncPropagating = false;
   private worklistResize: { pointerId: number; startX: number; startWidth: number } | null = null;
@@ -627,10 +656,10 @@ export class App {
   private windowPresetDialog = requiredElement<HTMLDialogElement>('window-preset-dialog');
   private imageStackSelect = requiredElement<HTMLSelectElement>('image-stack-select');
   private mprSourceSelect = requiredElement<HTMLSelectElement>('mpr-source-select');
-  private mprSlabThickness = requiredElement<HTMLInputElement>('mpr-slab-thickness');
   private errorBanner = requiredElement<HTMLElement>('error-banner');
   private tagEditorDialog = requiredElement<HTMLDialogElement>('tag-editor-dialog');
   private revisionHistoryDialog = requiredElement<HTMLDialogElement>('revision-history-dialog');
+  private hotkeysDialog = requiredElement<HTMLDialogElement>('hotkeys-dialog');
 
   constructor() {
     requiredElement<HTMLButtonElement>('report-panel-btn').addEventListener('click', () => {
@@ -656,6 +685,7 @@ export class App {
       },
     });
     this.initializePanes();
+    this.loadHotkeys();
     this.mprRenderers = {
       axial: new Renderer(
         requiredElement<HTMLCanvasElement>('axial-image-canvas'),
@@ -682,6 +712,7 @@ export class App {
     this.setupResizeObserver();
     this.restoreConnectionFields();
     this.updateUi();
+    void this.autoDiscoverCertificate();
     void this.autoLoginLocal();
   }
 
@@ -895,6 +926,7 @@ export class App {
       closeButton,
       dropHint,
     };
+    pane.renderer.setSmoothScaling(this.smoothScaling);
     this.bindPaneEvents(pane);
     syncBadge.addEventListener('click', (event) => {
       event.stopPropagation();
@@ -1001,11 +1033,9 @@ export class App {
   private bindSyncControls(): void {    const scrollButton = requiredElement<HTMLButtonElement>('sync-scroll-button');
     const windowButton = requiredElement<HTMLButtonElement>('sync-window-button');
     scrollButton.addEventListener('click', () => {
-      this.syncScrollEnabled = !this.syncScrollEnabled;
+      this.setSyncMode(this.syncMode === 'off' ? 'position' : 'off');
       scrollButton.classList.toggle('active', this.syncScrollEnabled);
       scrollButton.setAttribute('aria-pressed', String(this.syncScrollEnabled));
-      this.refreshSyncBadges();
-      this.render();
     });
     windowButton.addEventListener('click', () => {
       this.syncWindowEnabled = !this.syncWindowEnabled;
@@ -1155,7 +1185,6 @@ export class App {
     this.mprDraft = null;
     this.mprDrag = null;
     this.mprProjection = 'slice';
-    this.mprSlabThicknessMm = 10;
     this.invalidateMprRequests();
     this.viewerMode = '2d';
   }
@@ -1549,7 +1578,6 @@ export class App {
       this.selectedMeasurementId = null;
       this.viewerMode = '2d';
       this.mprProjection = 'slice';
-      this.mprSlabThicknessMm = 10;
       this.mpr = null;
       this.invalidateMprRequests();
       this.state = {
@@ -1649,19 +1677,21 @@ export class App {
   }
 
   private async propagateFrameSync(source: SeriesPane): Promise<void> {
-    if (!this.syncScrollEnabled || this.syncPropagating || this.cinePlaying) return;
+    if (this.syncMode === 'off' || this.syncPropagating || this.cinePlaying) return;
     if (this.panes.filter((pane) => pane.state != null).length < 2) return;
     const sourceState = source.state;
     if (!sourceState) return;
     const sourceFrame = sourceState.metadata.frames[sourceState.currentFrame];
-    if (!sourceFrame || !frameHasGeometry(sourceFrame)) return;
+    if (!sourceFrame) return;
     const members = this.panes
       .filter((pane) => pane !== source && pane.state != null && !pane.syncExcludedReason)
       .map((pane) => ({
         paneIndex: this.paneIndex(pane),
         frames: pane.state!.metadata.frames,
       }));
-    const targets = syncFrameTargets(sourceFrame, members, new Set());
+    const targets = this.syncMode === 'index'
+      ? members.map(({ paneIndex, frames }) => ({ paneIndex, frameIndex: Math.min(sourceState.currentFrame, frames.length - 1), reason: null }))
+      : (!frameHasGeometry(sourceFrame) ? [] : syncFrameTargets(sourceFrame, members, new Set()));
     this.syncPropagating = true;
     try {
       for (const target of targets) {
@@ -1731,7 +1761,6 @@ export class App {
       this.selectedMeasurementId = null;
       this.viewerMode = '2d';
       this.mprProjection = 'slice';
-      this.mprSlabThicknessMm = 10;
       this.mpr = null;
       this.mprMeasurements = new Map();
       this.maskVolumes = new Map();
@@ -1955,6 +1984,8 @@ export class App {
         this.updateUi();
         this.resizeViewport();
         await this.refreshMprSlices();
+        // MPR 网格刚从 hidden 状态切换为可见时，确保在最终布局尺寸上再绘制一帧。
+        this.scheduleMprResize();
         this.scheduleMprPrefetch(0);
         void this.enableGpuMprIfAvailable();
       }
@@ -1979,6 +2010,7 @@ export class App {
   }
 
   private disposeGpuMprRenderer(): void {
+    for (const plane of MPR_PLANES) this.mprGpuCopyGeneration[plane] += 1;
     if (this.mprObliqueAbort) this.mprObliqueAbort.abort();
     if (!this.mprObliqueVolumePromise) this.mprObliqueAbort = null;
     this.gpuMprRenderer?.dispose();
@@ -2122,19 +2154,6 @@ export class App {
     void this.refreshMprSlices().then(() => this.scheduleMprPrefetch(0));
   }
 
-  private setMprSlabThickness(value: number): void {
-    const next = Math.min(200, Math.max(0.5, value));
-    if (!Number.isFinite(next) || next === this.mprSlabThicknessMm) return;
-    this.mprSlabThicknessMm = next;
-    setText('mpr-slab-value', `${next.toFixed(next < 10 ? 1 : 0)} mm`);
-    this.gpuMprRenderer?.setProjection(this.mprProjection, next);
-    if (this.mprObliqueMode) this.renderAllMprPlanes();
-    if (this.mprProjection !== 'slice') {
-      this.stopMprPrefetch();
-      void this.refreshMprSlices().then(() => this.scheduleMprPrefetch(0));
-    }
-  }
-
   /** 进入 MPR 后自动尝试启用 GPU 三视图基准线 MPR；失败则回退到标准 CPU MPR。 */
   private async enableGpuMprIfAvailable(): Promise<void> {
     if (!this.state || !this.mpr || this.viewerMode !== 'mpr') return;
@@ -2142,6 +2161,7 @@ export class App {
       this.mprObliqueMode = true;
       this.updateUi();
       this.resizeViewport();
+      this.scheduleMprResize();
       this.renderAllMprPlanes();
       return;
     }
@@ -2152,6 +2172,7 @@ export class App {
       this.mprObliqueMode = true;
       this.updateUi();
       this.resizeViewport();
+      this.scheduleMprResize();
       this.renderAllMprPlanes();
     } catch (error) {
       console.warn('GPU Oblique MPR 不可用，使用标准 MPR', error);
@@ -2358,6 +2379,7 @@ export class App {
       }
       this.mprRenderers[plane].setGrayFrame(buffer, this.mprFrame(plane));
       this.renderMprPlane(plane);
+      this.scheduleMprResize();
       this.ensureCurrentStatistics(plane);
     } catch (error) {
       if (this.mprRequests[plane].isCurrent(generation)) this.showError(errorMessage(error));
@@ -4078,6 +4100,12 @@ export class App {
       closeToolbarMenus();
       void this.openAiPluginDialog();
     });
+    requiredElement<HTMLButtonElement>('hotkeys-settings-btn').addEventListener('click', () => { closeToolbarMenus(); this.openHotkeysDialog(); });
+    requiredElement<HTMLButtonElement>('hotkeys-close').addEventListener('click', () => this.hotkeysDialog.close());
+    requiredElement<HTMLButtonElement>('hotkeys-cancel').addEventListener('click', () => this.hotkeysDialog.close());
+    requiredElement<HTMLButtonElement>('hotkeys-save').addEventListener('click', () => this.saveHotkeys());
+    requiredElement<HTMLButtonElement>('hotkeys-reset-all').addEventListener('click', () => { this.hotkeyDraft = Object.fromEntries(HOTKEY_ACTIONS.map((action) => [action.id, action[this.hotkeyPlatform]])); this.renderHotkeys(); });
+    requiredElement<HTMLInputElement>('hotkeys-search').addEventListener('input', () => this.renderHotkeys());
     for (const id of ['ai-plugin-close', 'ai-plugin-cancel']) {
       requiredElement<HTMLButtonElement>(id).addEventListener('click', () => this.closeAiPluginDialog());
     }
@@ -4207,9 +4235,6 @@ export class App {
         this.setMprProjection(button.dataset.mprProjection as MprProjectionMode);
       });
     }
-    this.mprSlabThickness.addEventListener('input', () => {
-      this.setMprSlabThickness(Number(this.mprSlabThickness.value));
-    });
     requiredElement<HTMLSelectElement>('vr-preset').addEventListener('change', (event) => {
       this.applyVolumePreset((event.currentTarget as HTMLSelectElement).value as VolumePreset);
     });
@@ -4262,6 +4287,22 @@ export class App {
     const savedCa = localStorage.getItem('remote-pacs.ca-cert-path');
     if (savedUrl) requiredElement<HTMLInputElement>('server-url').value = savedUrl;
     if (savedCa) requiredElement<HTMLInputElement>('ca-cert-path').value = savedCa;
+  }
+
+  /** 桌面端自动填入本地 PACS CA；外部服务器找不到时仍可手动选择。 */
+  private async autoDiscoverCertificate(): Promise<void> {
+    const field = requiredElement<HTMLInputElement>('ca-cert-path');
+    if (field.value.trim()) return;
+    try {
+      const serverUrl = requiredElement<HTMLInputElement>('server-url').value.trim();
+      const discovered = await discoverCaCertificate(serverUrl);
+      if (discovered && !field.value.trim()) {
+        field.value = discovered;
+        localStorage.setItem('remote-pacs.ca-cert-path', discovered);
+      }
+    } catch {
+      // 普通浏览器没有 Tauri IPC，静默跳过并保留手动选择能力。
+    }
   }
 
   /** 打包版（内嵌本地服务）自动登录；非打包版静默跳过。 */
@@ -4349,6 +4390,7 @@ export class App {
       requiredElement<HTMLElement>('login-screen').hidden = true;
       requiredElement<HTMLElement>('app-shell').removeAttribute('aria-hidden');
       await this.loadUserWindowPresets();
+      await this.syncHotkeysFromAccount();
       await this.initializeTransformTools();
       this.resizeViewport();
       this.queuePage.open();
@@ -5514,6 +5556,7 @@ export class App {
         this.angleAwaitingEnd = false;
         void this.refreshAnnotationStatistics(draft, plane);
         this.mprDraft = null;
+        if (!this.continuousAnnotation) void this.setTool('pan');
       } else {
         this.mprDraft = null;
         this.angleAwaitingEnd = false;
@@ -5835,6 +5878,7 @@ export class App {
         this.angleAwaitingEnd = false;
         void this.refreshAnnotationStatistics(draft);
         this.draft = null;
+        if (!this.continuousAnnotation) void this.setTool('pan');
       } else {
         this.draft = null;
         this.angleAwaitingEnd = false;
@@ -5887,47 +5931,180 @@ export class App {
     this.updateUi();
   }
 
-  private keyDown(event: KeyboardEvent): void {
-    const target = event.target as HTMLElement | null;
-    if (target?.matches('input, select, textarea')) return;
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'o') {
-      event.preventDefault();
-      void this.openFiles();
-    } else if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') {
-      event.preventDefault();
-      if (this.mpr && this.viewerMode === 'mpr') {
-        const plane = this.mpr.activePlane;
-        this.changeMprSlice(plane, this.mpr.viewports[plane].sliceIndex - 1);
-      } else if (this.state) void this.setFrame(this.state.currentFrame - 1);
-    } else if (event.key === 'ArrowDown' || event.key === 'ArrowRight') {
-      event.preventDefault();
-      if (this.mpr && this.viewerMode === 'mpr') {
-        const plane = this.mpr.activePlane;
-        this.changeMprSlice(plane, this.mpr.viewports[plane].sliceIndex + 1);
-      } else if (this.state) void this.setFrame(this.state.currentFrame + 1);
-    } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') {
-      event.preventDefault();
-      event.shiftKey ? this.redoAnnotation() : this.undoAnnotation();
-    } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'y') {
-      event.preventDefault();
-      this.redoAnnotation();
-    } else if ((event.key === 'Delete' || event.key === 'Backspace') && this.selectedMeasurementId) {
-      event.preventDefault();
-      this.deleteSelectedAnnotation();
-    } else if (event.key.toLowerCase() === 'v') {
-      this.toggleAnnotationVisibility();
-    } else if (event.key.toLowerCase() === 'i') {
-      this.toggleInvert();
-    } else if (event.key === ' ') {
-      event.preventDefault();
-      this.toggleCine();
-    } else if (event.key === 'Escape') {
-      this.draft = null;
-      this.mprDraft = null;
-      this.selectedMeasurementId = null;
-      this.angleAwaitingEnd = false;
-      this.render();
+  private hotkeyBindings(): Record<string, string | null> {
+    return Object.fromEntries(HOTKEY_ACTIONS.map((action) => [action.id, this.hotkeyOverrides[action.id] ?? action[this.hotkeyPlatform]]));
+  }
+
+  private openHotkeysDialog(): void {
+    this.hotkeyDraft = { ...this.hotkeyBindings() };
+    requiredElement<HTMLInputElement>('hotkeys-search').value = '';
+    this.renderHotkeys();
+    if (!this.hotkeysDialog.open) this.hotkeysDialog.showModal();
+  }
+
+  private renderHotkeys(): void {
+    const query = requiredElement<HTMLInputElement>('hotkeys-search').value.trim().toLowerCase();
+    const list = requiredElement<HTMLElement>('hotkeys-list');
+    const conflicts = detectConflicts(this.hotkeyDraft);
+    list.replaceChildren();
+    requiredElement<HTMLElement>('hotkeys-platform-label').textContent = this.hotkeyPlatform === 'macos' ? 'macOS · ⌘/⌥/⇧' : 'Windows/Linux · Ctrl/Alt/Shift';
+    for (const category of [...new Set(HOTKEY_ACTIONS.map((action) => action.category))]) {
+      const actions = HOTKEY_ACTIONS.filter((action) => action.category === category && (!query || `${action.label} ${action.description}`.toLowerCase().includes(query)));
+      if (!actions.length) continue;
+      const heading = document.createElement('h3'); heading.className = 'hotkeys-category'; heading.textContent = category; list.append(heading);
+      for (const action of actions) {
+        const row = document.createElement('div'); row.className = 'hotkeys-row'; row.dataset.actionId = action.id;
+        const title = document.createElement('div');
+        title.innerHTML = `<strong>${action.label}${action.dangerous ? ' <span class="danger-mark">需确认</span>' : ''}</strong><small>${action.description}</small>`;
+        const input = document.createElement('input'); input.className = 'hotkey-input'; input.readOnly = true; input.value = displayHotkey(this.hotkeyDraft[action.id], this.hotkeyPlatform); input.dataset.actionId = action.id; input.title = '点击后按下快捷键';
+        if (conflicts.has(normalizeHotkey(this.hotkeyDraft[action.id] ?? ''))) input.classList.add('conflict');
+        input.addEventListener('keydown', (event) => { event.preventDefault(); if (event.key === 'Escape') { input.blur(); return; } this.hotkeyDraft[action.id] = normalizeHotkey(eventHotkey(event)); this.renderHotkeys(); });
+        input.addEventListener('click', () => { input.value = '请按下快捷键…'; });
+        const actionsEl = document.createElement('div'); actionsEl.className = 'hotkey-actions';
+        const clear = document.createElement('button'); clear.type = 'button'; clear.textContent = '清除'; clear.addEventListener('click', () => { this.hotkeyDraft[action.id] = null; this.renderHotkeys(); });
+        const reset = document.createElement('button'); reset.type = 'button'; reset.textContent = '默认'; reset.addEventListener('click', () => { this.hotkeyDraft[action.id] = action[this.hotkeyPlatform]; this.renderHotkeys(); });
+        actionsEl.append(clear, reset); row.append(title, input, actionsEl); list.append(row);
+      }
     }
+    requiredElement<HTMLElement>('hotkeys-sync-status').textContent = conflicts.size ? `存在 ${conflicts.size} 组冲突` : '本地缓存 · 待保存';
+    requiredElement<HTMLElement>('hotkeys-error').hidden = conflicts.size === 0;
+    if (conflicts.size) requiredElement<HTMLElement>('hotkeys-error').textContent = '快捷键冲突，请修改后再保存。';
+  }
+
+  private saveHotkeys(): void {
+    const conflicts = detectConflicts(this.hotkeyDraft);
+    if (conflicts.size) { this.renderHotkeys(); return; }
+    this.hotkeyOverrides = {};
+    for (const action of HOTKEY_ACTIONS) if (this.hotkeyDraft[action.id] !== action[this.hotkeyPlatform]) this.hotkeyOverrides[action.id] = this.hotkeyDraft[action.id] ?? null;
+    localStorage.setItem(`aetheris.hotkeys.${this.hotkeyPlatform}`, JSON.stringify(this.hotkeyOverrides));
+    if (this.remoteUser) {
+      void updateHotkeyPreferences({ platform: this.hotkeyPlatform, schema_version: 1, overrides: this.hotkeyOverrides }).catch(() => {
+        requiredElement<HTMLElement>('hotkeys-sync-status').textContent = '同步失败 · 已保存本地';
+      });
+    }
+    this.hotkeysDialog.close();
+    this.updateUi();
+  }
+
+  private loadHotkeys(): void {
+    try { this.hotkeyOverrides = JSON.parse(localStorage.getItem(`aetheris.hotkeys.${this.hotkeyPlatform}`) ?? '{}') as Record<string, string | null>; } catch { this.hotkeyOverrides = {}; }
+  }
+
+  private async syncHotkeysFromAccount(): Promise<void> {
+    try {
+      const preferences = await getHotkeyPreferences();
+      const current = preferences.find((item) => item.platform === this.hotkeyPlatform);
+      if (!current) return;
+      this.hotkeyOverrides = (current.overrides ?? {}) as Record<string, string | null>;
+      localStorage.setItem(`aetheris.hotkeys.${this.hotkeyPlatform}`, JSON.stringify(this.hotkeyOverrides));
+    } catch {
+      // 离线或旧服务端时继续使用本地设置。
+    }
+  }
+
+  private setSyncMode(mode: 'off' | 'position' | 'index'): void {
+    this.syncMode = mode;
+    this.syncScrollEnabled = mode !== 'off';
+    this.refreshSyncBadges(); this.render(); this.updateUi();
+  }
+
+  private setSmoothScaling(enabled: boolean): void {
+    this.smoothScaling = enabled;
+    for (const pane of this.panes) pane.renderer.setSmoothScaling(enabled);
+    for (const renderer of Object.values(this.mprRenderers)) renderer.setSmoothScaling(enabled);
+    this.render();
+  }
+
+  private fitCurrentView(oneToOne: boolean): void {
+    const view = this.activeViewTransform();
+    if (!view) return;
+    const frame = this.viewerMode === 'mpr' && this.mpr ? this.mprFrame(this.mpr.activePlane) : this.currentFrame();
+    const renderer = this.viewerMode === 'mpr' && this.mpr ? this.mprRenderers[this.mpr.activePlane] : this.renderer;
+    const base = fitScale(renderer.getViewport(), imageGeometry(frame), view.rotation);
+    view.zoom = oneToOne ? 1 / Math.max(base, 0.0001) : 1;
+    view.panX = 0; view.panY = 0; this.render(); this.updateUi();
+  }
+
+  private downloadCanvas(canvas: HTMLCanvasElement, name: string): void {
+    canvas.toBlob(async (blob) => {
+      if (!blob) return;
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      if (await savePng(bytes, name)) return;
+      const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = name; link.click(); URL.revokeObjectURL(url);
+    }, 'image/png');
+  }
+
+  private capturePane(): void {
+    if (this.viewerMode === 'vr') {
+      const rect = this.volumeCanvas.getBoundingClientRect();
+      const ratio = window.devicePixelRatio || 1;
+      const canvas = document.createElement('canvas'); canvas.width = Math.max(1, Math.round(rect.width * ratio)); canvas.height = Math.max(1, Math.round(rect.height * ratio));
+      const context = canvas.getContext('2d'); if (!context) return; context.scale(ratio, ratio); context.drawImage(this.volumeCanvas, 0, 0, rect.width, rect.height); this.downloadCanvas(canvas, `aetheris-pane-${new Date().toISOString().replace(/[:.]/g, '-')}.png`); return;
+    }
+    const source = this.viewerMode === 'mpr' && this.mpr ? this.mprRenderers[this.mpr.activePlane] : null;
+    const pane = this.activePane; const rect = source ? requiredPlaneElement(this.mpr!.activePlane).getBoundingClientRect() : pane.element.getBoundingClientRect(); const canvas = document.createElement('canvas'); const ratio = window.devicePixelRatio || 1; canvas.width = Math.max(1, Math.round(rect.width * ratio)); canvas.height = Math.max(1, Math.round(rect.height * ratio)); const context = canvas.getContext('2d'); if (!context) return; context.scale(ratio, ratio); context.drawImage(source ? source.getImageCanvas() : pane.imageCanvas, 0, 0, rect.width, rect.height); context.drawImage(source ? source.getOverlayCanvas() : pane.overlayCanvas, 0, 0, rect.width, rect.height); this.downloadCanvas(canvas, `aetheris-pane-${new Date().toISOString().replace(/[:.]/g, '-')}.png`);
+  }
+
+  private captureViewport(): void {
+    const rect = this.viewport.getBoundingClientRect(); const ratio = window.devicePixelRatio || 1; const canvas = document.createElement('canvas'); canvas.width = Math.max(1, Math.round(rect.width * ratio)); canvas.height = Math.max(1, Math.round(rect.height * ratio)); const context = canvas.getContext('2d'); if (!context) return; context.scale(ratio, ratio);
+    if (this.viewerMode === 'vr') { context.drawImage(this.volumeCanvas, 0, 0, rect.width, rect.height); }
+    else if (this.viewerMode === 'mpr') { for (const plane of MPR_PLANES) { const pane = requiredPlaneElement(plane); const paneRect = pane.getBoundingClientRect(); const renderer = this.mprRenderers[plane]; context.drawImage(renderer.getImageCanvas(), paneRect.left - rect.left, paneRect.top - rect.top, paneRect.width, paneRect.height); context.drawImage(renderer.getOverlayCanvas(), paneRect.left - rect.left, paneRect.top - rect.top, paneRect.width, paneRect.height); } }
+    else { for (const pane of this.panes) { const paneRect = pane.element.getBoundingClientRect(); context.drawImage(pane.imageCanvas, paneRect.left - rect.left, paneRect.top - rect.top, paneRect.width, paneRect.height); context.drawImage(pane.overlayCanvas, paneRect.left - rect.left, paneRect.top - rect.top, paneRect.width, paneRect.height); } }
+    this.downloadCanvas(canvas, `aetheris-viewport-${new Date().toISOString().replace(/[:.]/g, '-')}.png`);
+  }
+
+  private startManualCapture(): void {
+    const overlay = document.createElement('div'); overlay.className = 'screenshot-selection'; this.viewport.append(overlay); let start: Point | null = null;
+    const move = (event: PointerEvent) => { if (!start) return; const rect = this.viewport.getBoundingClientRect(); const x = Math.max(0, Math.min(rect.width, event.clientX - rect.left)); const y = Math.max(0, Math.min(rect.height, event.clientY - rect.top)); Object.assign(overlay.style, { left: `${Math.min(start.x, x)}px`, top: `${Math.min(start.y, y)}px`, width: `${Math.abs(x - start.x)}px`, height: `${Math.abs(y - start.y)}px` }); };
+    const finish = (event: PointerEvent) => { if (!start) return; move(event); const box = overlay.getBoundingClientRect(); const ratio = window.devicePixelRatio || 1; const canvas = document.createElement('canvas'); canvas.width = Math.max(1, Math.round(box.width * ratio)); canvas.height = Math.max(1, Math.round(box.height * ratio)); const context = canvas.getContext('2d'); if (context) { context.scale(ratio, ratio); if (this.viewerMode === 'vr') { const vr = this.volumeCanvas.getBoundingClientRect(); context.drawImage(this.volumeCanvas, vr.left - box.left, vr.top - box.top, vr.width, vr.height); } else if (this.viewerMode === 'mpr') { for (const plane of MPR_PLANES) { const pane = requiredPlaneElement(plane); const paneRect = pane.getBoundingClientRect(); const renderer = this.mprRenderers[plane]; const dx = paneRect.left - box.left; const dy = paneRect.top - box.top; context.drawImage(renderer.getImageCanvas(), dx, dy, paneRect.width, paneRect.height); context.drawImage(renderer.getOverlayCanvas(), dx, dy, paneRect.width, paneRect.height); } } else { for (const pane of this.panes) { const paneRect = pane.element.getBoundingClientRect(); const dx = paneRect.left - box.left; const dy = paneRect.top - box.top; context.drawImage(pane.imageCanvas, dx, dy, paneRect.width, paneRect.height); context.drawImage(pane.overlayCanvas, dx, dy, paneRect.width, paneRect.height); } } this.downloadCanvas(canvas, `aetheris-selection-${new Date().toISOString().replace(/[:.]/g, '-')}.png`); } cleanup(); };
+    const cleanup = () => { overlay.remove(); this.viewport.removeEventListener('pointermove', move); this.viewport.removeEventListener('pointerup', finish); this.viewport.classList.remove('screenshot-mode'); };
+    overlay.addEventListener('pointerdown', (event) => { start = { x: event.offsetX, y: event.offsetY }; overlay.setPointerCapture(event.pointerId); });
+    this.viewport.classList.add('screenshot-mode'); this.viewport.addEventListener('pointermove', move); this.viewport.addEventListener('pointerup', finish); this.viewport.addEventListener('pointerdown', (event) => { if (!start) start = { x: event.offsetX, y: event.offsetY }; }, { once: true });
+    this.screenshotCleanup = cleanup;
+  }
+
+  private screenshotCleanup: (() => void) | null = null;
+
+  private executeHotkey(id: string, event: KeyboardEvent): void {
+    event.preventDefault();
+    switch (id) {
+      case 'open-dicom': void this.openFiles(); break;
+      case 'previous-frame': if (this.mpr && this.viewerMode === 'mpr') this.changeMprSlice(this.mpr.activePlane, this.mpr.viewports[this.mpr.activePlane].sliceIndex - 1); else if (this.state) void this.setFrame(this.state.currentFrame - 1); break;
+      case 'next-frame': if (this.mpr && this.viewerMode === 'mpr') this.changeMprSlice(this.mpr.activePlane, this.mpr.viewports[this.mpr.activePlane].sliceIndex + 1); else if (this.state) void this.setFrame(this.state.currentFrame + 1); break;
+      case 'first-frame': if (this.state) void this.setFrame(0); break;
+      case 'last-frame': if (this.state) void this.setFrame(this.state.metadata.frames.length - 1); break;
+      case 'cine-toggle': this.toggleCine(); break;
+      case 'cine-slower': this.cineSpeed = Math.max(0.25, this.cineSpeed / 2); this.cineSpeedSelect.value = String(this.cineSpeed); this.updateUi(); break;
+      case 'cine-faster': this.cineSpeed = Math.min(8, this.cineSpeed * 2); this.cineSpeedSelect.value = String(this.cineSpeed); this.updateUi(); break;
+      case 'zoom-in': if (this.state) this.state.zoom = Math.min(10, this.state.zoom * 1.2); this.render(); break;
+      case 'zoom-out': if (this.state) this.state.zoom = Math.max(0.1, this.state.zoom / 1.2); this.render(); break;
+      case 'reset-view': this.resetView(); break; case 'fit-window': this.fitCurrentView(false); break; case 'one-to-one': this.fitCurrentView(true); break; case 'open-hotkeys': this.openHotkeysDialog(); break;
+      case 'window': void this.setTool('window'); break; case 'pan': void this.setTool('pan'); break; case 'crosshair': void this.setTool('crosshair'); break;
+      case 'mode-2d': void this.setViewerMode('2d'); break; case 'mode-mpr': void this.setViewerMode('mpr'); break; case 'mode-vr': void this.setViewerMode('vr'); break;
+      case 'invert': this.toggleInvert(); break; case 'smooth-scaling': this.setSmoothScaling(!this.smoothScaling); break;
+      case 'length': case 'angle': case 'arrow': case 'ellipse_roi': case 'rectangle_roi': case 'point_probe': case 'mask_brush': case 'mask_eraser': void this.setTool(id as ToolMode); break;
+      case 'toggle-annotations': case 'toggle-annotations-menu': this.toggleAnnotationVisibility(); break; case 'undo': this.undoAnnotation(); break; case 'redo': this.redoAnnotation(); break;
+      case 'delete-selected': if (this.selectedMeasurementId) this.deleteSelectedAnnotation(); break; case 'clear-current': this.clearAnnotations('current'); break; case 'clear-series': this.clearAnnotations('series'); break;
+      case 'continuous-annotation': this.continuousAnnotation = !this.continuousAnnotation; this.updateUi(); break; case 'localization-lines': this.showLocalizationLines = !this.showLocalizationLines; this.refreshSyncBadges(); this.render(); break; case 'corner-info': this.showCornerInfo = !this.showCornerInfo; this.viewport.classList.toggle('hide-corner-info', !this.showCornerInfo); break;
+      case 'sync-position': this.setSyncMode(this.syncMode === 'position' ? 'off' : 'position'); break; case 'sync-index': this.setSyncMode(this.syncMode === 'index' ? 'off' : 'index'); break;
+      case 'capture-pane': this.capturePane(); break; case 'capture-select': this.startManualCapture(); break; case 'capture-viewport': this.captureViewport(); break;
+    }
+  }
+
+  private keyDown(event: KeyboardEvent): void {
+    if (isEditableTarget(event.target)) return;
+    if (event.key === 'Escape' && this.screenshotCleanup) { this.screenshotCleanup(); this.screenshotCleanup = null; return; }
+    let key = normalizeHotkey(eventHotkey(event));
+    if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+      if (event.key === 'ArrowUp') key = 'ArrowLeft';
+      if (event.key === 'ArrowDown') key = 'ArrowRight';
+      if (event.key === 'Backspace') key = 'Delete';
+    }
+    const bindings = this.hotkeyBindings();
+    const action = HOTKEY_ACTIONS.find((candidate) => bindings[candidate.id] && normalizeHotkey(bindings[candidate.id]!) === key);
+    if (action) this.executeHotkey(action.id, event);
+    else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'y') this.executeHotkey('redo', event);
+    else if (event.key === 'Escape') { this.draft = null; this.mprDraft = null; this.selectedMeasurementId = null; this.angleAwaitingEnd = false; this.render(); }
   }
 
   private hitTest(screenPoint: Point): AnnotationHit | null {
@@ -6519,9 +6696,24 @@ export class App {
   }
 
   private setupResizeObserver(): void {
-    const observer = new ResizeObserver(() => this.resizeViewport());
+    const observer = new ResizeObserver(() => {
+      if (this.viewerMode === 'mpr') this.scheduleMprResize();
+      else this.resizeViewport();
+    });
     observer.observe(this.viewport);
+    observer.observe(requiredElement<HTMLElement>('mpr-grid'));
+    for (const plane of MPR_PLANES) observer.observe(requiredPlaneElement(plane));
     this.resizeViewport();
+  }
+
+  /** 将 MPR 的尺寸同步和绘制合并到下一帧，避免 hidden -> visible 时擦掉首帧。 */
+  private scheduleMprResize(): void {
+    if (this.mprResizeFrame != null) return;
+    this.mprResizeFrame = requestAnimationFrame(() => {
+      this.mprResizeFrame = null;
+      if (this.viewerMode !== 'mpr' || !this.mpr) return;
+      this.resizeViewport();
+    });
   }
 
   private resizeViewport(): void {
@@ -6572,7 +6764,7 @@ export class App {
   /** 本窗格当前帧上应绘制的其他序列扫描定位线（屏幕坐标）。 */
   private crossReferenceLinesFor(pane: SeriesPane): CrossReferenceLine[] {
     const state = pane.state;
-    if (!state || !this.syncScrollEnabled) return [];
+    if (!state || !this.showLocalizationLines || this.syncMode === 'off') return [];
     if (this.panes.filter((candidate) => candidate.state != null).length < 2) return [];
     const targetFrame = state.metadata.frames[state.currentFrame];
     if (!targetFrame || !frameHasGeometry(targetFrame)) return [];
@@ -6603,7 +6795,7 @@ export class App {
       if (pane.syncManualExcluded) reason = '手动';
       else if (state) reason = syncEligibility(state.metadata.frames).reason;
       pane.syncExcludedReason = reason;
-      const show = reason != null && this.syncScrollEnabled;
+      const show = reason != null && this.syncMode !== 'off' && this.showLocalizationLines;
       pane.syncBadge.hidden = !show;
       if (show) {
         pane.syncBadge.textContent = reason === '手动'
@@ -6628,7 +6820,20 @@ export class App {
       this.gpuMprRenderer.setProjection(this.mprProjection, this.mprSlabThicknessMm);
       this.gpuMprRenderer.setVoiFunction(this.state?.voiFunction ?? 'LINEAR');
       this.gpuMprRenderer.render();
-      this.mprRenderers[plane].drawExternalImage(this.gpuMprRenderer.getCanvas());
+      const gpu = this.gpuMprRenderer;
+      const generation = ++this.mprGpuCopyGeneration[plane];
+      const target = this.mprRenderers[plane];
+      void target.drawExternalImageAsync(
+        gpu.getCanvas(),
+        () => generation === this.mprGpuCopyGeneration[plane]
+          && this.viewerMode === 'mpr'
+          && this.mprObliqueMode
+          && this.gpuMprRenderer === gpu,
+      ).catch((error) => {
+        if (generation === this.mprGpuCopyGeneration[plane]) {
+          console.warn(`MPR ${plane} 图像帧提交失败`, error);
+        }
+      });
       this.mprRenderers[plane].renderMprOverlay(
         this.mpr.viewports[plane],
         this.mprFrame(plane),
@@ -6949,6 +7154,7 @@ export class App {
     appShell.classList.toggle('multi-pane', this.multiPane);
     this.viewport.classList.toggle('mpr-active', this.viewerMode === 'mpr');
     this.viewport.classList.toggle('vr-active', this.viewerMode === 'vr');
+    this.viewport.classList.toggle('hide-corner-info', !this.showCornerInfo);
     requiredElement<HTMLElement>('mpr-grid').hidden = this.viewerMode !== 'mpr';
     requiredElement<HTMLElement>('vr-view').hidden = this.viewerMode !== 'vr';
     requiredElement<HTMLElement>('empty-state').hidden = workspaceHasSeries;
@@ -7041,14 +7247,6 @@ export class App {
       button.setAttribute('aria-pressed', String(active));
       button.disabled = this.viewerMode !== 'mpr' || !this.mpr;
     }
-    this.mprSlabThickness.value = String(this.mprSlabThicknessMm);
-    this.mprSlabThickness.disabled = this.viewerMode !== 'mpr'
-      || !this.mpr
-      || this.mprProjection === 'slice';
-    setText(
-      'mpr-slab-value',
-      `${this.mprSlabThicknessMm.toFixed(this.mprSlabThicknessMm < 10 ? 1 : 0)} mm`,
-    );
     const volumeControls = requiredElement<HTMLElement>('vr-controls');
     volumeControls.hidden = this.viewerMode !== 'vr';
     this.updateMaskSegmentOptions();

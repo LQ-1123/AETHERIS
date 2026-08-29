@@ -1,4 +1,5 @@
 import { chromium } from 'playwright-core';
+import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 
 const baseUrl = process.env.VIEWER_URL ?? 'http://127.0.0.1:1420';
@@ -17,7 +18,7 @@ const viewportHeight = Number(process.env.VIEWPORT_HEIGHT ?? 800);
 const page = await browser.newPage({ viewport: { width: viewportWidth, height: viewportHeight } });
 const pageErrors = [];
 page.on('pageerror', (error) => pageErrors.push(error.message));
-await page.goto(`${baseUrl}/?mode=report`, { waitUntil: 'networkidle' });
+await page.goto(`${baseUrl}/?mode=report&acceptance=browser`, { waitUntil: 'networkidle' });
 
 await page.evaluate(() => {
   document.getElementById('login-screen').hidden = true;
@@ -48,4 +49,5 @@ const metrics = await page.evaluate(() => ({
   rootHeight: document.getElementById('report-window-root').getBoundingClientRect().height,
 }));
 console.log(JSON.stringify({ metrics, pageErrors }, null, 2));
+assert.deepEqual(pageErrors, [], `浏览器脚本错误: ${pageErrors.join(' | ')}`);
 await browser.close();

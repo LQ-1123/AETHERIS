@@ -68,6 +68,8 @@ import type {
 
 type InvokeFn = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
 
+export interface HotkeyPreferences { platform: 'windows' | 'macos'; schema_version: number; overrides: Record<string, string | null>; revision: number; }
+
 let invokeCache: InvokeFn | null = null;
 
 async function getInvoke(): Promise<InvokeFn> {
@@ -87,6 +89,29 @@ export async function chooseDicomFiles(): Promise<string[] | null> {
   });
   if (!selected) return null;
   return Array.isArray(selected) ? selected : [selected];
+}
+
+export async function getHotkeyPreferences(): Promise<HotkeyPreferences[]> {
+  const invoke = await getInvoke();
+  return invoke<HotkeyPreferences[]>('get_hotkey_preferences');
+}
+
+export async function updateHotkeyPreferences(input: { platform: 'windows' | 'macos'; schema_version: number; overrides: Record<string, string | null>; expected_revision?: number | null }): Promise<HotkeyPreferences> {
+  const invoke = await getInvoke();
+  return invoke<HotkeyPreferences>('update_hotkey_preferences', { request: input });
+}
+
+export async function savePng(bytes: Uint8Array, defaultName: string): Promise<boolean> {
+  try {
+    const { save } = await import('@tauri-apps/plugin-dialog');
+    const destination = await save({ defaultPath: defaultName, filters: [{ name: 'PNG', extensions: ['png'] }] });
+    if (!destination) return false;
+    const invoke = await getInvoke();
+    await invoke('save_png', { destination, bytes: Array.from(bytes) });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function exportFromPacs(studyUid: string, seriesUid?: string): Promise<Record<string, unknown> | null> {
@@ -227,6 +252,12 @@ export async function chooseCaCertificate(): Promise<string | null> {
     filters: [{ name: 'CA certificate', extensions: ['crt', 'pem', 'cer'] }],
   });
   return typeof selected === 'string' ? selected : null;
+}
+
+/** 在桌面端按本地 PACS 的标准目录自动发现 CA；浏览器环境会返回 null。 */
+export async function discoverCaCertificate(serverUrl: string): Promise<string | null> {
+  const invoke = await getInvoke();
+  return invoke<string | null>('discover_ca_certificate', { serverUrl });
 }
 
 export async function openSeries(paths: string[]): Promise<SeriesMetadata> {

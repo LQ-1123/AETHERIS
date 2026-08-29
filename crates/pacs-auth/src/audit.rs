@@ -63,6 +63,7 @@ pub enum Action {
     ReportTemplatePublished,
     ReportTemplateArchived,
     StudyQcChanged,
+    HotkeyPreferencesChanged,
 }
 
 impl Action {
@@ -109,6 +110,7 @@ impl Action {
             Self::ReportTemplatePublished => "report_template_published",
             Self::ReportTemplateArchived => "report_template_archived",
             Self::StudyQcChanged => "study_qc_changed",
+            Self::HotkeyPreferencesChanged => "hotkey_preferences_changed",
         }
     }
 }
@@ -180,6 +182,16 @@ impl Entry {
 
     pub fn with_detail(mut self, detail: Value) -> Self {
         self.detail = Some(detail);
+        self
+    }
+
+    pub fn with_request_context(
+        mut self,
+        client_ip: Option<String>,
+        user_agent: Option<String>,
+    ) -> Self {
+        self.client_ip = client_ip;
+        self.user_agent = user_agent;
         self
     }
 }

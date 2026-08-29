@@ -1,7 +1,7 @@
 # Remote PACS API 接口文档
 
 > 文档版本：1.0  
-> 代码基线：2026-08-09 当前仓库实现  
+> 代码基线：v1.0.0（2026-08-28 当前仓库实现）
 > 适用对象：管理员前端、医生工作站、院内系统集成方、自动化运维程序
 
 ## 1. 概述
@@ -21,6 +21,7 @@ Remote PACS 将影像查看器与业务窗口解耦：查看器负责影像显�
 | `/api` | Viewer 工作列表、标注、分割 |
 | `/api/dicom` | DICOM 标签修订与版本历史 |
 | `/dicomweb` | QIDO-RS、WADO-RS、STOW-RS |
+| `/healthz`、`/readyz` | 进程存活与数据库/存储就绪探针（无需认证） |
 | `/api-checker` | 浏览器 API 检测中心 |
 
 生产环境应只通过 HTTPS 暴露接口。若部署使用自签发 CA，调用方应将该 CA 导入系统或客户端信任库；不要长期使用 `curl -k` 跳过证书验证。
@@ -825,6 +826,30 @@ Content-Type: application/dicom
 QIDO 查询和 DICOM JSON 遵循 DICOMweb 标签对象格式。调用方应使用响应的实际 `Content-Type`，尤其注意 `204` 没有 JSON body。
 
 ## 16. API 检测中心
+
+## 15. Viewer 快捷键偏好
+
+主 Viewer 的快捷键按账号和操作系统平台分别保存，服务端只保存用户主动修改的覆盖项：
+
+```http
+GET /api/v1/preferences/hotkeys
+PATCH /api/v1/preferences/hotkeys
+Content-Type: application/json
+Authorization: Bearer TOKEN
+```
+
+更新请求示例：
+
+```json
+{
+  "platform": "macos",
+  "schema_version": 1,
+  "overrides": { "capture-pane": "P", "capture-select": "Meta+P" },
+  "expected_revision": 2
+}
+```
+
+`expected_revision` 不匹配时返回 `409`，避免多台设备静默覆盖。接口只允许当前登录用户访问；快捷键变更审计仅记录 action ID、平台和 revision，不记录患者数据。
 
 浏览器访问：
 

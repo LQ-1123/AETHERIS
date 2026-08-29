@@ -29,6 +29,7 @@ export class Renderer {
   private frame: FrameMetadata | null = null;
   private lut: Uint8Array | null = null;
   private inverted = false;
+  private smoothScaling = false;
   private viewport: ViewportSize = { width: 1, height: 1 };
 
   constructor(
@@ -52,8 +53,12 @@ export class Renderer {
     this.viewport = { width: Math.max(1, width), height: Math.max(1, height) };
     const ratio = window.devicePixelRatio || 1;
     for (const canvas of [this.imageCanvas, this.overlayCanvas]) {
-      canvas.width = Math.round(this.viewport.width * ratio);
-      canvas.height = Math.round(this.viewport.height * ratio);
+      const pixelWidth = Math.round(this.viewport.width * ratio);
+      const pixelHeight = Math.round(this.viewport.height * ratio);
+      // Assigning canvas.width/height clears the bitmap. Avoid doing that for
+      // repeated ResizeObserver notifications with the same dimensions.
+      if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
+      if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
       canvas.style.width = `${this.viewport.width}px`;
       canvas.style.height = `${this.viewport.height}px`;
     }
@@ -95,6 +100,36 @@ export class Renderer {
     this.imageContext.clearRect(0, 0, this.viewport.width, this.viewport.height);
     this.imageContext.drawImage(source, 0, 0, this.viewport.width, this.viewport.height);
     this.imageContext.restore();
+  }
+
+  /**
+   * 先把 WebGL Canvas 固定成独立快照，再交给 2D Canvas。
+   * WKWebView 有时会在同一轮 JS 任务里读到 WebGL backing store 的上一帧。
+   */
+  async drawExternalImageAsync(
+    source: CanvasImageSource,
+    shouldCommit: () => boolean = () => true,
+  ): Promise<boolean> {
+    if (typeof createImageBitmap !== 'function') {
+      if (!shouldCommit()) return false;
+      this.drawExternalImage(source);
+      return true;
+    }
+    let bitmap: ImageBitmap;
+    try {
+      bitmap = await createImageBitmap(source);
+    } catch {
+      if (!shouldCommit()) return false;
+      this.drawExternalImage(source);
+      return true;
+    }
+    try {
+      if (!shouldCommit()) return false;
+      this.drawExternalImage(bitmap);
+      return true;
+    } finally {
+      bitmap.close();
+    }
   }
 
   render(
@@ -160,6 +195,10 @@ export class Renderer {
     if (this.frameData) this.bakeSource();
   }
 
+  setSmoothScaling(enabled: boolean): void {
+    this.smoothScaling = enabled;
+  }
+
   /** 把当前帧按窗宽窗位(或原始灰度)与反色标志烘焙进 sourceCanvas。 */
   private bakeSource(): void {
     if (!this.frameData || !this.frame) return;
@@ -207,7 +246,7 @@ export class Renderer {
   ): void {    const image = imageGeometry(frame);
     const transform = renderTransform(this.viewport, image, view);
     this.imageContext.save();
-    this.imageContext.imageSmoothingEnabled = false;
+    this.imageContext.imageSmoothingEnabled = this.smoothScaling;
     this.imageContext.translate(transform.centerX, transform.centerY);
     this.imageContext.scale(transform.scale, transform.scale);
     this.imageContext.rotate(view.rotation * Math.PI / 180);
@@ -289,7 +328,7 @@ export class Renderer {
     const transform = renderTransform(this.viewport, image, view);
     const context = this.overlayContext;
     context.save();
-    context.imageSmoothingEnabled = false;
+    context.imageSmoothingEnabled = this.smoothScaling;
     context.translate(transform.centerX, transform.centerY);
     context.scale(transform.scale, transform.scale);
     context.rotate(view.rotation * Math.PI / 180);
@@ -320,6 +359,9 @@ export class Renderer {
   getViewport(): ViewportSize {
     return this.viewport;
   }
+
+  getImageCanvas(): HTMLCanvasElement { return this.imageCanvas; }
+  getOverlayCanvas(): HTMLCanvasElement { return this.overlayCanvas; }
 
   clear(): void {
     this.frameData = null;

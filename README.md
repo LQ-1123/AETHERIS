@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://github.com/LQ-1123/AETHERIS/releases">Download</a>
   ·
-  <a href="doc/releases/v0.5.0.md">Release notes</a>
+  <a href="doc/releases/v1.0.0.md">Release notes</a>
   ·
   <a href="doc/api-reference.md">API reference</a>
   ·
@@ -21,7 +21,7 @@
 
 <p align="center">
 
-![Release](https://img.shields.io/badge/Release-v0.5.0-58b8c7)
+![Release](https://img.shields.io/badge/Release-v1.0.0-58b8c7)
 ![Rust](https://img.shields.io/badge/Rust-1.97%2B-e7e9eb?logo=rust&logoColor=white)
 ![Tauri](https://img.shields.io/badge/Tauri-2-58b8c7?logo=tauri&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-14%2B-336791?logo=postgresql&logoColor=white)
@@ -48,14 +48,14 @@
 
 The platform keeps the Viewer focused on imaging while workflow state and permissions remain server-owned, auditable, and institution-scoped.
 
-## Release v0.5.0
+## Release v1.0.0
 
-v0.5.0 adds Study-level image QC and returned-report review on top of the v0.4.x baseline, then consolidates administrator-only operations into a separate administration workspace. Migrations `0036`/`0037` add an optional institution-scoped device link for Router destinations and require explicit unlinking before physical device deletion. Source, APIs, permissions, migration tests, engineering checks, and desktop acceptance are synchronized; macOS/Windows packages still require platform-pipeline generation and installation verification.
+v1.0.0 is a controlled single-institution stable release. It includes the v0.6 clinical/reporting baseline, explicit production configuration checks, health/readiness probes, reproducible DCMTK interoperability acceptance, migration coverage through `0045`, Viewer keyboard preferences and PNG capture, and documented backup/recovery/rollback procedures. The release gate uses synthetic data and DCMTK; it does not claim real-hospital device, regulatory, clinical, signed-package, or notarization acceptance.
 
 | Deliverable | Status |
 | --- | --- | --- |
-| Source, migrations, APIs, permissions, and engineering checks | Complete; see [v0.5.0 release notes](doc/releases/v0.5.0.md) |
-| macOS/Windows packages, signatures, and SHA-256 | Pending platform-pipeline generation and installation verification |
+| Source, migrations, APIs, permissions, engineering checks, and DCMTK simulation | Complete; see [v1.0.0 release notes](doc/releases/v1.0.0.md) |
+| macOS/Windows packages, signatures, notarization, and SHA-256 | Must be generated and verified on the target platform before distribution |
 
 Phase 1 must still run alongside the hospital core PACS; it is not a replacement or the sole formal diagnostic system.
 
@@ -220,6 +220,8 @@ Docker Compose starts PostgreSQL, `pacsd`, persistent DICOM storage, and the DCM
 ```bash
 cp .env.example .env
 # Set strong POSTGRES_PASSWORD, PACS_ADMIN_PASSWORD, and PACS_JWT_SECRET values.
+# For a local-only DCMTK simulation, set PACS_TLS_ALLOW_SELF_SIGNED=true;
+# production deployments must provide PACS_TLS_CERT_PATH/PACS_TLS_KEY_PATH.
 docker compose up -d --build
 docker compose logs -f pacsd
 ```
@@ -263,7 +265,7 @@ The Windows all-in-one installer is built with the manually triggered [Build Win
 
 ## Engineering validation
 
-The repository CI runs formatting, linting, unit/integration tests, PostgreSQL-backed database tests, and DCMTK interoperability traffic. The v0.5.0 release notes also record clean-database and `0035 -> 0037` migration tests, the Viewer frontend suite, Tauri checks, QC-window acceptance, and administration-workspace Playwright acceptance; package integrity still requires the platform release pipelines.
+The repository CI runs formatting, linting, unit/integration tests, PostgreSQL-backed database tests, Viewer tests/build, and DCMTK interoperability traffic. Run `tools/dcmtk-v1-acceptance.sh` with an isolated `PACS_TEST_DATABASE_URL` to retain per-test logs and exit codes. Browser visual acceptance scripts fail on any page error. Package integrity still requires the platform release pipelines.
 
 ```bash
 cargo fmt --all -- --check
@@ -279,6 +281,9 @@ npm test
 ## Documentation
 
 - [v0.5.0 release notes](doc/releases/v0.5.0.md)
+- [v1.0.0 release notes](doc/releases/v1.0.0.md)
+- [v1.0.0 stability gate](doc/releases/v1.0-stability-release-readiness.md)
+- [Backup and recovery runbook](doc/operations/v1.0-backup-recovery.md)
 - [Clinical and administrative API reference](doc/api-reference.md)
 - [System introduction and engineering design](doc/remote-pacs-system-introduction.md)
 - [Implemented function summary](doc/system-function-summary.md)

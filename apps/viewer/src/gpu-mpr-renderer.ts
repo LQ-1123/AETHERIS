@@ -226,6 +226,10 @@ export class GpuMprRenderer {
   render(): void {
     if (this.disposed) return;
     this.renderer.render(this.scene, this.camera);
+    // Complete the WebGL command queue before the frame is copied into the 2D
+    // canvas. Some Tauri WebViews otherwise expose the previous (black) frame
+    // until the next pointer or wheel event causes another render.
+    this.renderer.getContext().finish();
   }
 
   getCanvas(): HTMLCanvasElement {

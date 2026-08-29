@@ -23,7 +23,7 @@
         <label>
           <span>CA 证书</span>
           <span class="path-control">
-            <input id="ca-cert-path" name="certificate" type="text" required spellcheck="false" />
+            <input id="ca-cert-path" name="certificate" type="text" required spellcheck="false" placeholder="自动查找，找不到时手动选择" />
             <button id="choose-ca-btn" class="icon-button" type="button" title="选择 CA 证书" aria-label="选择 CA 证书">
               <i data-lucide="folder-open"></i>
             </button>
@@ -78,139 +78,128 @@
 
     <main id="app-shell">
       <header id="toolbar">
-        <div class="tgroup">
-        <div class="brand" aria-label="AETHERIS Medical Imaging Cloud">
-          <img class="brand-logo toolbar-logo" src="/aetheris-logo.jpg" alt="" />
-          <span class="brand-name">AETHERIS</span>
-        </div>
-        <div class="toolbar-divider"></div>
-        <button id="queue-btn" class="icon-button" type="button" title="工作队列" aria-label="打开工作队列">
-          <i data-lucide="clipboard-list"></i>
-        </button>
-        <button id="exam-request-btn" class="icon-button" type="button" title="检查申请单" aria-label="打开检查申请单" hidden>
-          <i data-lucide="list-checks"></i>
-        </button>
-        <button id="qc-btn" class="icon-button" type="button" title="影像质控工作台" aria-label="打开影像质控工作台" hidden>
-          <i data-lucide="shield-check"></i>
-        </button>
-        <button id="open-btn" class="command-button" type="button" title="打开本地 DICOM 文件，仅用于阅片且不会上传服务器">
-          <i data-lucide="folder-open"></i>
-          <span>本地打开</span>
-        </button>
-        </div>
-        <div class="tgroup">
-        <div class="segmented view-mode-control" role="group" aria-label="显示模式">
-          <button data-view-mode="2d" data-requires-series type="button" title="二维阅片" aria-label="二维阅片">2D</button>
-          <button data-view-mode="mpr" data-requires-series type="button" title="多平面重建" aria-label="多平面重建">MPR</button>
-          <button data-view-mode="vr" data-requires-series type="button" title="GPU 体渲染" aria-label="GPU 体渲染">VR</button>
-        </div>
-        <label id="mpr-source-control" title="MPR 数据源" hidden>
-          <i data-lucide="layers-3"></i>
-          <select id="mpr-source-select" aria-label="MPR 数据源"></select>
-        </label>
-        <div id="mpr-projection-control" class="mpr-projection-control" hidden>
-          <div class="segmented" role="group" aria-label="MPR 投影模式">
-            <button data-mpr-projection="slice" type="button" title="单层重建">Slice</button>
-            <button data-mpr-projection="mip" type="button" title="最大密度投影">MIP</button>
-            <button data-mpr-projection="minip" type="button" title="最小密度投影">MinIP</button>
+        <div class="toolbar-row toolbar-primary-row">
+          <div class="tgroup toolbar-navigation-group">
+            <div class="brand" aria-label="AETHERIS Medical Imaging Cloud">
+              <img class="brand-logo toolbar-logo" src="/aetheris-logo.jpg" alt="" />
+              <span class="brand-name">AETHERIS</span>
+            </div>
+            <div class="toolbar-divider"></div>
+            <button id="queue-btn" class="icon-button toolbar-labeled-button" type="button" title="工作队列" aria-label="打开工作队列">
+              <i data-lucide="clipboard-list"></i><span>队列</span>
+            </button>
+            <button id="exam-request-btn" class="icon-button toolbar-labeled-button" type="button" title="检查申请单" aria-label="打开检查申请单" hidden>
+              <i data-lucide="list-checks"></i><span>申请</span>
+            </button>
+            <button id="qc-btn" class="icon-button toolbar-labeled-button" type="button" title="影像质控工作台" aria-label="打开影像质控工作台" hidden>
+              <i data-lucide="shield-check"></i><span>质控</span>
+            </button>
+            <button id="open-btn" class="command-button" type="button" title="打开本地 DICOM 文件，仅用于阅片且不会上传服务器">
+              <i data-lucide="folder-open"></i><span>本地打开</span>
+            </button>
           </div>
-          <label class="mpr-slab-control" title="Slab 厚度">
-            <input id="mpr-slab-thickness" type="range" min="0.5" max="100" step="0.5" value="10" aria-label="MPR Slab 厚度（毫米）" />
-            <output id="mpr-slab-value">10 mm</output>
-          </label>
+
+          <div class="tgroup toolbar-mode-group">
+            <span class="toolbar-group-label">显示</span>
+            <div class="segmented view-mode-control" role="group" aria-label="显示模式">
+              <button data-view-mode="2d" data-requires-series type="button" title="二维阅片" aria-label="二维阅片">2D</button>
+              <button data-view-mode="mpr" data-requires-series type="button" title="多平面重建" aria-label="多平面重建">MPR</button>
+              <button data-view-mode="vr" data-requires-series type="button" title="GPU 体渲染" aria-label="GPU 体渲染">VR</button>
+            </div>
+          </div>
+
+          <div class="tgroup toolbar-reading-group">
+            <span class="toolbar-group-label">阅片</span>
+            <div class="segmented primary-tool-control" role="group" aria-label="常用阅片工具">
+              <button data-tool="window" data-requires-series type="button" title="窗宽窗位" aria-label="窗宽窗位"><i data-lucide="sliders-horizontal"></i></button>
+              <button data-tool="pan" data-requires-series type="button" title="平移" aria-label="平移"><i data-lucide="move"></i></button>
+              <button data-tool="crosshair" data-requires-series data-mpr-tool type="button" title="十字定位" aria-label="十字定位"><i data-lucide="crosshair"></i></button>
+            </div>
+          </div>
+
+          <div class="tgroup toolbar-analysis-group">
+            <span class="toolbar-group-label">分析</span>
+            <button id="measurement-menu-button" class="toolbar-menu-trigger" data-toolbar-menu-button data-menu-active-selector="[data-tool].active:not(:disabled)" data-requires-series type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="measurement-menu-panel" title="测量工具">
+              <i data-lucide="ruler"></i><span>测量</span><i class="menu-chevron" data-lucide="chevron-down"></i>
+            </button>
+            <button id="annotation-menu-button" class="toolbar-menu-trigger" data-toolbar-menu-button data-menu-active-selector="[data-tool].active:not(:disabled)" data-requires-series type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="annotation-menu-panel" title="标注工具与管理">
+              <i data-lucide="edit-3"></i><span>标注</span><i class="menu-chevron" data-lucide="chevron-down"></i>
+            </button>
+            <button id="mask-menu-button" class="mask-menu-button" data-requires-series type="button" title="Mask 标注" aria-haspopup="dialog" aria-expanded="false">
+              <i data-lucide="layers-3"></i><span id="mask-menu-label">Mask</span><i data-lucide="chevron-down"></i>
+            </button>
+          </div>
+
+          <div class="tgroup toolbar-workflow-group">
+            <button id="report-panel-btn" class="icon-button toolbar-labeled-button toolbar-report-button" data-requires-series type="button" title="诊断报告：结构化撰写、签发与修订" aria-label="诊断报告">
+              <i data-lucide="file-text"></i><span>报告</span>
+            </button>
+          </div>
+
+          <div class="tgroup toolbar-account-group">
+            <span id="current-user" class="current-user"></span>
+            <button id="more-menu-button" class="toolbar-menu-trigger toolbar-menu-trigger-icon" data-toolbar-menu-button data-menu-align="end" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="more-menu-panel" title="更多功能" aria-label="更多功能">
+              <i data-lucide="ellipsis"></i>
+            </button>
+          </div>
         </div>
-        <div id="vr-controls" class="vr-controls" hidden>
-          <select id="vr-preset" aria-label="体渲染传递函数预设" title="传递函数预设">
-            <option value="grayscale">灰度</option>
-            <option value="soft_tissue">软组织</option>
-            <option value="bone">骨</option>
-            <option value="bone_color">骨骼彩色</option>
-            <option value="lung">肺</option>
-            <option value="pet">PET</option>
-          </select>
-          <span class="vr-gesture-hint" title="VR 鼠标手势">左键调窗 · 右键旋转 · 中键平移</span>
-          <select id="vr-quality" aria-label="体渲染采样质量" title="采样质量">
-            <option value="low">低</option>
-            <option value="medium" selected>中</option>
-            <option value="high">高</option>
-          </select>
-        </div>
-        </div>
-        <div class="tgroup">
-        <div class="segmented primary-tool-control" role="group" aria-label="常用阅片工具">
-          <button data-tool="window" data-requires-series type="button" title="窗宽窗位" aria-label="窗宽窗位">
-            <i data-lucide="sliders-horizontal"></i>
-          </button>
-          <button data-tool="pan" data-requires-series type="button" title="平移" aria-label="平移">
-            <i data-lucide="move"></i>
-          </button>
-          <button data-tool="crosshair" data-requires-series data-mpr-tool type="button" title="十字定位" aria-label="十字定位">
-            <i data-lucide="crosshair"></i>
-          </button>
-        </div>
-        </div>
-        <div class="tgroup">
-        <button id="measurement-menu-button" class="toolbar-menu-trigger" data-toolbar-menu-button data-menu-active-selector="[data-tool].active:not(:disabled)" data-requires-series type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="measurement-menu-panel" title="测量工具">
-          <i data-lucide="ruler"></i>
-          <span>测量</span>
-          <i class="menu-chevron" data-lucide="chevron-down"></i>
-        </button>
-        <button id="annotation-menu-button" class="toolbar-menu-trigger" data-toolbar-menu-button data-menu-active-selector="[data-tool].active:not(:disabled)" data-requires-series type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="annotation-menu-panel" title="标注工具与管理">
-          <i data-lucide="edit-3"></i>
-          <span>标注</span>
-          <i class="menu-chevron" data-lucide="chevron-down"></i>
-        </button>
-        <button id="mask-menu-button" class="mask-menu-button" data-requires-series type="button" title="Mask 标注" aria-haspopup="dialog" aria-expanded="false">
-          <i data-lucide="layers-3"></i>
-          <span id="mask-menu-label">Mask</span>
-          <i data-lucide="chevron-down"></i>
-        </button>
-        <div class="segmented annotation-history-control" role="group" aria-label="标注历史">
-          <button id="undo-annotation" data-requires-series type="button" title="撤销标注 (Ctrl/Cmd+Z)" aria-label="撤销标注">
-            <i data-lucide="undo-2"></i>
-          </button>
-          <button id="redo-annotation" data-requires-series type="button" title="重做标注 (Ctrl/Cmd+Shift+Z)" aria-label="重做标注">
-            <i data-lucide="redo-2"></i>
-          </button>
-        </div>
-        <button id="view-menu-button" class="toolbar-menu-trigger toolbar-menu-trigger-icon" data-toolbar-menu-button data-menu-active-selector=".active:not(:disabled)" data-requires-series type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="view-menu-panel" title="视图调整" aria-label="视图调整">
-          <i data-lucide="contrast"></i>
-          <i class="menu-chevron" data-lucide="chevron-down"></i>
-        </button>
-        </div>
-        <div class="tgroup">
-        <button id="sync-scroll-button" class="icon-button active" data-requires-series type="button" aria-pressed="true" title="翻层联动：多窗格按患者空间位置同步翻层" aria-label="翻层联动">
-          <i data-lucide="link"></i>
-        </button>
-        <button id="sync-window-button" class="icon-button active" data-requires-series type="button" aria-pressed="true" title="窗位联动：多窗格同步窗宽窗位" aria-label="窗位联动">
-          <i data-lucide="sun"></i>
-        </button>
-        <button id="report-panel-btn" class="icon-button" data-requires-series type="button" title="诊断报告：结构化撰写、签发与修订" aria-label="诊断报告">
-          <i data-lucide="file-text"></i>
-        </button>
-        <div class="preset-control">
-          <label for="preset-select">窗预设</label>
-          <select id="preset-select" data-requires-series aria-label="窗预设"></select>
-          <button id="window-preset-save" class="icon-button" data-requires-series type="button" title="保存当前窗预设" aria-label="保存当前窗预设">
-            <i data-lucide="bookmark-plus"></i>
-          </button>
-          <button id="window-preset-rename" class="icon-button" data-requires-series type="button" title="重命名个人窗预设" aria-label="重命名个人窗预设">
-            <i data-lucide="pencil"></i>
-          </button>
-          <button id="window-preset-delete" class="icon-button" data-requires-series type="button" title="删除个人窗预设" aria-label="删除个人窗预设">
-            <i data-lucide="trash-2"></i>
-          </button>
-        </div>
-        </div>
-        <div class="tgroup">
-        <div class="readouts" aria-live="polite">
-          <span id="window-readout">WL -- WW --</span>
-          <span id="zoom-readout">100%</span>
-        </div>
-        <span id="current-user" class="current-user"></span>
-        <button id="more-menu-button" class="toolbar-menu-trigger toolbar-menu-trigger-icon" data-toolbar-menu-button data-menu-align="end" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="more-menu-panel" title="更多功能" aria-label="更多功能">
-          <i data-lucide="ellipsis"></i>
-        </button>
+
+        <div class="toolbar-row toolbar-context-row">
+          <div class="toolbar-context-section toolbar-mode-context">
+            <span class="toolbar-context-label">模式参数</span>
+            <label id="mpr-source-control" title="MPR 数据源" hidden>
+              <i data-lucide="layers-3"></i>
+              <select id="mpr-source-select" aria-label="MPR 数据源"></select>
+            </label>
+            <div id="mpr-projection-control" class="mpr-projection-control" hidden>
+              <div class="segmented" role="group" aria-label="MPR 投影模式">
+                <button data-mpr-projection="slice" type="button" title="单层重建">Slice</button>
+                <button data-mpr-projection="mip" type="button" title="最大密度投影">MIP</button>
+                <button data-mpr-projection="minip" type="button" title="最小密度投影">MinIP</button>
+              </div>
+            </div>
+            <div id="vr-controls" class="vr-controls" hidden>
+              <select id="vr-preset" aria-label="体渲染传递函数预设" title="传递函数预设">
+                <option value="grayscale">灰度</option><option value="soft_tissue">软组织</option><option value="bone">骨</option>
+                <option value="bone_color">骨骼彩色</option><option value="lung">肺</option><option value="pet">PET</option>
+              </select>
+              <span class="vr-gesture-hint" title="VR 鼠标手势">左键调窗 · 右键旋转 · 中键平移</span>
+              <select id="vr-quality" aria-label="体渲染采样质量" title="采样质量">
+                <option value="low">低</option><option value="medium" selected>中</option><option value="high">高</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="toolbar-context-section">
+            <span class="toolbar-context-label">编辑</span>
+            <div class="segmented annotation-history-control" role="group" aria-label="标注历史">
+              <button id="undo-annotation" data-requires-series type="button" title="撤销标注 (Ctrl/Cmd+Z)" aria-label="撤销标注"><i data-lucide="undo-2"></i></button>
+              <button id="redo-annotation" data-requires-series type="button" title="重做标注 (Ctrl/Cmd+Shift+Z)" aria-label="重做标注"><i data-lucide="redo-2"></i></button>
+            </div>
+            <button id="view-menu-button" class="toolbar-menu-trigger toolbar-menu-trigger-icon" data-toolbar-menu-button data-menu-active-selector=".active:not(:disabled)" data-requires-series type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="view-menu-panel" title="视图调整" aria-label="视图调整">
+              <i data-lucide="contrast"></i><i class="menu-chevron" data-lucide="chevron-down"></i>
+            </button>
+          </div>
+
+          <div class="toolbar-context-section">
+            <span class="toolbar-context-label">联动</span>
+            <button id="sync-scroll-button" class="icon-button active" data-requires-series type="button" aria-pressed="true" title="翻层联动：多窗格按患者空间位置同步翻层" aria-label="翻层联动"><i data-lucide="link"></i></button>
+            <button id="sync-window-button" class="icon-button active" data-requires-series type="button" aria-pressed="true" title="窗位联动：多窗格同步窗宽窗位" aria-label="窗位联动"><i data-lucide="sun"></i></button>
+          </div>
+
+          <div class="toolbar-context-section toolbar-preset-section">
+            <div class="preset-control">
+              <label for="preset-select">窗预设</label>
+              <select id="preset-select" data-requires-series aria-label="窗预设"></select>
+              <button id="window-preset-save" class="icon-button" data-requires-series type="button" title="保存当前窗预设" aria-label="保存当前窗预设"><i data-lucide="bookmark-plus"></i></button>
+              <button id="window-preset-rename" class="icon-button" data-requires-series type="button" title="重命名个人窗预设" aria-label="重命名个人窗预设"><i data-lucide="pencil"></i></button>
+              <button id="window-preset-delete" class="icon-button" data-requires-series type="button" title="删除个人窗预设" aria-label="删除个人窗预设"><i data-lucide="trash-2"></i></button>
+            </div>
+          </div>
+
+          <div class="readouts" aria-live="polite">
+            <span id="window-readout">WL -- WW --</span><span id="zoom-readout">100%</span>
+          </div>
         </div>
       </header>
 
@@ -279,6 +268,9 @@
 
       <section id="more-menu-panel" class="toolbar-menu-panel" role="menu" aria-label="更多功能" hidden>
         <span class="toolbar-menu-heading">工作区</span>
+        <button id="hotkeys-settings-btn" class="toolbar-menu-item" type="button" role="menuitem" title="快捷键设置 (Ctrl+, / ⌘,)">
+          <i data-lucide="keyboard"></i><span>快捷键设置</span>
+        </button>
         <button id="revision-history-btn" class="toolbar-menu-item" type="button" role="menuitem" title="当前实例修订历史" hidden>
           <i data-lucide="history"></i><span>修订历史</span>
         </button>
@@ -792,6 +784,21 @@
       </footer>
     </main>
 
+    <dialog id="hotkeys-dialog" class="operational-dialog hotkeys-dialog" aria-labelledby="hotkeys-title">
+      <header class="dialog-heading">
+        <div><h2 id="hotkeys-title">Viewer 快捷键设置</h2><span id="hotkeys-platform-label">当前平台</span></div>
+        <button id="hotkeys-close" class="icon-button" type="button" title="关闭" aria-label="关闭"><i data-lucide="x"></i></button>
+      </header>
+      <div class="hotkeys-toolbar">
+        <label class="hotkeys-search"><i data-lucide="search"></i><input id="hotkeys-search" type="search" placeholder="搜索操作名称或说明" aria-label="搜索快捷键" /></label>
+        <span id="hotkeys-sync-status" class="hotkeys-sync-status">离线使用</span>
+        <button id="hotkeys-reset-all" type="button">恢复全部默认</button>
+      </div>
+      <div id="hotkeys-list" class="hotkeys-list"></div>
+      <p id="hotkeys-error" class="dialog-error" role="alert" hidden></p>
+      <footer class="dialog-actions"><button id="hotkeys-cancel" type="button">取消</button><button id="hotkeys-save" class="command-button" type="button">保存设置</button></footer>
+    </dialog>
+
     <dialog id="window-preset-dialog" class="operational-dialog window-preset-dialog" aria-labelledby="window-preset-dialog-title">
       <form id="window-preset-form">
         <header class="dialog-heading">
@@ -1197,24 +1204,86 @@
 
     <div id="qc-window-root" class="qc-window" hidden>
       <header class="qc-window-header">
-        <div><h1>影像质控工作台</h1><p>技师处理来源、完整性和补传异常；质控页面独立于 Viewer。</p></div>
+        <div class="qc-window-heading">
+          <div class="qc-window-title-mark"><i data-lucide="shield-check"></i></div>
+          <div>
+            <h1>影像质控</h1>
+            <span id="qc-status" class="qc-status" aria-live="polite">--</span>
+          </div>
+        </div>
         <div class="qc-window-actions">
-          <select id="qc-filter" aria-label="质控状态">
-            <option value="">全部</option><option value="received">已接收</option>
-            <option value="qc_pending">待质控</option><option value="qc_failed">质控失败</option>
-            <option value="waiting_resend">等待补传</option><option value="needs_manual_review">需人工处理</option>
-            <option value="qc_passed">质控通过</option>
-          </select>
-          <button id="qc-refresh" class="command-button" type="button">刷新</button>
-          <button id="qc-close" class="command-button" type="button">关闭</button>
+          <label class="qc-filter-control">
+            <span>状态</span>
+            <select id="qc-filter" aria-label="质控状态">
+              <option value="">全部</option><option value="received">待建档</option>
+              <option value="qc_pending">待质控</option><option value="qc_failed">质控失败</option>
+              <option value="waiting_resend">待补传</option><option value="needs_manual_review">人工复核</option>
+              <option value="qc_passed">已通过</option>
+            </select>
+          </label>
+          <button id="qc-refresh" class="icon-button" type="button" title="刷新队列" aria-label="刷新队列"><i data-lucide="refresh-cw"></i></button>
+          <button id="qc-close" class="icon-button" type="button" title="关闭质控窗口" aria-label="关闭质控窗口"><i data-lucide="x"></i></button>
         </div>
       </header>
-      <div id="qc-status" class="qc-status" aria-live="polite"></div>
-      <div class="qc-table-wrap">
-        <table class="qc-table">
-          <thead><tr><th>患者</th><th>Study UID</th><th>模态</th><th>序列/实例</th><th>状态</th><th>异常与备注</th><th>处理人</th><th>操作</th></tr></thead>
-          <tbody id="qc-body"></tbody>
-        </table>
+
+      <div class="qc-window-main">
+        <aside class="qc-queue-panel" aria-label="质控队列">
+          <header class="qc-panel-header">
+            <div><span class="qc-panel-kicker">待处理</span><h2>检查队列</h2></div>
+            <span id="qc-queue-count" class="qc-queue-count">0</span>
+          </header>
+          <div id="qc-queue" class="qc-queue" role="listbox" aria-label="检查队列"></div>
+          <div id="qc-queue-empty" class="qc-empty-state qc-queue-empty" hidden>
+            <i data-lucide="inbox"></i><strong>暂无检查</strong><span>当前筛选下没有质控任务</span>
+          </div>
+        </aside>
+
+        <section class="qc-detail-panel" aria-label="检查详情">
+          <div id="qc-detail-empty" class="qc-empty-state">
+            <i data-lucide="scan-search"></i><strong>选择一项检查</strong><span>从左侧队列打开影像详情</span>
+          </div>
+          <div id="qc-detail-content" hidden>
+            <header class="qc-detail-header">
+              <div>
+                <span class="qc-panel-kicker">检查详情</span>
+                <h2 id="qc-detail-patient">--</h2>
+                <div id="qc-detail-meta" class="qc-detail-meta"></div>
+              </div>
+              <span id="qc-detail-status" class="qc-state-badge">--</span>
+            </header>
+
+            <div class="qc-detail-grid">
+              <section class="qc-detail-section">
+                <h3>检查信息</h3>
+                <dl id="qc-detail-study" class="qc-detail-list"></dl>
+              </section>
+              <section class="qc-detail-section">
+                <h3>来源与完整性</h3>
+                <dl id="qc-detail-source" class="qc-detail-list"></dl>
+              </section>
+              <section id="qc-detail-issue-section" class="qc-detail-section qc-detail-issue" hidden>
+                <h3>异常记录</h3>
+                <dl id="qc-detail-issue" class="qc-detail-list"></dl>
+              </section>
+            </div>
+
+            <section class="qc-action-section">
+              <header class="qc-action-heading">
+                <h3>处理</h3>
+                <span id="qc-action-hint">确认影像来源和完整性后选择结果</span>
+              </header>
+              <div id="qc-action-buttons" class="qc-action-buttons"></div>
+              <form id="qc-action-form" class="qc-action-form" hidden>
+                <div class="qc-form-grid">
+                  <label id="qc-error-type-field"><span>异常类型</span><input id="qc-error-type" name="errorType" list="qc-error-type-options" maxlength="120" placeholder="选择或输入异常类型" /></label>
+                  <label><span id="qc-comment-label">处理备注</span><textarea id="qc-comment" name="comment" rows="3" maxlength="1024" placeholder="记录处理原因，便于后续追溯"></textarea></label>
+                </div>
+                <datalist id="qc-error-type-options"><option value="影像不完整"></option><option value="患者信息不匹配"></option><option value="运动伪影"></option><option value="来源异常"></option><option value="重复检查"></option></datalist>
+                <footer class="qc-form-actions"><button id="qc-action-cancel" type="button">取消</button><button id="qc-action-submit" class="command-button" type="submit">确认处理</button></footer>
+              </form>
+            </section>
+          </div>
+        </section>
       </div>
     </div>
 

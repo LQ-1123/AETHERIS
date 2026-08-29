@@ -133,25 +133,31 @@ async fn main() -> Result<()> {
     let removed = store.cleanup_temp().await.context("清理临时文件失败")?;
 
     // TLS 证书
-    let tls_certs = tls::TlsCerts::ensure(&config.storage_root)
-        .await
-        .context("TLS 证书初始化失败")?;
+    let tls_certs = tls::TlsCerts::ensure(
+        &config.storage_root,
+        config.tls_cert_path.as_deref(),
+        config.tls_key_path.as_deref(),
+        config.tls_ca_cert_path.as_deref(),
+        config.tls_allow_self_signed,
+    )
+    .await
+    .context("TLS 证书初始化失败")?;
 
-    // 认证服务
-    // 变量名跟随 `PACS_` 前缀的统一约定(见 .env.example)。
-    // 名字和配置文件对不上会让配好的密钥被静默忽略 —— debug 构建悄悄回退到
-    // 开发默认值,release 构建则在用户明明配了变量的情况下 panic。
-    let jwt_secret = std::env::var("PACS_JWT_SECRET").unwrap_or_else(|_| {
-        let default = "dev-secret-DO-NOT-USE-IN-PRODUCTION";
-        if cfg!(debug_assertions) {
-            tracing::warn!(
-                "PACS_JWT_SECRET 未设置，使用开发默认值（生产环境请用 `openssl rand -base64 48` 生成）"
-            );
-            default.to_string()
-        } else {
-            panic!("生产构建必须设置 PACS_JWT_SECRET 环境变量");
+    // 生产构建只接受显式配置的高熵密钥；开发测试缺省时使用每次启动都变化的
+    // 临时密钥，避免把一个可复用的已知值带进任何环境。
+    let jwt_secret = match std::env::var("PACS_JWT_SECRET") {
+        Ok(secret) => secret,
+        Err(_) if cfg!(debug_assertions) => {
+            let secret = format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+            tracing::warn!("PACS_JWT_SECRET 未设置，开发模式使用一次性临时密钥");
+            secret
         }
-    });
+        Err(_) => {
+            return Err(anyhow::anyhow!(
+                "缺少必需的环境变量 PACS_JWT_SECRET，请用 `openssl rand -base64 48` 生成"
+            ));
+        }
+    };
     let auth_service = Arc::new(
         pacs_auth::AuthService::new(pool.clone(), jwt_secret.as_bytes())
             .context("认证服务初始化失败")?,
@@ -173,6 +179,10 @@ async fn main() -> Result<()> {
             api_state.clone(),
             auth_service.clone(),
         ))
+        .merge(pacs_web::hotkey_routes(
+            api_state.clone(),
+            auth_service.clone(),
+        ))
         .merge(pacs_web::annotation_routes(
             api_state.clone(),
             auth_service.clone(),
@@ -186,6 +196,7 @@ async fn main() -> Result<()> {
             pacs_web::dicom_transformation_routes(api_state.clone(), auth_service.clone()),
         );
     let http_app = Router::new()
+        .merge(pacs_web::health_routes(api_state.clone()))
         .merge(pacs_web::api_checker_routes())
         .nest("/auth", pacs_auth::http::routes(auth_service.clone()))
         .nest(

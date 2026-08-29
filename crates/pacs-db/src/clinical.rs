@@ -1085,21 +1085,37 @@ pub struct ReportAiContext {
     pub template_payload: Value,
 }
 
+pub struct PrepareReportAiRunParams<'a> {
+    pub institution_id: i64,
+    pub report_id: Uuid,
+    pub author_id: i64,
+    pub revision: i32,
+    pub idempotency_key: &'a str,
+    pub provider: &'a str,
+    pub model_version: &'a str,
+    pub prompt_version: &'a str,
+    pub input_schema_hash: &'a str,
+    pub input_content_hash: &'a str,
+}
+
 /// 锁定作者当前草稿并创建一次 running AI 记录。
 /// 同一幂等键若已经成功，直接返回历史结果，避免重复向 provider 发送临床文本。
 pub async fn prepare_report_ai_run(
     pool: &PgPool,
-    institution_id: i64,
-    report_id: Uuid,
-    author_id: i64,
-    revision: i32,
-    idempotency_key: &str,
-    provider: &str,
-    model_version: &str,
-    prompt_version: &str,
-    input_schema_hash: &str,
-    input_content_hash: &str,
+    params: PrepareReportAiRunParams<'_>,
 ) -> Result<(ReportAiContext, ReportAiRun), DbError> {
+    let PrepareReportAiRunParams {
+        institution_id,
+        report_id,
+        author_id,
+        revision,
+        idempotency_key,
+        provider,
+        model_version,
+        prompt_version,
+        input_schema_hash,
+        input_content_hash,
+    } = params;
     if idempotency_key.trim().is_empty() || idempotency_key.chars().count() > 128 {
         return Err(DbError::Invalid("AI 幂等键无效".to_owned()));
     }
@@ -1218,14 +1234,17 @@ pub async fn prepare_report_ai_run(
 
 pub async fn complete_report_ai_run(
     pool: &PgPool,
-    institution_id: i64,
-    run_id: Uuid,
-    output_payload: Option<&Value>,
-    output_content_hash: Option<&str>,
-    status: &str,
-    error_code: Option<&str>,
-    latency_ms: i32,
+    params: CompleteReportAiRunParams<'_>,
 ) -> Result<(), DbError> {
+    let CompleteReportAiRunParams {
+        institution_id,
+        run_id,
+        output_payload,
+        output_content_hash,
+        status,
+        error_code,
+        latency_ms,
+    } = params;
     if !matches!(status, "succeeded" | "failed" | "cancelled") {
         return Err(DbError::Invalid("AI 运行状态无效".to_owned()));
     }
@@ -1245,6 +1264,16 @@ pub async fn complete_report_ai_run(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+pub struct CompleteReportAiRunParams<'a> {
+    pub institution_id: i64,
+    pub run_id: Uuid,
+    pub output_payload: Option<&'a Value>,
+    pub output_content_hash: Option<&'a str>,
+    pub status: &'a str,
+    pub error_code: Option<&'a str>,
+    pub latency_ms: i32,
 }
 
 pub async fn mark_report_ai_applied(
@@ -1549,14 +1578,17 @@ pub async fn list_report_template_versions(
 
 pub async fn save_report_template_draft(
     pool: &PgPool,
-    institution_id: i64,
-    template_id: Uuid,
-    actor_id: i64,
-    name: &str,
-    body_part: Option<&str>,
-    structure: &Value,
-    source: &Value,
+    params: SaveReportTemplateDraftParams<'_>,
 ) -> Result<ReportTemplate, DbError> {
+    let SaveReportTemplateDraftParams {
+        institution_id,
+        template_id,
+        actor_id,
+        name,
+        body_part,
+        structure,
+        source,
+    } = params;
     let mut tx = pool.begin().await?;
     let template = sqlx::query_as::<_, ReportTemplate>(
         r#"SELECT t.id,t.name,t.modality,t.body_part,t.version,t.structure,t.builtin,
@@ -1604,6 +1636,16 @@ pub async fn save_report_template_draft(
     .await?;
     tx.commit().await?;
     Ok(result)
+}
+
+pub struct SaveReportTemplateDraftParams<'a> {
+    pub institution_id: i64,
+    pub template_id: Uuid,
+    pub actor_id: i64,
+    pub name: &'a str,
+    pub body_part: Option<&'a str>,
+    pub structure: &'a Value,
+    pub source: &'a Value,
 }
 
 pub async fn publish_report_template(

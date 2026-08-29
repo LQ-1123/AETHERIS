@@ -26,7 +26,40 @@ pub struct TlsCerts {
 
 impl TlsCerts {
     /// 检查证书是否存在，不存在则生成。
-    pub async fn ensure(storage_root: &Path) -> Result<Self> {
+    pub async fn ensure(
+        storage_root: &Path,
+        server_cert_path: Option<&Path>,
+        server_key_path: Option<&Path>,
+        ca_cert_path: Option<&Path>,
+        allow_self_signed: bool,
+    ) -> Result<Self> {
+        match (server_cert_path, server_key_path) {
+            (Some(cert), Some(key)) => {
+                ensure_regular_file(cert, "TLS 服务端证书").await?;
+                ensure_private_key_permissions(key).await?;
+                ensure_regular_file(key, "TLS 服务端私钥").await?;
+                let ca_path = if let Some(ca) = ca_cert_path {
+                    ensure_regular_file(ca, "TLS CA 证书").await?;
+                    ca.to_owned()
+                } else {
+                    PathBuf::new()
+                };
+                return Ok(Self {
+                    ca_cert_path: ca_path,
+                    server_cert_path: cert.to_owned(),
+                    server_key_path: key.to_owned(),
+                });
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                anyhow::bail!("PACS_TLS_CERT_PATH 与 PACS_TLS_KEY_PATH 必须同时配置")
+            }
+            (None, None) if !allow_self_signed => {
+                anyhow::bail!(
+                    "未配置 TLS 证书。生产环境请设置 PACS_TLS_CERT_PATH/PACS_TLS_KEY_PATH；自签证书仅可通过 PACS_TLS_ALLOW_SELF_SIGNED=true 显式启用"
+                )
+            }
+            (None, None) => {}
+        }
         let tls_dir = storage_root.join("tls");
         fs::create_dir_all(&tls_dir)
             .await
@@ -52,6 +85,12 @@ impl TlsCerts {
             )
             .await?;
         } else {
+            ensure_regular_file(&ca_cert_path, "TLS CA 证书").await?;
+            ensure_regular_file(&server_cert_path, "TLS 服务端证书").await?;
+            ensure_regular_file(&ca_key_path, "TLS CA 私钥").await?;
+            ensure_regular_file(&server_key_path, "TLS 服务端私钥").await?;
+            ensure_private_key_permissions(&ca_key_path).await?;
+            ensure_private_key_permissions(&server_key_path).await?;
             tracing::info!("使用已有 TLS 证书 {}", tls_dir.display());
         }
 
@@ -61,6 +100,28 @@ impl TlsCerts {
             server_key_path,
         })
     }
+}
+
+async fn ensure_regular_file(path: &Path, label: &str) -> Result<()> {
+    let metadata = fs::metadata(path)
+        .await
+        .with_context(|| format!("无法读取 {label} {}", path.display()))?;
+    if !metadata.is_file() {
+        anyhow::bail!("{label} {} 不是普通文件", path.display());
+    }
+    Ok(())
+}
+
+async fn ensure_private_key_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = fs::metadata(path).await?;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            anyhow::bail!("TLS 私钥 {} 权限过宽，请设置为 0600", path.display());
+        }
+    }
+    Ok(())
 }
 
 async fn generate_certs(
@@ -109,6 +170,13 @@ async fn generate_certs(
     fs::write(server_key_path, server_key.serialize_pem())
         .await
         .context("写入服务端私钥失败")?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(ca_key_path, std::fs::Permissions::from_mode(0o600)).await?;
+        fs::set_permissions(server_key_path, std::fs::Permissions::from_mode(0o600)).await?;
+    }
 
     tracing::info!("TLS 证书已生成");
     tracing::warn!("客户端需要信任 CA 证书: {}", ca_cert_path.display());

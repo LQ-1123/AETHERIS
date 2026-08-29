@@ -1,4 +1,5 @@
 import { chromium } from 'playwright-core';
+import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 
 const baseUrl = process.env.VIEWER_URL ?? 'http://127.0.0.1:1420';
@@ -16,7 +17,7 @@ const browser = await chromium.launch({
 const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
 const pageErrors = [];
 page.on('pageerror', (error) => pageErrors.push(error.message));
-await page.goto(baseUrl, { waitUntil: 'networkidle' });
+await page.goto(`${baseUrl}/?acceptance=browser`, { waitUntil: 'networkidle' });
 
 // 进入报告工作台：隐藏登录屏，切 report-mode，注入 mock 内容
 await page.evaluate(() => {
@@ -83,5 +84,6 @@ const metrics = await page.evaluate(() => {
   };
 });
 console.log(JSON.stringify({ metrics, pageErrors }, null, 2));
+assert.deepEqual(pageErrors, [], `浏览器脚本错误: ${pageErrors.join(' | ')}`);
 
 await browser.close();

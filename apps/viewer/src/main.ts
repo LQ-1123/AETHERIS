@@ -28,6 +28,7 @@ import {
   History,
   Image,
   Info,
+  Inbox,
   Italic,
   Check,
   Edit3,
@@ -111,6 +112,7 @@ window.addEventListener('DOMContentLoaded', () => {
       History,
       Image,
       Info,
+      Inbox,
       Italic,
       Check,
       Edit3,
@@ -162,7 +164,15 @@ window.addEventListener('DOMContentLoaded', () => {
     },
   });
 
-  if (new URLSearchParams(window.location.search).get('mode') === 'report') {
+  const query = new URLSearchParams(window.location.search);
+  const installBrowserAcceptanceMock = async (): Promise<void> => {
+    if (import.meta.env.DEV && query.get('acceptance') === 'browser') {
+      const { installBrowserAcceptanceMock: install } = await import('./browser-acceptance');
+      install();
+    }
+  };
+
+  if (query.get('mode') === 'report') {
     // 报告独立小窗：隐藏登录屏与主阅片器，只初始化报告 UI
     const login = document.getElementById('login-screen');
     const shell = document.getElementById('app-shell');
@@ -171,6 +181,7 @@ window.addEventListener('DOMContentLoaded', () => {
     const root = document.getElementById('report-window-root');
     if (root) root.hidden = false;
     const start = async (): Promise<void> => {
+      await installBrowserAcceptanceMock();
       if (import.meta.env.DEV && import.meta.env.VITE_PASSWORD_RESET_ACCEPTANCE === '1') {
         const { installPasswordResetAcceptanceMock } = await import('./password-reset-acceptance');
         installPasswordResetAcceptanceMock();
@@ -181,7 +192,7 @@ window.addEventListener('DOMContentLoaded', () => {
     void start();
     return;
   }
-  if (new URLSearchParams(window.location.search).get('mode') === 'admin') {
+  if (query.get('mode') === 'admin') {
     // 管理员独立工作台：只保留管理页面，不加载阅片器工具和队列。
     const login = document.getElementById('login-screen');
     const shell = document.getElementById('app-shell');
@@ -190,6 +201,7 @@ window.addEventListener('DOMContentLoaded', () => {
     const dialog = document.getElementById('admin-console-dialog');
     if (dialog) dialog.classList.add('admin-console-standalone');
     const start = async (): Promise<void> => {
+      await installBrowserAcceptanceMock();
       if (import.meta.env.DEV && import.meta.env.VITE_PASSWORD_RESET_ACCEPTANCE === '1') {
         const { installPasswordResetAcceptanceMock } = await import('./password-reset-acceptance');
         installPasswordResetAcceptanceMock();
@@ -201,12 +213,12 @@ window.addEventListener('DOMContentLoaded', () => {
     void start();
     return;
   }
-  if (new URLSearchParams(window.location.search).get('mode') === 'qc') {
+  if (query.get('mode') === 'qc') {
     const login = document.getElementById('login-screen');
     const shell = document.getElementById('app-shell');
     if (login) login.hidden = true;
     if (shell) shell.style.display = 'none';
-    void import('./qc-window').then(({ QcWindow }) => new QcWindow().init());
+    void installBrowserAcceptanceMock().then(() => import('./qc-window')).then(({ QcWindow }) => new QcWindow().init());
     return;
   }
   if (import.meta.env.DEV && import.meta.env.VITE_QUEUE_ACCEPTANCE === '1') {
@@ -230,5 +242,5 @@ window.addEventListener('DOMContentLoaded', () => {
     });
     return;
   }
-  new App();
+  void installBrowserAcceptanceMock().then(() => new App());
 });

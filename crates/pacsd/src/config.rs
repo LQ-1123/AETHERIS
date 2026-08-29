@@ -13,6 +13,10 @@ pub struct Config {
     pub dimse_bind: SocketAddr,
     pub ae_title: String,
     pub http_bind: SocketAddr,
+    pub tls_cert_path: Option<PathBuf>,
+    pub tls_key_path: Option<PathBuf>,
+    pub tls_ca_cert_path: Option<PathBuf>,
+    pub tls_allow_self_signed: bool,
 }
 
 impl Config {
@@ -24,6 +28,13 @@ impl Config {
             dimse_bind: parse_bind("PACS_DIMSE_BIND", "127.0.0.1:11112")?,
             ae_title: optional("PACS_AE_TITLE", "REMOTE_PACS"),
             http_bind: parse_bind("PACS_HTTP_BIND", "127.0.0.1:8443")?,
+            tls_cert_path: optional_path("PACS_TLS_CERT_PATH"),
+            tls_key_path: optional_path("PACS_TLS_KEY_PATH"),
+            tls_ca_cert_path: optional_path("PACS_TLS_CA_PATH"),
+            tls_allow_self_signed: optional_bool(
+                "PACS_TLS_ALLOW_SELF_SIGNED",
+                cfg!(debug_assertions),
+            )?,
         })
     }
 
@@ -54,6 +65,24 @@ fn parse_bind(key: &str, fallback: &str) -> Result<SocketAddr> {
         .with_context(|| format!("{key} 的值 {raw:?} 不是合法的监听地址"))
 }
 
+fn optional_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn optional_bool(key: &str, fallback: bool) -> Result<bool> {
+    match std::env::var(key) {
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            _ => anyhow::bail!("{key} 的值 {value:?} 不是布尔值"),
+        },
+        Err(std::env::VarError::NotPresent) => Ok(fallback),
+        Err(error) => Err(error).with_context(|| format!("读取 {key} 失败")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,6 +94,10 @@ mod tests {
             dimse_bind: dimse.parse().expect("测试地址应合法"),
             ae_title: "TEST".into(),
             http_bind: http.parse().expect("测试地址应合法"),
+            tls_cert_path: None,
+            tls_key_path: None,
+            tls_ca_cert_path: None,
+            tls_allow_self_signed: true,
         }
     }
 

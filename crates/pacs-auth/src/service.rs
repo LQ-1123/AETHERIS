@@ -3,6 +3,9 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
 use sqlx::PgPool;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 use crate::{
@@ -24,6 +27,8 @@ pub enum AuthError {
     TokenRevoked,
     #[error("检测到令牌重放，已吊销整条会话链")]
     TokenReplayed,
+    #[error("登录尝试过于频繁，请稍后再试")]
+    RateLimited,
     #[error(transparent)]
     Password(#[from] PasswordError),
     #[error(transparent)]
@@ -39,12 +44,28 @@ pub enum AuthError {
 pub struct AuthService {
     pool: PgPool,
     token_codec: AccessTokenCodec,
+    login_limiter: Arc<Mutex<HashMap<String, LoginFailure>>>,
 }
+
+#[derive(Debug, Clone, Copy)]
+struct LoginFailure {
+    first_failure: Instant,
+    failures: u32,
+    blocked_until: Option<Instant>,
+}
+
+const LOGIN_WINDOW: Duration = Duration::from_secs(15 * 60);
+const LOGIN_BLOCK: Duration = Duration::from_secs(15 * 60);
+const LOGIN_FAILURE_LIMIT: u32 = 5;
 
 impl AuthService {
     pub fn new(pool: PgPool, jwt_secret: &[u8]) -> Result<Self> {
         let token_codec = AccessTokenCodec::new(jwt_secret).context("JWT 签名密钥初始化失败")?;
-        Ok(Self { pool, token_codec })
+        Ok(Self {
+            pool,
+            token_codec,
+            login_limiter: Arc::new(Mutex::new(HashMap::new())),
+        })
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -61,6 +82,19 @@ impl AuthService {
     ) -> Result<(String, String, User), AuthError> {
         let normalized = normalize_username(username).map_err(|_| AuthError::InvalidCredentials)?;
 
+        if self.login_is_blocked(&normalized) {
+            audit::record(
+                &self.pool,
+                audit::Action::Login,
+                audit::Outcome::Denied,
+                audit::Entry::for_attempted_username(&normalized)
+                    .with_request_context(client_ip.clone(), user_agent.clone())
+                    .with_detail(serde_json::json!({"reason": "登录失败次数过多"})),
+            )
+            .await;
+            return Err(AuthError::RateLimited);
+        }
+
         let (user, stored_hash) =
             match repository::find_by_username(&self.pool, &normalized).await? {
                 Some(pair) => pair,
@@ -72,9 +106,11 @@ impl AuthService {
                         audit::Action::Login,
                         audit::Outcome::Failure,
                         audit::Entry::for_attempted_username(&normalized)
+                            .with_request_context(client_ip.clone(), user_agent.clone())
                             .with_detail(serde_json::json!({"reason": "用户不存在"})),
                     )
                     .await;
+                    self.record_login_failure(&normalized);
                     return Err(AuthError::InvalidCredentials);
                 }
             };
@@ -85,9 +121,11 @@ impl AuthService {
                 audit::Action::Login,
                 audit::Outcome::Failure,
                 audit::Entry::for_user(user.id, &user.username, user.role)
+                    .with_request_context(client_ip.clone(), user_agent.clone())
                     .with_detail(serde_json::json!({"reason": "密码错误"})),
             )
             .await;
+            self.record_login_failure(&normalized);
             return Err(AuthError::InvalidCredentials);
         }
 
@@ -133,11 +171,14 @@ impl AuthService {
 
         repository::touch_last_login(&self.pool, user.id).await?;
 
+        self.clear_login_failures(&normalized);
+
         audit::record(
             &self.pool,
             audit::Action::Login,
             audit::Outcome::Success,
-            audit::Entry::for_user(user.id, &user.username, user.role),
+            audit::Entry::for_user(user.id, &user.username, user.role)
+                .with_request_context(client_ip.clone(), user_agent.clone()),
         )
         .await;
 
@@ -200,7 +241,8 @@ impl AuthService {
             &self.pool,
             audit::Action::TokenRefresh,
             audit::Outcome::Success,
-            audit::Entry::for_user(user.id, &user.username, user.role),
+            audit::Entry::for_user(user.id, &user.username, user.role)
+                .with_request_context(client_ip.clone(), user_agent.clone()),
         )
         .await;
 
@@ -209,6 +251,17 @@ impl AuthService {
 
     /// 登出：吊销 refresh token。
     pub async fn logout(&self, refresh_token: &str, user: &User) -> Result<(), AuthError> {
+        self.logout_with_context(refresh_token, user, None, None)
+            .await
+    }
+
+    pub async fn logout_with_context(
+        &self,
+        refresh_token: &str,
+        user: &User,
+        client_ip: Option<String>,
+        user_agent: Option<String>,
+    ) -> Result<(), AuthError> {
         let token_hash = token::hash_refresh_token(refresh_token);
         if let Some(stored) = repository::find_refresh_token(&self.pool, &token_hash).await? {
             repository::revoke_token_chain(&self.pool, stored.id).await?;
@@ -218,10 +271,37 @@ impl AuthService {
             &self.pool,
             audit::Action::Logout,
             audit::Outcome::Success,
-            audit::Entry::for_user(user.id, &user.username, user.role),
+            audit::Entry::for_user(user.id, &user.username, user.role)
+                .with_request_context(client_ip, user_agent),
         )
         .await;
 
+        Ok(())
+    }
+
+    pub async fn logout_anonymous(
+        &self,
+        refresh_token: &str,
+        client_ip: Option<String>,
+        user_agent: Option<String>,
+    ) -> Result<(), AuthError> {
+        let token_hash = token::hash_refresh_token(refresh_token);
+        if let Some(stored) = repository::find_refresh_token(&self.pool, &token_hash).await?
+            && let Some(user) = repository::find_by_id(&self.pool, stored.user_fk).await?
+        {
+            return self
+                .logout_with_context(refresh_token, &user, client_ip, user_agent)
+                .await;
+        }
+        audit::record(
+            &self.pool,
+            audit::Action::Logout,
+            audit::Outcome::Success,
+            audit::Entry::for_attempted_username("unknown")
+                .with_request_context(client_ip, user_agent)
+                .with_detail(serde_json::json!({"token_found": false})),
+        )
+        .await;
         Ok(())
     }
 
@@ -282,5 +362,76 @@ impl AuthService {
         repository::find_by_id(&self.pool, claims.sub)
             .await?
             .ok_or_else(|| anyhow::anyhow!("JWT 里的用户 {} 不存在", claims.sub).into())
+    }
+
+    fn login_is_blocked(&self, username: &str) -> bool {
+        let now = Instant::now();
+        let Ok(mut limiter) = self.login_limiter.lock() else {
+            return false;
+        };
+        let Some(entry) = limiter.get_mut(username) else {
+            return false;
+        };
+        if entry.first_failure.elapsed() > LOGIN_WINDOW {
+            limiter.remove(username);
+            return false;
+        }
+        if let Some(until) = entry.blocked_until {
+            if now < until {
+                return true;
+            }
+            limiter.remove(username);
+        }
+        false
+    }
+
+    fn record_login_failure(&self, username: &str) {
+        let now = Instant::now();
+        let Ok(mut limiter) = self.login_limiter.lock() else {
+            return;
+        };
+        let entry = limiter.entry(username.to_owned()).or_insert(LoginFailure {
+            first_failure: now,
+            failures: 0,
+            blocked_until: None,
+        });
+        if entry.first_failure.elapsed() > LOGIN_WINDOW {
+            *entry = LoginFailure {
+                first_failure: now,
+                failures: 0,
+                blocked_until: None,
+            };
+        }
+        entry.failures = entry.failures.saturating_add(1);
+        if entry.failures >= LOGIN_FAILURE_LIMIT {
+            entry.blocked_until = Some(now + LOGIN_BLOCK);
+        }
+    }
+
+    fn clear_login_failures(&self, username: &str) {
+        if let Ok(mut limiter) = self.login_limiter.lock() {
+            limiter.remove(username);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::postgres::PgPoolOptions;
+
+    #[tokio::test]
+    async fn login_limiter_blocks_and_clears() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/auth_limiter")
+            .expect("应能构造惰性连接池");
+        let service = AuthService::new(pool, b"unit-test-jwt-secret-that-is-long-enough").unwrap();
+        assert!(!service.login_is_blocked("alice"));
+        for _ in 0..LOGIN_FAILURE_LIMIT {
+            service.record_login_failure("alice");
+        }
+        assert!(service.login_is_blocked("alice"));
+        service.clear_login_failures("alice");
+        assert!(!service.login_is_blocked("alice"));
     }
 }

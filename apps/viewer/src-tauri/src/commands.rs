@@ -13,7 +13,7 @@ use crate::state::{SeriesMetadata, ViewerState};
 use pacs_ai::{SegmentationEngine, SegmentationRequest, SegmentationResult};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::io::AsyncWriteExt;
 
 #[tauri::command]
@@ -366,9 +366,138 @@ pub async fn request_password_reset(
         .map_err(|error| error.to_string())
 }
 
+/// 自动发现本地 PACS CA 证书，避免每次登录都通过文件选择器查找。
+/// 只返回能够被 reqwest 解析的证书文件，不会关闭 TLS 校验或从网络下载证书。
+#[tauri::command]
+pub async fn discover_ca_certificate(
+    server_url: String,
+    app: AppHandle,
+) -> Result<Option<String>, String> {
+    let mut candidates = Vec::<PathBuf>::new();
+    if let Ok(path) = std::env::var("PACS_CA_CERT_PATH") {
+        candidates.push(PathBuf::from(path));
+    }
+    let push = |root: PathBuf, candidates: &mut Vec<PathBuf>| {
+        candidates.push(root.join("storage/tls/ca.crt"));
+        candidates.push(root.join("storage/tls/ca.pem"));
+        candidates.push(root.join("storage/tls/ca.cer"));
+        candidates.push(root.join("data/storage/tls/ca.crt"));
+        candidates.push(root.join("data/storage/tls/ca.pem"));
+        candidates.push(root.join("data/storage/tls/ca.cer"));
+        candidates.push(root.join("data/docker-storage/tls/ca.crt"));
+        candidates.push(root.join("data/docker-storage/tls/ca.pem"));
+        candidates.push(root.join("data/docker-storage/tls/ca.cer"));
+        candidates.push(root.join("local-stack/storage/tls/ca.crt"));
+        candidates.push(root.join("local-stack/storage/tls/ca.pem"));
+        candidates.push(root.join("local-stack/storage/tls/ca.cer"));
+        candidates.push(root.join("local-stack/tls/ca.crt"));
+        candidates.push(root.join("local-stack/tls/ca.pem"));
+        candidates.push(root.join("local-stack/tls/ca.cer"));
+        candidates.push(root.join("ca.crt"));
+        candidates.push(root.join("ca.pem"));
+        candidates.push(root.join("ca.cer"));
+    };
+
+    let local_stack = server_url.contains(":18443");
+    if local_stack {
+        if let Ok(root) = app.path().app_data_dir() {
+            push(root, &mut candidates);
+        }
+    }
+    if let Ok(root) = std::env::current_dir() {
+        let mut cursor = Some(root);
+        for _ in 0..=5 {
+            let Some(root) = cursor.take() else { break };
+            push(root.clone(), &mut candidates);
+            cursor = root.parent().map(PathBuf::from);
+        }
+    }
+    if !local_stack {
+        if let Ok(root) = app.path().app_data_dir() {
+            push(root, &mut candidates);
+        }
+    }
+    if let Ok(root) = app.path().resource_dir() {
+        push(root, &mut candidates);
+    }
+    if let Ok(executable) = std::env::current_exe() {
+        if let Some(root) = executable.parent() {
+            push(root.to_path_buf(), &mut candidates);
+            if let Some(parent) = root.parent() {
+                push(parent.to_path_buf(), &mut candidates);
+            }
+        }
+    }
+
+    let mut valid = Vec::<(PathBuf, reqwest::Certificate)>::new();
+    let mut seen = std::collections::HashSet::<PathBuf>::new();
+    for path in candidates {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        if !path.is_file() {
+            continue;
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(_) => continue,
+        };
+        if let Ok(certificate) = reqwest::Certificate::from_pem(&bytes) {
+            valid.push((path, certificate));
+        }
+    }
+    if valid.is_empty() {
+        return Ok(None);
+    }
+
+    // 如果服务正在运行，用真实 TLS 握手从多个本地证书中选出匹配项。
+    // 404/401 等 HTTP 状态也代表 TLS 已成功，只有传输错误才继续尝试下一个证书。
+    for (path, certificate) in &valid {
+        let client = match reqwest::Client::builder()
+            .https_only(true)
+            .add_root_certificate(certificate.clone())
+            .connect_timeout(std::time::Duration::from_secs(1))
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+        {
+            Ok(client) => client,
+            Err(_) => continue,
+        };
+        if client.get(&server_url).send().await.is_ok() {
+            return Ok(Some(path.display().to_string()));
+        }
+    }
+
+    // 服务尚未启动时仍填入最高优先级的有效本地证书，避免强迫用户查找文件。
+    Ok(valid.first().map(|(path, _)| path.display().to_string()))
+}
+
 #[tauri::command]
 pub async fn remote_logout(state: State<'_, RemoteState>) -> Result<(), String> {
     state.logout().await.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn get_hotkey_preferences(state: State<'_, RemoteState>) -> Result<Vec<crate::remote::HotkeyPreferences>, String> {
+    state.get_hotkey_preferences().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn update_hotkey_preferences(request: serde_json::Value, state: State<'_, RemoteState>) -> Result<crate::remote::HotkeyPreferences, String> {
+    state.update_hotkey_preferences(request).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn save_png(destination: String, bytes: Vec<u8>) -> Result<(), String> {
+    if bytes.len() < 8 || bytes.len() > 128 * 1024 * 1024 || !bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+        return Err("PNG 数据无效或过大".to_owned());
+    }
+    let target = PathBuf::from(destination);
+    let part = target.with_extension("png.part");
+    let mut file = tokio::fs::File::create(&part).await.map_err(|e| e.to_string())?;
+    file.write_all(&bytes).await.map_err(|e| e.to_string())?;
+    file.sync_all().await.map_err(|e| e.to_string())?;
+    tokio::fs::rename(part, target).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]

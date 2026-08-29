@@ -56,7 +56,6 @@
 | `view-mode` = vr | GPU 体渲染（需序列） | |
 | `mpr-source-select` | 选择 MPR 数据源 | MPR 下显示 |
 | `mpr-projection`: slice / mip / minip | 单层重建 / 最大密度投影 / 最小密度投影 | MPR 下显示 |
-| `mpr-slab-thickness` | MPR Slab 厚度（毫米） | MPR 下显示 |
 | `vr-preset` | 传递函数预设 | VR 下显示 |
 | `vr-quality` | 采样质量 | VR 下显示 |
 

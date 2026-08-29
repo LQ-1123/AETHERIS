@@ -50,6 +50,9 @@ pub struct UserWindowPreset {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HotkeyPreferences { pub platform: String, pub schema_version: i32, pub overrides: serde_json::Value, pub revision: i32 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReportTemplate {
     pub id: String,
     pub name: String,
@@ -522,6 +525,16 @@ impl RemoteState {
     pub async fn list_window_presets(&self) -> Result<Vec<UserWindowPreset>, RemoteError> {
         let url = self.session_url("api/window-presets").await?;
         self.get_json(url).await
+    }
+
+    pub async fn get_hotkey_preferences(&self) -> Result<Vec<HotkeyPreferences>, RemoteError> {
+        let url = self.session_url("api/v1/preferences/hotkeys").await?;
+        self.get_json(url).await
+    }
+
+    pub async fn update_hotkey_preferences(&self, input: serde_json::Value) -> Result<HotkeyPreferences, RemoteError> {
+        let url = self.session_url("api/v1/preferences/hotkeys").await?;
+        self.authorized_json(Method::PATCH, url, Some(input)).await
     }
 
     pub async fn create_window_preset(

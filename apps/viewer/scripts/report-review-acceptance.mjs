@@ -15,7 +15,7 @@ const pageErrors = [];
 page.on('pageerror', (error) => pageErrors.push(error.message));
 
 try {
-  await page.goto(`${baseUrl}/?mode=report`, { waitUntil: 'networkidle' });
+  await page.goto(`${baseUrl}/?mode=report&acceptance=browser`, { waitUntil: 'networkidle' });
 
   await page.evaluate(() => {
     document.getElementById('login-screen').hidden = true;
@@ -159,6 +159,7 @@ try {
   }));
   assert.equal(metrics.scrollWidth <= metrics.viewportWidth, true, '独立报告窗不得横向溢出');
   assert.equal(metrics.rootWidth <= metrics.viewportWidth, true, '独立报告窗应完整位于视口内');
+  assert.deepEqual(pageErrors, [], `浏览器脚本错误: ${pageErrors.join(' | ')}`);
   console.log(JSON.stringify({ result: 'passed', outputDirectory, metrics, pageErrors }, null, 2));
 } finally {
   await browser.close();

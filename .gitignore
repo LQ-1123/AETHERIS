@@ -1,4 +1,5 @@
 temp/*-acceptance/
+temp/dcmtk-v1.0/
 __pycache__/
 *.pyc
 venv/
@@ -58,3 +59,4 @@ temp/readme-preview/
 
 # Playwright 验收截图（可重建）
 temp/playwright/
+backups/

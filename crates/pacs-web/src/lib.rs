@@ -14,6 +14,8 @@
 pub mod annotations;
 pub mod api_checker;
 pub mod clinical;
+pub mod health;
+pub mod hotkeys;
 pub mod ingest;
 pub mod lifecycle;
 pub mod llm;
@@ -32,6 +34,8 @@ pub mod worklist;
 pub use annotations::annotation_routes;
 pub use api_checker::routes as api_checker_routes;
 pub use clinical::routes as clinical_routes;
+pub use health::routes as health_routes;
+pub use hotkeys::routes as hotkey_routes;
 pub use lifecycle::{routes as lifecycle_routes, start_lifecycle_worker};
 pub use retrieval::{routes as retrieval_routes, start_worker as start_retrieval_worker};
 pub use router::{routes as router_routes, start_worker as start_router_worker};

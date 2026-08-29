@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://github.com/LQ-1123/AETHERIS/releases">下载安装</a>
   ·
-  <a href="doc/releases/v0.5.0.md">发布说明</a>
+  <a href="doc/releases/v1.0.0.md">发布说明</a>
   ·
   <a href="doc/api-reference.md">API 参考</a>
   ·
@@ -21,7 +21,7 @@
 
 <p align="center">
 
-![Release](https://img.shields.io/badge/Release-v0.5.0-58b8c7)
+![Release](https://img.shields.io/badge/Release-v1.0.0-58b8c7)
 ![Rust](https://img.shields.io/badge/Rust-1.97%2B-e7e9eb?logo=rust&logoColor=white)
 ![Tauri](https://img.shields.io/badge/Tauri-2-58b8c7?logo=tauri&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-14%2B-336791?logo=postgresql&logoColor=white)
@@ -48,14 +48,14 @@
 
 Viewer 专注影像显示与交互；工作流状态和权限由服务端统一管理，并在机构范围内隔离和审计。
 
-## 最新版本 v0.5.0
+## 最新版本 v1.0.0
 
-v0.5.0 在 v0.4.x 基础上补齐 Study 影像质控和报告退回原作者修改两个临床断点，并把管理员专属运维功能收敛到独立管理员工作台。迁移 `0036`/`0037` 为 Router 目的地增加机构内可选设备关联，并要求物理删除设备前显式解除关联。源码、API、权限、迁移测试、工程检查和桌面验收已同步；macOS/Windows 安装包仍需在对应发布流水线生成并完成安装验证。
+v1.0.0 是受控单机构稳定版：在 v0.6 临床/报告基线之上补齐生产配置校验、健康检查、可重复 DCMTK 全链路互操作验收、`0045` 迁移升级覆盖、Viewer 快捷键设置与 PNG 截图，以及备份/恢复/回退操作手册。发布门禁使用合成数据和 DCMTK 模拟器；不宣称真实医院设备、法规/临床验收，也不替代核心 PACS。
 
 | 交付物                                    | 状态                                               |
 | ----------------------------------------- | -------------------------------------------------- |
-| 源码、迁移、API、权限、工程检查和桌面验收 | 已完成，见[v0.5.0 发布说明](doc/releases/v0.5.0.md) |
-| macOS/Windows 安装包、签名和 SHA-256      | 待对应平台发布流水线生成与安装验证                 |
+| 源码、迁移、API、权限、工程检查和 DCMTK 模拟验收 | 已完成，见[v1.0.0 发布说明](doc/releases/v1.0.0.md) |
+| macOS/Windows 安装包、签名、公证和 SHA-256      | 必须在目标平台生成并完成安装验证                 |
 
 Phase 1 仍应与医院核心 PACS 并行运行，不能替代核心 PACS 或作为唯一正式诊断依据。
 
@@ -220,6 +220,7 @@ Docker Compose 会启动 PostgreSQL、`pacsd`、持久 DICOM 存储和 DCMTK 模
 ```bash
 cp .env.example .env
 # 设置强 POSTGRES_PASSWORD、PACS_ADMIN_PASSWORD 和 PACS_JWT_SECRET。
+# 仅本地 DCMTK 模拟可设置 PACS_TLS_ALLOW_SELF_SIGNED=true；生产必须提供真实证书路径。
 docker compose up -d --build
 docker compose logs -f pacsd
 ```
@@ -263,7 +264,7 @@ Windows 一体化安装器可通过手动触发的 [Build Windows Installer](.gi
 
 ## 工程验证
 
-仓库 CI 执行格式检查、Lint、单元与集成测试、PostgreSQL 数据库测试和 DCMTK 真实互操作流量。v0.5.0 发布记录同时包含空库与 `0035 -> 0037` 迁移测试、Viewer 前端、Tauri 检查、质控窗口和管理员工作台 Playwright 验收；安装包完整性仍需对应平台流水线验证。
+仓库 CI 执行格式检查、Lint、单元与集成测试、PostgreSQL 数据库测试、Viewer 测试/构建和 DCMTK 互操作流量。执行 `tools/dcmtk-v1-acceptance.sh` 可在隔离测试库中保存每项测试的日志和退出码；视觉验收脚本遇到页面错误会失败。安装包完整性仍需对应平台流水线验证。
 
 ```bash
 cargo fmt --all -- --check
@@ -279,6 +280,9 @@ npm test
 ## 文档
 
 - [v0.5.0 发布说明](doc/releases/v0.5.0.md)
+- [v1.0.0 发布说明](doc/releases/v1.0.0.md)
+- [v1.0 稳定版门禁](doc/releases/v1.0-stability-release-readiness.md)
+- [v1.0 备份、恢复与回退](doc/operations/v1.0-backup-recovery.md)
 - [临床与管理 API 参考](doc/api-reference.md)
 - [系统介绍与工程设计](doc/remote-pacs-system-introduction.md)
 - [已实现功能总结](doc/system-function-summary.md)

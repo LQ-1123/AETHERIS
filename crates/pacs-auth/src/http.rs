@@ -3,13 +3,13 @@
 use axum::{
     Json, Router,
     extract::State,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use crate::{AuthError, AuthService, User, repository, token};
+use crate::{AuthError, AuthService, User, repository};
 
 pub fn routes(auth_service: Arc<AuthService>) -> Router {
     Router::new()
@@ -62,10 +62,12 @@ impl UserInfo {
 
 async fn login(
     State(service): State<Arc<AuthService>>,
+    headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<LoginResponse>, ApiError> {
+    let (client_ip, user_agent) = request_context(&headers);
     let (access_token, refresh_token, user) = service
-        .login(&req.username, &req.password, None, None)
+        .login(&req.username, &req.password, client_ip, user_agent)
         .await?;
     let institution_name: String = sqlx::query_scalar("SELECT name FROM institutions WHERE id=$1")
         .bind(user.institution_id)
@@ -93,10 +95,13 @@ struct RefreshResponse {
 
 async fn refresh(
     State(service): State<Arc<AuthService>>,
+    headers: HeaderMap,
     Json(req): Json<RefreshRequest>,
 ) -> Result<Json<RefreshResponse>, ApiError> {
-    let (access_token, refresh_token, _user) =
-        service.refresh(&req.refresh_token, None, None).await?;
+    let (client_ip, user_agent) = request_context(&headers);
+    let (access_token, refresh_token, _user) = service
+        .refresh(&req.refresh_token, client_ip, user_agent)
+        .await?;
 
     Ok(Json(RefreshResponse {
         access_token,
@@ -111,15 +116,13 @@ struct LogoutRequest {
 
 async fn logout(
     State(service): State<Arc<AuthService>>,
+    headers: HeaderMap,
     Json(req): Json<LogoutRequest>,
 ) -> Result<StatusCode, ApiError> {
-    // TODO: 从 JWT 提取用户信息（需要 middleware）
-    // 当前简化版：只吊销令牌，不记审计
-    let token_hash = token::hash_refresh_token(&req.refresh_token);
-    if let Some(stored) = repository::find_refresh_token(service.pool(), &token_hash).await? {
-        repository::revoke_token_chain(service.pool(), stored.id).await?;
-    }
-
+    let (client_ip, user_agent) = request_context(&headers);
+    service
+        .logout_anonymous(&req.refresh_token, client_ip, user_agent)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -215,6 +218,10 @@ impl IntoResponse for ApiError {
             AuthError::InvalidToken => (StatusCode::UNAUTHORIZED, "令牌无效或已过期"),
             AuthError::TokenRevoked => (StatusCode::UNAUTHORIZED, "令牌已被吊销"),
             AuthError::TokenReplayed => (StatusCode::UNAUTHORIZED, "检测到令牌重放"),
+            AuthError::RateLimited => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "登录尝试过于频繁，请稍后再试",
+            ),
             AuthError::WeakPassword(_) => (StatusCode::BAD_REQUEST, "密码强度不足"),
             AuthError::Password(_)
             | AuthError::Token(_)
@@ -227,4 +234,22 @@ impl IntoResponse for ApiError {
 
         (status, Json(serde_json::json!({"error": message}))).into_response()
     }
+}
+
+fn request_context(headers: &HeaderMap) -> (Option<String>, Option<String>) {
+    let client_ip = headers
+        .get("x-forwarded-for")
+        .or_else(|| headers.get("x-real-ip"))
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 64)
+        .map(ToOwned::to_owned);
+    let user_agent = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 512)
+        .map(ToOwned::to_owned);
+    (client_ip, user_agent)
 }

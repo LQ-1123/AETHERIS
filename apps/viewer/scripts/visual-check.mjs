@@ -150,8 +150,84 @@ try {
   await page.screenshot({ path: `${outputDirectory}/volume-mobile.png` });
   await page.evaluate(() => window.__phase6VolumeRenderer.dispose());
 
-  if (desktopPixels < 500 || mobilePixels < 100) {
-    throw new Error(`体渲染画布像素不足: desktop=${desktopPixels}, mobile=${mobilePixels}`);
+  const mprPixels = await page.evaluate(async () => {
+    const { GpuMprRenderer } = await import('/src/gpu-mpr-renderer.ts');
+    const { Renderer } = await import('/src/renderer.ts');
+    const host = document.createElement('div');
+    Object.assign(host.style, { position: 'fixed', inset: '0', zIndex: '10000' });
+    const imageCanvas = document.createElement('canvas');
+    const overlayCanvas = document.createElement('canvas');
+    host.append(imageCanvas, overlayCanvas);
+    document.body.append(host);
+
+    const dimensions = [32, 32, 16];
+    const voxels = new Uint16Array(dimensions[0] * dimensions[1] * dimensions[2]);
+    for (let z = 0; z < dimensions[2]; z += 1) {
+      for (let y = 0; y < dimensions[1]; y += 1) {
+        for (let x = 0; x < dimensions[0]; x += 1) {
+          const dx = (x - 15.5) / 11;
+          const dy = (y - 15.5) / 9;
+          const dz = (z - 7.5) / 6;
+          const value = Math.exp(-(dx * dx + dy * dy + dz * dz) * 2.5);
+          voxels[(z * dimensions[1] + y) * dimensions[0] + x] = Math.round(value * 65535);
+        }
+      }
+    }
+    const plane = {
+      plane: 'axial', rows: 32, cols: 32, slice_count: 16,
+      pixel_spacing_mm: 1, slice_spacing_mm: 1,
+      // The application offsets this origin for the selected slice in
+      // mprSlicePlaneMetadata(). Keep the fixture aligned with that contract
+      // so the pixel assertion exercises an actual rendered slice.
+      origin: [0, 0, 8], x_axis: [1, 0, 0], y_axis: [0, 1, 0], normal: [0, 0, 1],
+    };
+    const metadata = {
+      source_origin: [0, 0, 0], source_x_axis: [1, 0, 0], source_y_axis: [0, 1, 0], source_normal: [0, 0, 1],
+      source_spacing_mm: [1, 1, 1], dimensions,
+      volume_rendering: {
+        dimensions, spacing_mm: [1, 1, 1], value_range: [0, 1],
+        byte_length: voxels.byteLength, available: true, unavailable_reason: null,
+      },
+    };
+    const gpu = new GpuMprRenderer(voxels.buffer, metadata, {
+      windowCenter: 0.5, windowWidth: 1, inverted: false,
+      projection: 'slice', slabThicknessMm: 1, voiFunction: 'LINEAR',
+    });
+    const renderer = new Renderer(imageCanvas, overlayCanvas);
+    renderer.resize(320, 240);
+    gpu.resize(320, 240);
+    gpu.setPlane(plane);
+    gpu.setView({ plane: 'axial', sliceIndex: 8, zoom: 1, panX: 0, panY: 0, rotation: 0, flipHorizontal: false, flipVertical: false, inverted: false }, 320, 240);
+    gpu.render();
+    await renderer.drawExternalImageAsync(gpu.getCanvas());
+    const context = imageCanvas.getContext('2d');
+    const pixels = context.getImageData(0, 0, imageCanvas.width, imageCanvas.height).data;
+    let count = 0;
+    for (let index = 0; index < pixels.length; index += 4) {
+      if (pixels[index] + pixels[index + 1] + pixels[index + 2] > 45) count += 1;
+    }
+    renderer.resize(320, 240);
+    const resizedPixels = context.getImageData(0, 0, imageCanvas.width, imageCanvas.height).data;
+    let resizedCount = 0;
+    for (let index = 0; index < resizedPixels.length; index += 4) {
+      if (resizedPixels[index] + resizedPixels[index + 1] + resizedPixels[index + 2] > 45) resizedCount += 1;
+    }
+    const gpuCanvas = gpu.getCanvas();
+    const gpuContext = gpuCanvas.getContext('webgl2');
+    const gpuPixels = new Uint8Array(gpuCanvas.width * gpuCanvas.height * 4);
+    gpuContext.readPixels(0, 0, gpuCanvas.width, gpuCanvas.height, gpuContext.RGBA, gpuContext.UNSIGNED_BYTE, gpuPixels);
+    let gpuCount = 0;
+    for (let index = 0; index < gpuPixels.length; index += 4) {
+      if (gpuPixels[index] + gpuPixels[index + 1] + gpuPixels[index + 2] > 45) gpuCount += 1;
+    }
+    gpu.dispose();
+    host.remove();
+    return { count, resizedCount, gpuCount };
+  });
+
+  if (desktopPixels < 500 || mobilePixels < 100 || mprPixels.count < 500
+    || mprPixels.resizedCount < 500 || mprPixels.gpuCount < 500) {
+    throw new Error(`渲染画布像素不足: desktop=${desktopPixels}, mobile=${mobilePixels}, mpr=${JSON.stringify(mprPixels)}`);
   }
   if (toolbarMetrics.scrollWidth > toolbarMetrics.viewportWidth) {
     throw new Error(`桌面布局出现横向溢出: ${JSON.stringify(toolbarMetrics)}`);
@@ -175,6 +251,7 @@ try {
     mobileMaskBounds,
     desktopPixels,
     mobilePixels,
+    mprPixels,
     outputDirectory,
   }));
 } finally {
