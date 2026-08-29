@@ -6,6 +6,10 @@ import { mockIPC, mockWindows } from '@tauri-apps/api/mocks';
  * fixtures themselves without pretending that a browser is a Tauri runtime.
  */
 export function installBrowserAcceptanceMock(): void {
+  // Acceptance fixtures are explicitly opt-in.  In a real browser deployment
+  // report/admin/QC windows must use the authenticated HTTP API rather than a
+  // Tauri mock that returns empty values.
+  if (new URLSearchParams(window.location.search).get('acceptance') !== 'browser') return;
   mockWindows('main');
   const handler = async <T>(command: string): Promise<T> => {
     let value: unknown = null;

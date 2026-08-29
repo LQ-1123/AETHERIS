@@ -124,9 +124,9 @@ impl LocalStack {
         }
         if self.pg_data().join("PG_VERSION").exists() {
             let _ = Command::new(self.pg_bin().join("pg_ctl"))
-                .current_dir(&self.pg_bin())
+                .current_dir(self.pg_bin())
                 .args(["stop", "-m", "fast", "-D"])
-                .arg(&self.pg_data())
+                .arg(self.pg_data())
                 .status();
         }
     }
@@ -288,7 +288,7 @@ impl LocalStack {
 
     fn create_admin(&self, password: &str) -> Result<(), String> {
         let output = Command::new(self.stack_dir().join("pacsd"))
-            .current_dir(&self.stack_dir())
+            .current_dir(self.stack_dir())
             .args(["admin", "--username", ADMIN_USER, "--password", password])
             .env(
                 "DATABASE_URL",
@@ -312,7 +312,7 @@ impl LocalStack {
             .open(&log)
             .map_err(|e| format!("无法打开 pacsd 日志: {e}"))?;
         let child = Command::new(self.stack_dir().join("pacsd"))
-            .current_dir(&self.stack_dir())
+            .current_dir(self.stack_dir())
             .env(
                 "DATABASE_URL",
                 format!("postgres://pacs@127.0.0.1:{PG_PORT}/pacs"),

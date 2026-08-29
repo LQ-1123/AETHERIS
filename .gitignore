@@ -30,6 +30,7 @@ datasets/
 
 # 密钥与日志
 .env
+.env.service
 *.log
 *.key
 *.pem

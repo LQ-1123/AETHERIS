@@ -10,10 +10,11 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use axum::Router;
 use axum::extract::Request;
-use axum::http::{HeaderName, HeaderValue};
+use axum::http::{HeaderName, HeaderValue, request::Parts};
 use axum::middleware::Next;
 use axum::response::Response;
 use clap::{Parser, Subcommand, ValueEnum};
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 use crate::config::Config;
 use crate::store_handler::PacsStoreHandler;
@@ -243,6 +244,11 @@ async fn main() -> Result<()> {
         )
         .nest("/api", api_routes)
         .fallback(|| async { axum::http::StatusCode::NOT_FOUND })
+        // The standalone Viewer is served by Vite/nginx and sends bearer
+        // tokens from a different origin.  CORS is safe here because the web
+        // client never uses ambient cookies; authentication remains enforced
+        // by the bearer token middleware on every protected route.
+        .layer(cors_layer(&config.web_origins))
         .layer(axum::middleware::from_fn(request_id));
 
     // DIMSE 监听
@@ -302,6 +308,35 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn cors_layer(origins: &[String]) -> CorsLayer {
+    if origins.is_empty() {
+        tracing::warn!(
+            "PACS_WEB_ORIGINS 未设置，当前使用开发用的宽松 CORS；生产环境请显式配置允许的 Viewer 来源"
+        );
+        return CorsLayer::very_permissive();
+    }
+
+    let allowed = origins
+        .iter()
+        .filter_map(|origin| match HeaderValue::from_str(origin) {
+            Ok(value) => Some(value),
+            Err(error) => {
+                tracing::warn!(origin, %error, "忽略非法 PACS_WEB_ORIGINS 项");
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    let allowed_for_predicate = allowed.clone();
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(
+            move |origin: &HeaderValue, _parts: &Parts| {
+                allowed_for_predicate.iter().any(|value| value == origin)
+            },
+        ))
+        .allow_methods(Any)
+        .allow_headers(Any)
+}
+
 async fn request_id(mut request: Request, next: Next) -> Response {
     static X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
     let value = HeaderValue::from_str(&uuid::Uuid::new_v4().to_string())
@@ -312,6 +347,58 @@ async fn request_id(mut request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     response.headers_mut().insert(X_REQUEST_ID.clone(), value);
     response
+}
+
+#[cfg(test)]
+mod cors_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode, header};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn configured_cors_allows_only_listed_viewer_origin() {
+        let app = Router::new()
+            .route("/health", axum::routing::get(|| async { StatusCode::OK }))
+            .layer(cors_layer(&["https://viewer.example.com".to_owned()]));
+
+        let allowed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/health")
+                    .header(header::ORIGIN, "https://viewer.example.com")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            allowed.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            Some(&HeaderValue::from_static("https://viewer.example.com"))
+        );
+
+        let rejected = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/health")
+                    .header(header::ORIGIN, "https://untrusted.example.com")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            rejected
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+    }
 }
 
 #[cfg(test)]

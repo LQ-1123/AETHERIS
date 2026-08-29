@@ -37,7 +37,7 @@
 
 ## Product at a glance
 
-**AETHERIS** is a self-hosted medical imaging platform built around a Rust PACS core and a native Tauri desktop application. It brings DICOM ingestion, durable storage, patient worklists, diagnostic visualization, exam requests, reporting, independent review, administration, and local AI into one institution-scoped system.
+**AETHERIS** is a self-hosted medical imaging platform built around a Rust PACS core and shared Tauri/Web Viewer clients. It brings DICOM ingestion, durable storage, patient worklists, diagnostic visualization, exam requests, reporting, independent review, administration, and local AI into one institution-scoped system.
 
 | Product surface | Delivered workflow |
 | --- | --- |
@@ -48,6 +48,8 @@
 
 The platform keeps the Viewer focused on imaging while workflow state and permissions remain server-owned, auditable, and institution-scoped.
 
+The distribution is split into three products. **AETHERIS Service** is the only owner of PostgreSQL, DICOM storage, accounts, permissions, reports, annotations, and audit data. **AETHERIS Viewer Remote** is the Tauri desktop client for Windows and macOS; it connects to the Service over HTTPS and does not include `pacsd`, PostgreSQL, `local-stack`, or database credentials. **AETHERIS Web Viewer** is the browser build deployed separately behind Nginx or another static web server and uses the same Service APIs. A separate **Local Edition** is retained for single-machine demos, offline review, and development; its local data is not automatically migrated to a Service deployment.
+
 ## Release v1.0.0
 
 v1.0.0 is a controlled single-institution stable release. It includes the v0.6 clinical/reporting baseline, explicit production configuration checks, health/readiness probes, reproducible DCMTK interoperability acceptance, migration coverage through `0045`, Viewer keyboard preferences and PNG capture, and documented backup/recovery/rollback procedures. The release gate uses synthetic data and DCMTK; it does not claim real-hospital device, regulatory, clinical, signed-package, or notarization acceptance.
@@ -55,7 +57,11 @@ v1.0.0 is a controlled single-institution stable release. It includes the v0.6 c
 | Deliverable | Status |
 | --- | --- | --- |
 | Source, migrations, APIs, permissions, engineering checks, and DCMTK simulation | Complete; see [v1.0.0 release notes](doc/releases/v1.0.0.md) |
-| macOS/Windows packages, signatures, notarization, and SHA-256 | Must be generated and verified on the target platform before distribution |
+| Linux Docker Service-only stack | Configuration and deployment runbook are present; build and site-specific TLS/backup validation remain deployment gates |
+| macOS Apple Silicon Remote Viewer DMG | `1.0.0` DMG generated locally and verified with `hdiutil`/SHA-256 (`78e458da7b1e592c9e92a2478689a73fc035da1080c289dc0fcd2aa2262c021d`); not signed, notarized, or uploaded as a Release asset |
+| Windows x64 Remote Viewer | Manual [GitHub Actions workflow](.github/workflows/build-windows-remote.yml) is configured; it has not yet been run in GitHub Actions |
+| Windows Local Edition all-in-one installer | Legacy/manual workflow remains available, but it is not the Remote product |
+| Target-platform signatures, notarization, clean-machine install/upgrade, and clinical/device acceptance | Must be completed by the release/deployment environment before formal distribution |
 
 Phase 1 must still run alongside the hospital core PACS; it is not a replacement or the sole formal diagnostic system.
 
@@ -206,16 +212,18 @@ The server preserves original DICOM bytes, handles common character-set variatio
 
 ### Desktop packages
 
-Download the current DMG or EXE from [GitHub Releases](https://github.com/LQ-1123/AETHERIS/releases). The desktop package initializes and launches the local PACS stack through the AETHERIS application:
+The formal desktop distribution is the **Remote Viewer**. It connects to an already deployed AETHERIS Service and does not initialize a local database, start `pacsd`, or listen on the local Service ports. Check the [GitHub Releases](https://github.com/LQ-1123/AETHERIS/releases) page only for assets that have actually been uploaded; a locally generated file or a GitHub Actions artifact is not automatically a Release asset.
 
-| Platform | Application data |
-| --- | --- |
-| macOS Apple Silicon | Application bundle plus the packaged local service stack |
-| Windows 10/11 x64 | Program files under `C:\Program Files\AETHERIS`; database, images, configuration, and logs under `C:\ProgramData\AETHERIS` |
+| Edition | macOS | Windows |
+| --- | --- | --- |
+| Remote Viewer | Apple Silicon DMG can be built with `npm run tauri:build:remote`; the current local `1.0.0` DMG is unsigned/notarized and is not published | x64 installer is built by the manually triggered [Build Windows Remote Viewer](.github/workflows/build-windows-remote.yml) workflow and uploaded as an Actions artifact |
+| Local Edition | `npm run tauri:build:local`; bundles the local stack for demos/offline development | The manually triggered [Build Windows Installer](.github/workflows/build-windows.yml) workflow or `packaging/windows/build.ps1`; bundles `pacsd`, PostgreSQL, and the launcher |
 
-### Docker service stack
+Remote Viewer packages contain only the desktop client and its Viewer resources. Local Edition data is stored on the local machine and is not automatically merged into the central Service database.
 
-Docker Compose starts PostgreSQL, `pacsd`, persistent DICOM storage, and the DCMTK simulator:
+### Docker stacks
+
+Use the root Compose file for local development and DCMTK acceptance. It includes the simulator and binds endpoints to loopback by default:
 
 ```bash
 cp .env.example .env
@@ -226,12 +234,29 @@ docker compose up -d --build
 docker compose logs -f pacsd
 ```
 
-Service endpoints:
+Local acceptance endpoints:
 
 - PACS API and DICOMweb: `https://127.0.0.1:8443`
 - DIMSE SCP: `127.0.0.1:11112` with AE Title `REMOTE_PACS`
 - API inspection page: `https://127.0.0.1:8443/api-checker`
 - DCMTK simulator: `http://127.0.0.1:8787`
+
+Use the Service-only Compose file for a deployable Linux backend. It does not include the Viewer frontend; the simulator is disabled unless the `simulator` profile is selected:
+
+```bash
+cp .env.service.example .env.service
+# Replace every CHANGE_ME value and set PACS_WEB_ORIGINS/TLS paths.
+docker compose --env-file .env.service -f docker-compose.service.yml up -d --build
+docker compose --env-file .env.service -f docker-compose.service.yml logs -f pacsd
+```
+
+For DCMTK acceptance, explicitly enable the simulator:
+
+```bash
+docker compose --env-file .env.service -f docker-compose.service.yml --profile simulator up -d --build
+```
+
+Service-only defaults are HTTPS `:8443`, DIMSE `:11112`, and AE Title `AETHERIS_SERVICE` (override with `PACS_AE_TITLE`). PostgreSQL has no host port mapping and is reachable only from the internal Compose network. See the [Viewer/Service deployment runbook](doc/deployment/viewer-service-separation.md) and the [Nginx reverse-proxy example](deploy/nginx/aetheris-web.conf.example).
 
 ### Development
 
@@ -250,22 +275,54 @@ Start the desktop application in another terminal:
 ```bash
 cd apps/viewer
 npm ci
-npm run tauri dev
+npm run tauri:dev:remote
 ```
 
-Build distributable applications:
+Start the browser Viewer (the same UI and hotkey registry):
 
 ```bash
 cd apps/viewer
 npm ci
-npm run tauri build
+npm run dev -- --host 0.0.0.0
 ```
 
-The Windows all-in-one installer is built with the manually triggered [Build Windows Installer](.github/workflows/build-windows.yml) workflow or `packaging/windows/build.ps1` on a prepared Windows host.
+The browser login requires the actual HTTPS PACS Service address, or a build-time `AETHERIS_SERVICE_URL`; it no longer treats a Vite/static page origin as the Service. The server uses Bearer-JWT authentication and restricts browser origins with `PACS_WEB_ORIGINS`; production deployments should serve the static Viewer and PACS API behind a trusted HTTPS reverse proxy. The browser build supports the worklist, remote 2D viewing, basic orthogonal MPR/MIP/MinIP and WebGL2 volume rendering, annotations, ROI statistics, reports, QC, administration, hotkey sync, and PNG screenshots. Uncompressed DICOM files can be opened for temporary local review. Oblique MPR editing, local AI plugins, and native file-save dialogs remain desktop-only capabilities of the Tauri build.
+
+Build and deploy the separated products:
+
+```bash
+# Linux Docker Service (no Viewer frontend)
+cp .env.service.example .env.service
+docker compose --env-file .env.service -f docker-compose.service.yml up -d --build
+
+# Tauri Remote Viewer (no pacsd/PostgreSQL/local-stack)
+cd apps/viewer
+AETHERIS_SERVICE_URL=https://pacs.example.com:8443 npm run tauri:build:remote
+```
+
+See [`doc/deployment/viewer-service-separation.md`](doc/deployment/viewer-service-separation.md) for network, TLS, reverse-proxy, backup/restore, and acceptance guidance.
+
+Build the separate Web Viewer static bundle:
+
+```bash
+cd apps/viewer
+npm ci
+AETHERIS_SERVICE_URL=https://pacs.example.com:8443 npm run build:remote
+```
+
+Build the Local Edition only when a bundled single-machine stack is required:
+
+```bash
+cd apps/viewer
+npm ci
+npm run tauri:build:local
+```
+
+The Windows all-in-one installer is built with the manually triggered [Build Windows Installer](.github/workflows/build-windows.yml) workflow or `packaging/windows/build.ps1` on a prepared Windows host. The Service-free Windows Remote Viewer is built with the manually triggered [Build Windows Remote Viewer](.github/workflows/build-windows-remote.yml) workflow; it optionally accepts a preconfigured AETHERIS Service HTTPS URL and outputs only `AETHERIS-Viewer-Remote-<version>-x64.exe` as an Actions artifact.
 
 ## Engineering validation
 
-The repository CI runs formatting, linting, unit/integration tests, PostgreSQL-backed database tests, Viewer tests/build, and DCMTK interoperability traffic. Run `tools/dcmtk-v1-acceptance.sh` with an isolated `PACS_TEST_DATABASE_URL` to retain per-test logs and exit codes. Browser visual acceptance scripts fail on any page error. Package integrity still requires the platform release pipelines.
+The repository CI runs formatting, linting, unit/integration tests, PostgreSQL-backed database tests, Viewer tests/build, and DCMTK interoperability traffic. Run `tools/dcmtk-v1-acceptance.sh` with an isolated `PACS_TEST_DATABASE_URL` to retain per-test logs and exit codes. Browser visual acceptance scripts fail on any page error. The Remote frontend and artifact checks can be run with `npm run build:remote` and `npm run check:remote-artifact`; Windows package integrity still requires the platform release workflow, and the macOS package requires a macOS build host.
 
 ```bash
 cargo fmt --all -- --check
@@ -275,7 +332,9 @@ cargo test --workspace
 cd apps/viewer
 npm ci
 npm run build
+npm run build:remote
 npm test
+npm run check:remote-artifact
 ```
 
 ## Documentation
@@ -284,6 +343,7 @@ npm test
 - [v1.0.0 release notes](doc/releases/v1.0.0.md)
 - [v1.0.0 stability gate](doc/releases/v1.0-stability-release-readiness.md)
 - [Backup and recovery runbook](doc/operations/v1.0-backup-recovery.md)
+- [Remote Viewer and Service deployment](doc/deployment/viewer-service-separation.md)
 - [Clinical and administrative API reference](doc/api-reference.md)
 - [System introduction and engineering design](doc/remote-pacs-system-introduction.md)
 - [Implemented function summary](doc/system-function-summary.md)

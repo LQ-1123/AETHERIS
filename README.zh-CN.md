@@ -37,7 +37,7 @@
 
 ## 产品一览
 
-**AETHERIS** 是一套以 Rust PACS 核心和 Tauri 原生桌面应用为基础的自托管医学影像平台。它把 DICOM 接入、持久存储、患者检查队列、诊断可视化、检查申请单、报告书写、独立审核、机构管理和本地 AI 集成在同一套机构级系统中。
+**AETHERIS** 是一套以 Rust PACS 核心以及 Tauri/Web 共用 Viewer 为基础的自托管医学影像平台。它把 DICOM 接入、持久存储、患者检查队列、诊断可视化、检查申请单、报告书写、独立审核、机构管理和本地 AI 集成在同一套机构级系统中。
 
 | 产品界面               | 已交付工作流                                                                                                     |
 | ---------------------- | ---------------------------------------------------------------------------------------------------------------- |
@@ -48,6 +48,8 @@
 
 Viewer 专注影像显示与交互；工作流状态和权限由服务端统一管理，并在机构范围内隔离和审计。
 
+系统分为三个交付物：**AETHERIS Service** 是 PostgreSQL、DICOM 影像、账号、权限、报告、标注和审计数据的唯一持有者；**AETHERIS Viewer Remote** 是适用于 Windows 和 macOS 的 Tauri 桌面客户端，通过 HTTPS 连接 Service，不包含 `pacsd`、PostgreSQL、`local-stack` 或数据库凭据；**AETHERIS Web Viewer** 是独立部署的浏览器静态版，通过同一套 Service API 工作。项目同时保留 **Local Edition**，用于单机演示、离线阅片和开发；本地账号及影像不会自动迁移到中心 Service。
+
 ## 最新版本 v1.0.0
 
 v1.0.0 是受控单机构稳定版：在 v0.6 临床/报告基线之上补齐生产配置校验、健康检查、可重复 DCMTK 全链路互操作验收、`0045` 迁移升级覆盖、Viewer 快捷键设置与 PNG 截图，以及备份/恢复/回退操作手册。发布门禁使用合成数据和 DCMTK 模拟器；不宣称真实医院设备、法规/临床验收，也不替代核心 PACS。
@@ -55,7 +57,11 @@ v1.0.0 是受控单机构稳定版：在 v0.6 临床/报告基线之上补齐生
 | 交付物                                    | 状态                                               |
 | ----------------------------------------- | -------------------------------------------------- |
 | 源码、迁移、API、权限、工程检查和 DCMTK 模拟验收 | 已完成，见[v1.0.0 发布说明](doc/releases/v1.0.0.md) |
-| macOS/Windows 安装包、签名、公证和 SHA-256      | 必须在目标平台生成并完成安装验证                 |
+| Linux Docker Service-only 栈 | 已提供配置与部署手册；镜像构建、现场 TLS 和备份验证仍需在部署环境完成 |
+| macOS Apple Silicon Remote Viewer DMG | `1.0.0` DMG 已在本机生成，并通过 `hdiutil`/SHA-256 校验（`78e458da7b1e592c9e92a2478689a73fc035da1080c289dc0fcd2aa2262c021d`）；尚未签名、公证或上传 Release |
+| Windows x64 Remote Viewer | 已配置手动触发的 [GitHub Actions 工作流](.github/workflows/build-windows-remote.yml)，尚未在 GitHub Actions 实际运行 |
+| Windows Local Edition 一体化安装器 | 保留旧的手动/工作流构建，但它不是 Remote 产品 |
+| 目标平台签名、公证、干净机器安装/升级及真实设备/临床验收 | 必须由发布或部署环境在正式分发前完成 |
 
 Phase 1 仍应与医院核心 PACS 并行运行，不能替代核心 PACS 或作为唯一正式诊断依据。
 
@@ -206,16 +212,18 @@ Rust 服务统一承载 DIMSE、DICOMweb、认证和临床 API。PostgreSQL 保�
 
 ### 桌面安装包
 
-从 [GitHub Releases](https://github.com/LQ-1123/AETHERIS/releases) 下载当前 DMG 或 EXE。桌面安装包通过 AETHERIS 应用初始化并启动本地 PACS 运行栈：
+正式桌面产品是 **Remote Viewer**：它连接已经部署的 AETHERIS Service，不初始化本地数据库、不启动 `pacsd`，也不监听本地 Service 端口。只有已经上传的资产才可从 [GitHub Releases](https://github.com/LQ-1123/AETHERIS/releases) 下载；本地生成文件或 Actions Artifact 不会自动成为 Release 资产。
 
-| 平台                | 应用数据                                                                                        |
-| ------------------- | ----------------------------------------------------------------------------------------------- |
-| macOS Apple Silicon | 应用程序包和随应用分发的本地服务运行栈                                                          |
-| Windows 10/11 x64   | 程序位于`C:\Program Files\AETHERIS`；数据库、影像、配置和日志位于 `C:\ProgramData\AETHERIS` |
+| 版本 | macOS | Windows |
+| --- | --- | --- |
+| Remote Viewer | 使用 `npm run tauri:build:remote` 构建 Apple Silicon DMG；当前本地 `1.0.0` DMG 未签名/公证，也未发布 | 通过手动触发的 [Build Windows Remote Viewer](.github/workflows/build-windows-remote.yml) 工作流构建 x64 安装器，并作为 Actions Artifact 上传 |
+| Local Edition | 使用 `npm run tauri:build:local`，为演示/离线开发打包本地栈 | 使用手动触发的 [Build Windows Installer](.github/workflows/build-windows.yml) 或 `packaging/windows/build.ps1`，包含 `pacsd`、PostgreSQL 和启动器 |
+
+Remote Viewer 安装包只包含桌面客户端及 Viewer 资源。Local Edition 数据保存在本机，不会自动合并到中心 Service 数据库。
 
 ### Docker 服务栈
 
-Docker Compose 会启动 PostgreSQL、`pacsd`、持久 DICOM 存储和 DCMTK 模拟器：
+根目录 Compose 文件用于本地开发和 DCMTK 验收，默认包含模拟器并只绑定回环地址：
 
 ```bash
 cp .env.example .env
@@ -225,12 +233,29 @@ docker compose up -d --build
 docker compose logs -f pacsd
 ```
 
-服务端点：
+本地验收端点：
 
 - PACS API 与 DICOMweb：`https://127.0.0.1:8443`
 - DIMSE SCP：`127.0.0.1:11112`，AE Title 为 `REMOTE_PACS`
 - API 检测页面：`https://127.0.0.1:8443/api-checker`
 - DCMTK 模拟器：`http://127.0.0.1:8787`
+
+正式 Linux 后端使用 Service-only Compose；它不包含 Viewer 前端，只有显式启用 `simulator` profile 时才会启动模拟器：
+
+```bash
+cp .env.service.example .env.service
+# 替换所有 CHANGE_ME，并设置 PACS_WEB_ORIGINS/TLS 路径。
+docker compose --env-file .env.service -f docker-compose.service.yml up -d --build
+docker compose --env-file .env.service -f docker-compose.service.yml logs -f pacsd
+```
+
+进行 DCMTK 验收时显式启用模拟器：
+
+```bash
+docker compose --env-file .env.service -f docker-compose.service.yml --profile simulator up -d --build
+```
+
+Service-only 默认使用 HTTPS `:8443`、DIMSE `:11112`，AE Title 为 `AETHERIS_SERVICE`（可通过 `PACS_AE_TITLE` 覆盖）。PostgreSQL 不映射宿主机端口，只能从 Compose 内部网络访问。详见 [Viewer/Service 部署手册](doc/deployment/viewer-service-separation.md) 和 [Nginx 反向代理示例](deploy/nginx/aetheris-web.conf.example)。
 
 ### 开发运行
 
@@ -249,22 +274,58 @@ cargo run -p pacsd
 ```bash
 cd apps/viewer
 npm ci
-npm run tauri dev
+npm run tauri:dev:remote
 ```
 
-构建桌面分发包：
+启动浏览器版 Viewer（与 Tauri 共用同一套界面和快捷键）：
 
 ```bash
 cd apps/viewer
 npm ci
-npm run tauri build
+npm run dev -- --host 0.0.0.0
+```
+
+浏览器登录页必须填写实际 PACS Service HTTPS 地址，或由 `AETHERIS_SERVICE_URL` 在构建时预置；不会再把 Vite/静态页面地址误当成 Service。服务端使用 Bearer JWT，并通过 `PACS_WEB_ORIGINS` 限制跨域来源；生产环境建议通过反向代理将 Viewer 静态文件与 PACS API 放在可信 HTTPS 域名下。浏览器支持工作队列、远程序列 2D 阅片、基础三正交 MPR/MIP/MinIP、WebGL2 体渲染、标注、ROI 统计、报告、质控、管理、快捷键同步和 PNG 截图；本地打开支持未压缩 DICOM 临时阅片。斜切 MPR 编辑、AI 本地插件、原生文件保存对话框等依赖桌面能力的功能仍使用 Tauri 版。
+
+正式分发的 Remote Viewer 与 Service 独立构建：
+
+```bash
+# Linux Docker Service（不包含前端）
+cp .env.service.example .env.service
+docker compose --env-file .env.service -f docker-compose.service.yml up -d --build
+
+# Tauri Remote Viewer（不包含 pacsd/PostgreSQL/local-stack）
+cd apps/viewer
+AETHERIS_SERVICE_URL=https://pacs.example.com:8443 npm run tauri:build:remote
+```
+
+完整的网络、TLS、Web 反向代理、备份恢复与验收说明见 [`doc/deployment/viewer-service-separation.md`](doc/deployment/viewer-service-separation.md)。
+
+构建独立部署的 Web Viewer 静态包：
+
+```bash
+cd apps/viewer
+npm ci
+AETHERIS_SERVICE_URL=https://pacs.example.com:8443 npm run build:remote
+```
+
+将 `dist/` 部署到独立 Web 服务器；推荐使用同域反向代理，配置示例见 `deploy/nginx/aetheris-web.conf.example`。
+
+仅在需要内置本地完整栈时构建 Local Edition：
+
+```bash
+cd apps/viewer
+npm ci
+npm run tauri:build:local
 ```
 
 Windows 一体化安装器可通过手动触发的 [Build Windows Installer](.github/workflows/build-windows.yml) 工作流构建，也可在准备好的 Windows 主机上运行 `packaging/windows/build.ps1`。
 
+Windows Remote Viewer（不包含本地 Service）通过手动触发的 [Build Windows Remote Viewer](.github/workflows/build-windows-remote.yml) 工作流构建；工作流可选填预置的 `AETHERIS Service` HTTPS 地址，产出 `AETHERIS-Viewer-Remote-<版本>-x64.exe` Actions Artifact。
+
 ## 工程验证
 
-仓库 CI 执行格式检查、Lint、单元与集成测试、PostgreSQL 数据库测试、Viewer 测试/构建和 DCMTK 互操作流量。执行 `tools/dcmtk-v1-acceptance.sh` 可在隔离测试库中保存每项测试的日志和退出码；视觉验收脚本遇到页面错误会失败。安装包完整性仍需对应平台流水线验证。
+仓库 CI 执行格式检查、Lint、单元与集成测试、PostgreSQL 数据库测试、Viewer 测试/构建和 DCMTK 互操作流量。执行 `tools/dcmtk-v1-acceptance.sh` 可在隔离测试库中保存每项测试的日志和退出码；视觉验收脚本遇到页面错误会失败。Remote 前端和资源检查可分别运行 `npm run build:remote` 与 `npm run check:remote-artifact`；Windows 安装包完整性仍需平台工作流验证，macOS 安装包需在 macOS 构建机验证。
 
 ```bash
 cargo fmt --all -- --check
@@ -274,7 +335,9 @@ cargo test --workspace
 cd apps/viewer
 npm ci
 npm run build
+npm run build:remote
 npm test
+npm run check:remote-artifact
 ```
 
 ## 文档
@@ -283,6 +346,7 @@ npm test
 - [v1.0.0 发布说明](doc/releases/v1.0.0.md)
 - [v1.0 稳定版门禁](doc/releases/v1.0-stability-release-readiness.md)
 - [v1.0 备份、恢复与回退](doc/operations/v1.0-backup-recovery.md)
+- [Remote Viewer 与 Service 部署](doc/deployment/viewer-service-separation.md)
 - [临床与管理 API 参考](doc/api-reference.md)
 - [系统介绍与工程设计](doc/remote-pacs-system-introduction.md)
 - [已实现功能总结](doc/system-function-summary.md)

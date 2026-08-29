@@ -16,6 +16,13 @@ edition = "2024"
 rust-version = "1.97"
 publish = false
 
+[features]
+# The default build keeps the existing standalone/local-stack development
+# behavior.  Remote releases opt into this feature so the Tauri binary does
+# not compile, register, or manage an embedded PACS service.
+default = []
+remote-only = []
+
 [lints.rust]
 unsafe_code = "forbid"
 
@@ -40,7 +47,7 @@ chrono = "0.4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "fs"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
 tempfile = "3"
 rayon = "1.10"
 uuid = "1"

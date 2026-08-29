@@ -22,7 +22,7 @@ try {
     Push-Location (Join-Path $root 'apps\viewer')
     try {
         npm ci
-        npm run tauri build -- --no-bundle
+        npm run tauri build -- --config src-tauri/tauri.local.conf.json --no-bundle
         if ($LASTEXITCODE -ne 0) { throw 'Viewer 编译失败' }
     } finally { Pop-Location }
 

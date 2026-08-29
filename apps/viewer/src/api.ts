@@ -18,6 +18,7 @@ import type {
   PasswordResetRequest,
   QueueStudyRow,
   MprMetadata,
+  MprPlaneMetadata,
   MprPlane,
   MprProjectionMode,
   ReportTemplate,
@@ -72,7 +73,776 @@ export interface HotkeyPreferences { platform: 'windows' | 'macos'; schema_versi
 
 let invokeCache: InvokeFn | null = null;
 
+// Browser runtime session and remote-series registry. The desktop build uses
+// Tauri IPC; the web build uses the same authenticated HTTP API as a normal
+// browser client.
+const WEB_SESSION_KEY = 'aetheris.web.session';
+let webBaseUrl = '';
+let webAccessToken = '';
+let webRefreshToken = '';
+let webSeriesHandle = 0;
+let browserSessionBridgeInstalled = false;
+const browserSessionWaiters: Array<() => void> = [];
+interface BrowserFrame {
+  sopUid: string;
+  frameNumber: number;
+  data?: ArrayBuffer;
+  /** DICOM pixel interpretation needed by browser-side ROI statistics. */
+  signed: boolean;
+  slope: number;
+  intercept: number;
+  unit: string | null;
+  rowSpacing: number | null;
+  colSpacing: number | null;
+  position?: [number, number, number] | null;
+  orientation?: [number, number, number, number, number, number] | null;
+}
+interface BrowserSeries { studyUid: string; seriesUid: string; frames: BrowserFrame[]; metadata?: SeriesMetadata; }
+interface BrowserMpr { metadata: MprMetadata; volume: Float64Array; }
+const browserSeries = new Map<number, BrowserSeries>();
+const browserMpr = new Map<number, BrowserMpr>();
+const browserFiles = new Map<string, File>();
+
+function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && typeof (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ === 'object';
+}
+
+function browserSessionLoad(): void {
+  if (webAccessToken) return;
+  try {
+    const value = JSON.parse(sessionStorage.getItem(WEB_SESSION_KEY) ?? '{}') as { baseUrl?: string; accessToken?: string; refreshToken?: string };
+    webBaseUrl = value.baseUrl ?? ''; webAccessToken = value.accessToken ?? ''; webRefreshToken = value.refreshToken ?? '';
+  } catch { webBaseUrl = ''; webAccessToken = ''; webRefreshToken = ''; }
+}
+function browserSessionSave(): void {
+  sessionStorage.setItem(WEB_SESSION_KEY, JSON.stringify({ baseUrl: webBaseUrl, accessToken: webAccessToken, refreshToken: webRefreshToken }));
+}
+function ensureBrowserSessionBridge(): void {
+  if (browserSessionBridgeInstalled || isTauriRuntime() || typeof window === 'undefined') return;
+  browserSessionBridgeInstalled = true;
+  window.addEventListener('message', (event: MessageEvent<unknown>) => {
+    if (event.origin !== window.location.origin || !event.data || typeof event.data !== 'object') return;
+    const value = event.data as { type?: string; baseUrl?: unknown; accessToken?: unknown; refreshToken?: unknown };
+    if (value.type === 'aetheris-session-request') {
+      if (event.source && 'postMessage' in event.source) {
+        browserSessionLoad();
+        (event.source as Window).postMessage({ type: 'aetheris-session', baseUrl: webBaseUrl, accessToken: webAccessToken, refreshToken: webRefreshToken }, window.location.origin);
+      }
+      return;
+    }
+    if (value.type === 'aetheris-report-context-request') {
+      let context: unknown = null;
+      try { context = JSON.parse(sessionStorage.getItem('aetheris.web.report-context') ?? 'null'); } catch { /* malformed context is ignored */ }
+      if (event.source && 'postMessage' in event.source) (event.source as Window).postMessage({ type: 'aetheris-report-context', context }, window.location.origin);
+      return;
+    }
+    if (value.type !== 'aetheris-session' || typeof value.accessToken !== 'string') return;
+    webBaseUrl = typeof value.baseUrl === 'string' ? value.baseUrl : webBaseUrl;
+    webAccessToken = value.accessToken;
+    webRefreshToken = typeof value.refreshToken === 'string' ? value.refreshToken : '';
+    browserSessionSave();
+    while (browserSessionWaiters.length) browserSessionWaiters.shift()?.();
+  });
+  if (window.opener) {
+    try { window.opener.postMessage({ type: 'aetheris-session-request' }, window.location.origin); } catch { /* closed opener */ }
+  }
+}
+async function waitForBrowserSession(): Promise<void> {
+  ensureBrowserSessionBridge();
+  if (webAccessToken || !window.opener) return;
+  await new Promise<void>((resolve) => {
+    browserSessionWaiters.push(resolve);
+    window.setTimeout(() => {
+      const index = browserSessionWaiters.indexOf(resolve);
+      if (index >= 0) browserSessionWaiters.splice(index, 1);
+      resolve();
+    }, 1000);
+  });
+}
+function sendBrowserSession(child: Window): void {
+  browserSessionLoad();
+  ensureBrowserSessionBridge();
+  const payload = { type: 'aetheris-session', baseUrl: webBaseUrl, accessToken: webAccessToken, refreshToken: webRefreshToken };
+  // The child may still be loading its module graph. Repeat a few times so a
+  // popup blocker-free browser receives the bridge without putting JWTs in a URL.
+  for (const delay of [0, 100, 500, 1500]) {
+    window.setTimeout(() => { try { child.postMessage(payload, window.location.origin); } catch { /* closed popup */ } }, delay);
+  }
+}
+function browserEndpoint(path: string, base = webBaseUrl): string {
+  const root = (base || window.location.origin).replace(/\/+$/, '');
+  return `${root}/${path.replace(/^\/+/, '')}`;
+}
+function queryString(values: Record<string, unknown>): string {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(values)) if (value !== undefined && value !== null && value !== '') params.set(key, String(value));
+  const encoded = params.toString(); return encoded ? `?${encoded}` : '';
+}
+async function browserRequest<T>(method: string, path: string, body?: unknown, retry = true): Promise<T> {
+  await waitForBrowserSession();
+  browserSessionLoad();
+  const headers = new Headers({ Accept: 'application/json' });
+  if (webAccessToken) headers.set('Authorization', `Bearer ${webAccessToken}`);
+  if (body !== undefined) headers.set('Content-Type', 'application/json');
+  const response = await fetch(browserEndpoint(path), { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  if (response.status === 401 && retry && webRefreshToken) {
+    const refreshed = await browserRequest<{ access_token: string; refresh_token: string }>('POST', 'api/v1/auth/refresh', { refresh_token: webRefreshToken }, false);
+    webAccessToken = refreshed.access_token; webRefreshToken = refreshed.refresh_token; browserSessionSave();
+    return browserRequest<T>(method, path, body, false);
+  }
+  if (!response.ok) {
+    const text = await response.text().catch(() => ''); let message = text || response.statusText || '请求失败';
+    try { message = (JSON.parse(text) as { error?: string }).error || message; } catch { /* plain text */ }
+    throw new Error(message);
+  }
+  if (response.status === 204) return undefined as T;
+  return response.json() as Promise<T>;
+}
+
+/** Fetch a binary response with the same bearer/refresh semantics as JSON API calls. */
+async function browserBinaryRequest(
+  method: string,
+  path: string,
+  signal?: AbortSignal,
+  retry = true,
+): Promise<Response> {
+  await waitForBrowserSession();
+  browserSessionLoad();
+  const headers = new Headers({ Accept: 'application/octet-stream, application/zip, */*' });
+  if (webAccessToken) headers.set('Authorization', `Bearer ${webAccessToken}`);
+  const response = await fetch(browserEndpoint(path), { method, headers, signal });
+  if (response.status === 401 && retry && webRefreshToken) {
+    const refreshed = await browserRequest<{ access_token: string; refresh_token: string }>(
+      'POST',
+      'api/v1/auth/refresh',
+      { refresh_token: webRefreshToken },
+      false,
+    );
+    webAccessToken = refreshed.access_token;
+    webRefreshToken = refreshed.refresh_token;
+    browserSessionSave();
+    return browserBinaryRequest(method, path, signal, false);
+  }
+  return response;
+}
+async function browserPublicJson<T>(serverUrl: string, path: string, body: unknown): Promise<T> {
+  const base = serverUrl.trim().replace(/\/+$/, '');
+  const response = await fetch(`${base}/${path.replace(/^\/+/, '')}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(body) });
+  const text = await response.text().catch(() => '');
+  if (!response.ok) { let message = text || response.statusText || '请求失败'; try { message = (JSON.parse(text) as { error?: string }).error || message; } catch { /* plain text */ } throw new Error(message); }
+  if (!text.trim()) return undefined as T;
+  return JSON.parse(text) as T;
+}
+async function browserLogin(serverUrl: string, username: string, password: string): Promise<RemoteUser> {
+  const base = serverUrl.trim().replace(/\/+$/, '');
+  const value = await browserPublicJson<{ access_token: string; refresh_token: string; user: RemoteUser }>(base, 'auth/login', { username, password });
+  webBaseUrl = base; webAccessToken = value.access_token; webRefreshToken = value.refresh_token; browserSessionSave(); return value.user;
+}
+async function browserRequestPasswordReset(serverUrl: string, username: string, newPassword: string): Promise<void> {
+  await browserPublicJson<void>(serverUrl, 'auth/password-reset-requests', { username, new_password: newPassword });
+}
+function dicomValue(dataset: Record<string, unknown>, tag: string): unknown { return (dataset[tag] as { Value?: unknown[] } | undefined)?.Value?.[0]; }
+function dicomString(dataset: Record<string, unknown>, tag: string): string | null { const value = dicomValue(dataset, tag); return value == null ? null : String(value); }
+function dicomNumber(dataset: Record<string, unknown>, tag: string, fallback: number): number { const value = Number(dicomValue(dataset, tag)); return Number.isFinite(value) ? value : fallback; }
+function dicomNumbers(dataset: Record<string, unknown>, tag: string): number[] | null { const values = (dataset[tag] as { Value?: unknown[] } | undefined)?.Value?.map(Number).filter(Number.isFinite); return values?.length ? values : null; }
+function findBytes(haystack: Uint8Array, needle: Uint8Array, from = 0): number { outer: for (let i = from; i <= haystack.length - needle.length; i += 1) { for (let j = 0; j < needle.length; j += 1) if (haystack[i + j] !== needle[j]) continue outer; return i; } return -1; }
+
+async function browserOpenRemoteSeries(studyUid: string, seriesUid: string): Promise<SeriesMetadata> {
+  const query = (await browserRequest<Record<string, unknown>[] | undefined>('GET', `dicomweb/studies/${encodeURIComponent(studyUid)}/series/${encodeURIComponent(seriesUid)}/instances?includefield=all`)) ?? [];
+  if (!query.length) throw new Error('该序列没有可用实例');
+  const sourceFrames: Array<{ sopUid: string; frameNumber: number; dataset: Record<string, unknown> }> = [];
+  for (const dataset of query) {
+    const sopUid = dicomString(dataset, '00080018'); if (!sopUid) continue;
+    const count = Math.max(1, dicomNumber(dataset, '00280008', 1));
+    for (let frameNumber = 1; frameNumber <= count; frameNumber += 1) sourceFrames.push({ sopUid, frameNumber, dataset });
+  }
+  if (!sourceFrames.length) throw new Error('服务端实例缺少 SOPInstanceUID');
+  const first = sourceFrames[0].dataset;
+  const rows = Math.max(1, dicomNumber(first, '00280010', 1));
+  const cols = Math.max(1, dicomNumber(first, '00280011', 1));
+  const bits = dicomNumber(first, '00280100', 8) === 16 ? 16 : 8;
+  const samples = dicomNumber(first, '00280002', 1);
+  const photometric = dicomString(first, '00280004') ?? 'MONOCHROME2';
+  const pixelFormat: 'gray8' | 'gray16' | 'rgb8' = samples > 1 ? 'rgb8' : bits === 16 ? 'gray16' : 'gray8';
+  const handle = ++webSeriesHandle;
+  browserSeries.set(handle, {
+    studyUid,
+    seriesUid,
+    frames: sourceFrames.map(({ sopUid, frameNumber, dataset }) => ({
+      sopUid,
+      frameNumber,
+      signed: dicomNumber(dataset, '00280103', 0) === 1,
+      slope: dicomNumber(dataset, '00281053', 1),
+      intercept: dicomNumber(dataset, '00281052', 0),
+      unit: dicomString(dataset, '00541001'),
+      rowSpacing: dicomNumbers(dataset, '00280030')?.[0] ?? null,
+      colSpacing: dicomNumbers(dataset, '00280030')?.[1] ?? null,
+      position: (() => { const value = dicomNumbers(dataset, '00200032'); return value && value.length >= 3 ? [value[0], value[1], value[2]] as [number, number, number] : null; })(),
+      orientation: (() => { const value = dicomNumbers(dataset, '00200037'); return value && value.length >= 6 ? [value[0], value[1], value[2], value[3], value[4], value[5]] as [number, number, number, number, number, number] : null; })(),
+    })),
+  });
+  const frames = sourceFrames.map(({ sopUid, frameNumber, dataset }, logicalIndex) => {
+    const position = dicomNumbers(dataset, '00200032'); const orientation = dicomNumbers(dataset, '00200037'); const spacing = dicomNumbers(dataset, '00280030');
+    return {
+      logical_index: logicalIndex, frame_key: `${sopUid}:${frameNumber}`, sop_instance_uid: sopUid, source_frame: frameNumber,
+      instance_number: Number.isFinite(Number(dicomValue(dataset, '00200013'))) ? Number(dicomValue(dataset, '00200013')) : null,
+      rows, cols, bits_allocated: bits as 8 | 16, pixel_format: pixelFormat, photometric_interpretation: photometric, cine_rate_fps: null,
+      quantitative: { unit: null, suvbw_factor: null, suvbw_status: null }, laterality: dicomString(dataset, '00200060'), view_position: dicomString(dataset, '00185101'), patient_orientation: [],
+      position: position && position.length >= 3 ? [position[0], position[1], position[2]] as [number, number, number] : null,
+      orientation: orientation && orientation.length >= 6 ? [orientation[0], orientation[1], orientation[2], orientation[3], orientation[4], orientation[5]] as [number, number, number, number, number, number] : null,
+      window_presets: [], spacing: { confidence: (spacing ? 'detector' : 'none') as 'detector' | 'none', source: spacing ? 'PixelSpacing' : null, description: spacing ? 'DICOM PixelSpacing' : '未提供', row_mm: spacing?.[0] ?? null, col_mm: spacing?.[1] ?? null, column_over_row: spacing ? spacing[1] / Math.max(spacing[0], 0.0001) : 1 },
+    };
+  });
+  const patient = {
+    patient_name: dicomString(first, '00100010'), patient_id: dicomString(first, '00100020'), patient_sex: dicomString(first, '00100040'), patient_birth_date: dicomString(first, '00100030'), study_date: dicomString(first, '00080020'), accession_number: dicomString(first, '00080050'), modality: dicomString(first, '00080060'), study_description: dicomString(first, '00081030'), series_description: dicomString(first, '0008103E'),
+  };
+  const metadata: SeriesMetadata = { handle, patient, study_uid: studyUid, series_uid: seriesUid, active_stack: 0, image_stacks: [{ index: 0, label: patient.modality || 'Series', frame_count: frames.length, rows, cols }], frames, warnings: [] };
+  const entry = browserSeries.get(handle); if (entry) entry.metadata = metadata;
+  return metadata;
+}
+
+async function browserChooseDicomFiles(): Promise<string[] | null> {
+  const input = document.createElement('input'); input.type = 'file'; input.multiple = true; input.accept = '.dcm,.dicom,application/dicom';
+  const files = await new Promise<File[]>((resolve) => { input.addEventListener('change', () => resolve(Array.from(input.files ?? [])), { once: true }); input.click(); });
+  if (!files.length) return null;
+  const ids = files.map((file, index) => { const id = `browser-file-${Date.now()}-${index}`; browserFiles.set(id, file); return id; });
+  return ids;
+}
+
+interface ParsedBrowserDicom { dataset: Record<string, unknown>; pixels: ArrayBuffer; transferSyntax: string; }
+
+async function parseBrowserDicom(file: File): Promise<ParsedBrowserDicom> {
+  const bytes = new Uint8Array(await file.arrayBuffer()); const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = bytes.length >= 132 && String.fromCharCode(...bytes.slice(128, 132)) === 'DICM' ? 132 : 0;
+  const dataset: Record<string, unknown> = {}; let transferSyntax = '1.2.840.10008.1.2.1'; let pixels = new ArrayBuffer(0);
+  const text = (start: number, length: number): string => new TextDecoder('utf-8').decode(bytes.slice(start, start + length)).replace(/\0+$/, '').trim();
+  const knownLong = new Set(['OB', 'OD', 'OF', 'OL', 'OV', 'OW', 'SQ', 'UC', 'UR', 'UT', 'UN']);
+  const readTag = (): string => view.getUint16(offset, true).toString(16).padStart(4, '0').toUpperCase() + view.getUint16(offset + 2, true).toString(16).padStart(4, '0').toUpperCase();
+  while (offset + 8 <= bytes.length) {
+    const tag = readTag(); const group = view.getUint16(offset, true); const element = view.getUint16(offset + 2, true); offset += 4;
+    let vr = ''; let length = 0;
+    if (transferSyntax !== '1.2.840.10008.1.2') { vr = String.fromCharCode(bytes[offset], bytes[offset + 1]); offset += 2; if (knownLong.has(vr)) { offset += 2; length = view.getUint32(offset, true); offset += 4; } else { length = view.getUint16(offset, true); offset += 2; } }
+    else { length = view.getUint32(offset, true); offset += 4; }
+    if (length === 0xffffffff || offset + length > bytes.length) break;
+    const valueStart = offset; const valueBytes = bytes.slice(offset, offset + length); offset += length;
+    if (tag === '00020010') { transferSyntax = text(valueStart, length); dataset[tag] = { Value: [transferSyntax] }; continue; }
+    if (tag === '7FE00010') { pixels = valueBytes.buffer.slice(valueBytes.byteOffset, valueBytes.byteOffset + valueBytes.byteLength); break; }
+    let value: unknown = text(valueStart, length);
+    if (['IS', 'DS'].includes(vr)) {
+      const numbers = text(valueStart, length).split('\\').map(Number).filter(Number.isFinite);
+      value = numbers.length > 1 ? numbers : numbers[0];
+    } else if (['US', 'SS', 'UL', 'SL', 'FL', 'FD'].includes(vr)) {
+      const numbers: number[] = []; const size = vr === 'US' || vr === 'SS' ? 2 : vr === 'FD' ? 8 : 4;
+      for (let p = 0; p + size <= length; p += size) {
+        const number = size === 2
+          ? vr === 'SS' ? view.getInt16(valueStart + p, true) : view.getUint16(valueStart + p, true)
+          : vr === 'SL' ? view.getInt32(valueStart + p, true)
+            : size === 8 ? view.getFloat64(valueStart + p, true) : view.getFloat32(valueStart + p, true);
+        numbers.push(number);
+      }
+      value = numbers.length > 1 ? numbers : numbers[0];
+    }
+    dataset[tag] = { Value: Array.isArray(value) ? value : [value] };
+    if (group === 0x0002 && element === 0x0010) transferSyntax = String(value);
+  }
+  if (!pixels.byteLength) throw new Error(`${file.name} 缺少未压缩 PixelData`);
+  if (!['1.2.840.10008.1.2', '1.2.840.10008.1.2.1', '1.2.840.10008.1.2.1.99'].includes(transferSyntax)) throw new Error(`${file.name} 使用压缩传输语法，浏览器端暂不支持`);
+  return { dataset, pixels, transferSyntax };
+}
+
+async function browserOpenLocalSeries(paths: string[]): Promise<SeriesMetadata> {
+  const parsed = await Promise.all(paths.map((path) => { const file = browserFiles.get(path); if (!file) throw new Error('本地文件已失效，请重新选择'); return parseBrowserDicom(file); }));
+  const first = parsed[0]; const dataset = first.dataset; const rows = Math.max(1, dicomNumber(dataset, '00280010', 1)); const cols = Math.max(1, dicomNumber(dataset, '00280011', 1)); const bits = dicomNumber(dataset, '00280100', 8) === 16 ? 16 : 8; const samples = dicomNumber(dataset, '00280002', 1); const pixelFormat: 'gray8' | 'gray16' | 'rgb8' = samples > 1 ? 'rgb8' : bits === 16 ? 'gray16' : 'gray8';
+  const frames = parsed.flatMap((item) => {
+    const count = Math.max(1, dicomNumber(item.dataset, '00280008', 1));
+    const bytesPerFrame = rows * cols * (pixelFormat === 'rgb8' ? 3 : bits / 8);
+    const sopUid = dicomString(item.dataset, '00080018') ?? `local-${Math.random()}`;
+    const spacing = dicomNumbers(item.dataset, '00280030');
+    return Array.from({ length: count }, (_, frameNumber) => ({
+      sopUid,
+      frameNumber: frameNumber + 1,
+      data: item.pixels.slice(frameNumber * bytesPerFrame, (frameNumber + 1) * bytesPerFrame),
+      signed: dicomNumber(item.dataset, '00280103', 0) === 1,
+      slope: dicomNumber(item.dataset, '00281053', 1),
+      intercept: dicomNumber(item.dataset, '00281052', 0),
+      unit: dicomString(item.dataset, '00541001'),
+      rowSpacing: spacing?.[0] ?? null,
+      colSpacing: spacing?.[1] ?? null,
+      position: (() => { const value = dicomNumbers(item.dataset, '00200032'); return value && value.length >= 3 ? [value[0], value[1], value[2]] as [number, number, number] : null; })(),
+      orientation: (() => { const value = dicomNumbers(item.dataset, '00200037'); return value && value.length >= 6 ? [value[0], value[1], value[2], value[3], value[4], value[5]] as [number, number, number, number, number, number] : null; })(),
+    }));
+  });
+  const handle = ++webSeriesHandle; browserSeries.set(handle, { studyUid: '', seriesUid: '', frames });
+  const patient = { patient_name: dicomString(dataset, '00100010'), patient_id: dicomString(dataset, '00100020'), patient_sex: dicomString(dataset, '00100040'), patient_birth_date: dicomString(dataset, '00100030'), study_date: dicomString(dataset, '00080020'), accession_number: dicomString(dataset, '00080050'), modality: dicomString(dataset, '00080060'), study_description: dicomString(dataset, '00081030'), series_description: dicomString(dataset, '0008103E') };
+  const position = dicomNumbers(dataset, '00200032');
+  const orientation = dicomNumbers(dataset, '00200037');
+  const windowCenter = dicomNumbers(dataset, '00281050');
+  const windowWidth = dicomNumbers(dataset, '00281051');
+  const frameMetadata = frames.map((source, index) => ({
+    logical_index: index,
+    frame_key: `${source.sopUid}:${source.frameNumber}`,
+    sop_instance_uid: source.sopUid,
+    source_frame: source.frameNumber,
+    instance_number: index + 1,
+    rows,
+    cols,
+    bits_allocated: bits as 8 | 16,
+    pixel_format: pixelFormat,
+    photometric_interpretation: dicomString(dataset, '00280004') ?? 'MONOCHROME2',
+    cine_rate_fps: null,
+    quantitative: { unit: dicomString(dataset, '00541001'), suvbw_factor: null, suvbw_status: null },
+    laterality: null,
+    view_position: null,
+    patient_orientation: [],
+    position: source.position ?? (position && position.length >= 3 ? [position[0], position[1], position[2]] as [number, number, number] : null),
+    orientation: source.orientation ?? (orientation && orientation.length >= 6 ? [orientation[0], orientation[1], orientation[2], orientation[3], orientation[4], orientation[5]] as [number, number, number, number, number, number] : null),
+    window_presets: windowCenter?.map((center, presetIndex) => ({ center, width: windowWidth?.[presetIndex] ?? windowWidth?.[0] ?? 400, function: 'LINEAR' as const })) ?? [],
+    spacing: { confidence: (source.rowSpacing != null && source.colSpacing != null ? 'detector' : 'none') as 'detector' | 'none', source: source.rowSpacing != null && source.colSpacing != null ? 'PixelSpacing' : null, description: source.rowSpacing != null && source.colSpacing != null ? 'DICOM PixelSpacing' : '未提供', row_mm: source.rowSpacing, col_mm: source.colSpacing, column_over_row: source.rowSpacing != null && source.colSpacing != null ? source.colSpacing / Math.max(source.rowSpacing, 0.0001) : 1 },
+  }));
+  const metadata: SeriesMetadata = { handle, patient, study_uid: dicomString(dataset, '0020000D'), series_uid: dicomString(dataset, '0020000E'), active_stack: 0, image_stacks: [{ index: 0, label: patient.modality || 'Local', frame_count: frameMetadata.length, rows, cols }], frames: frameMetadata, warnings: [] };
+  const entry = browserSeries.get(handle); if (entry) entry.metadata = metadata;
+  return metadata;
+}
+
+async function browserLoadFrame(handle: number, frame: number, signal?: AbortSignal): Promise<ArrayBuffer> {
+  browserSessionLoad(); const series = browserSeries.get(handle); const source = series?.frames[frame];
+  if (!series || !source) throw new Error('影像句柄或帧不存在');
+  if (source.data) return source.data.slice(0);
+  if (!series.studyUid || !series.seriesUid) throw new Error('浏览器本地序列缺少影像数据');
+  const path = `dicomweb/studies/${encodeURIComponent(series.studyUid)}/series/${encodeURIComponent(series.seriesUid)}/instances/${encodeURIComponent(source.sopUid)}/frames/${source.frameNumber}`;
+  const response = await browserBinaryRequest('GET', path, signal);
+  if (!response.ok) {
+    const detail = await response.text().catch(() => response.statusText);
+    throw new Error(detail || `加载第 ${frame + 1} 帧失败`);
+  }
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  const marker = new TextEncoder().encode('\r\n\r\n');
+  const headerEnd = findBytes(bytes, marker);
+  let result: ArrayBuffer;
+  if (headerEnd < 0) {
+    result = bytes.buffer;
+  } else {
+    const bodyStart = headerEnd + marker.length;
+    const headerText = new TextDecoder('ascii').decode(bytes.slice(0, headerEnd));
+    const lengthMatch = /content-length:\s*(\d+)/i.exec(headerText);
+    const bodyEnd = lengthMatch
+      ? Math.min(bytes.length, bodyStart + Number(lengthMatch[1]))
+      : (() => {
+        const boundary = findBytes(bytes, new TextEncoder().encode('\r\n--'), bodyStart);
+        return boundary < 0 ? bytes.length : boundary;
+      })();
+    result = bytes.slice(bodyStart, bodyEnd).buffer;
+  }
+  source.data = result.slice(0);
+  return result;
+}
+
+function browserMeasureFrameRoi(
+  handle: number,
+  stackIndex: number,
+  logicalFrame: number,
+  shape: 'point' | 'rectangle' | 'ellipse',
+  start: [number, number],
+  end: [number, number],
+): Promise<RoiStatistics> {
+  const series = browserSeries.get(handle);
+  const source = series?.frames[logicalFrame];
+  const frame = series?.metadata?.frames[logicalFrame];
+  if (!series || !source || !frame || stackIndex !== series.metadata?.active_stack) {
+    return Promise.reject(new Error('影像句柄或帧不存在'));
+  }
+  if (frame.pixel_format === 'rgb8') return Promise.reject(new Error('彩色影像暂不提供 ROI 像素统计'));
+  return browserLoadFrame(handle, logicalFrame).then((buffer) => {
+    const view = new DataView(buffer);
+    const values: number[] = [];
+    const cols = frame.cols;
+    const rows = frame.rows;
+    const left = Math.min(start[0], end[0]);
+    const right = Math.max(start[0], end[0]);
+    const top = Math.min(start[1], end[1]);
+    const bottom = Math.max(start[1], end[1]);
+    const cx = (left + right) / 2;
+    const cy = (top + bottom) / 2;
+    const rx = (right - left) / 2;
+    const ry = (bottom - top) / 2;
+    const add = (col: number, row: number): void => {
+      const index = row * cols + col;
+      const stored = frame.bits_allocated === 16
+        ? (source.signed ? view.getInt16(index * 2, true) : view.getUint16(index * 2, true))
+        : (source.signed ? view.getInt8(index) : view.getUint8(index));
+      const value = stored * source.slope + source.intercept;
+      if (Number.isFinite(value)) values.push(value);
+    };
+    if (shape === 'point') {
+      add(
+        Math.max(0, Math.min(cols - 1, Math.round(start[0]))),
+        Math.max(0, Math.min(rows - 1, Math.round(start[1]))),
+      );
+    } else {
+      const firstCol = Math.max(0, Math.floor(left));
+      const lastCol = Math.min(cols - 1, Math.ceil(right));
+      const firstRow = Math.max(0, Math.floor(top));
+      const lastRow = Math.min(rows - 1, Math.ceil(bottom));
+      for (let row = firstRow; row <= lastRow; row += 1) for (let col = firstCol; col <= lastCol; col += 1) {
+        const x = col + 0.5;
+        const y = row + 0.5;
+        const included = shape === 'rectangle'
+          ? x >= left && x <= right && y >= top && y <= bottom
+          : rx > 0 && ry > 0 && ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2 <= 1;
+        if (included) add(col, row);
+      }
+    }
+    if (!values.length) throw new Error('测量区域内没有有效像素');
+    const count = values.length;
+    const mean = values.reduce((sum, value) => sum + value, 0) / count;
+    const variance = values.reduce((sum, value) => sum + (value - mean) ** 2, 0) / count;
+    const spacing = source.rowSpacing != null && source.colSpacing != null ? source.rowSpacing * source.colSpacing : null;
+    return {
+      count,
+      mean,
+      standard_deviation: Math.sqrt(variance),
+      minimum: Math.min(...values),
+      maximum: Math.max(...values),
+      area: shape === 'point' ? null : spacing == null ? count : spacing * count,
+      area_unit: shape === 'point' ? null : spacing == null ? 'px2' : 'mm2',
+      unit: source.unit,
+    };
+  });
+}
+
+function browserMprPlane(metadata: MprMetadata, plane: MprPlane): MprPlaneMetadata {
+  return metadata.planes.find((candidate) => candidate.plane === plane)!;
+}
+
+async function browserPrepareMpr(handle: number, stackIndex: number): Promise<MprMetadata> {
+  const series = browserSeries.get(handle);
+  const base = series?.metadata;
+  if (!series || !base || stackIndex !== base.active_stack) throw new Error('影像句柄或图像组不存在');
+  const first = base.frames[0];
+  if (!first || first.pixel_format === 'rgb8' || base.frames.length < 2) throw new Error('当前序列无法构建 MPR');
+  const rows = first.rows;
+  const cols = first.cols;
+  const depth = base.frames.length;
+  const spacingX = first.spacing.col_mm ?? 1;
+  const spacingY = first.spacing.row_mm ?? 1;
+  let spacingZ = 1;
+  if (base.frames.length > 1 && base.frames[0].position && base.frames[1].position) {
+    spacingZ = Math.max(0.001, Math.hypot(
+      base.frames[1].position[0] - base.frames[0].position[0],
+      base.frames[1].position[1] - base.frames[0].position[1],
+      base.frames[1].position[2] - base.frames[0].position[2],
+    ));
+  }
+  const volume = new Float64Array(rows * cols * depth);
+  let minimum = Number.POSITIVE_INFINITY;
+  let maximum = Number.NEGATIVE_INFINITY;
+  for (let z = 0; z < depth; z += 1) {
+    const buffer = await browserLoadFrame(handle, z);
+    const view = new DataView(buffer);
+    const frame = base.frames[z];
+    for (let index = 0; index < rows * cols; index += 1) {
+      const stored = frame.bits_allocated === 16
+        ? (series.frames[z].signed ? view.getInt16(index * 2, true) : view.getUint16(index * 2, true))
+        : (series.frames[z].signed ? view.getInt8(index) : view.getUint8(index));
+      const value = stored * series.frames[z].slope + series.frames[z].intercept;
+      minimum = Math.min(minimum, value);
+      maximum = Math.max(maximum, value);
+      // Keep physical values for browser-side MPR/ROI. loadVolume() below
+      // performs the normalized uint16 packing expected by the WebGL shader.
+      volume[z * rows * cols + index] = value;
+    }
+  }
+  if (!Number.isFinite(minimum)) { minimum = 0; maximum = 0; }
+  const axis = (values: [number, number, number]): [number, number, number] => values;
+  const plane = (name: MprPlane, planeRows: number, planeCols: number, count: number, px: number, py: number, normal: [number, number, number]): MprPlaneMetadata => ({
+    plane: name,
+    rows: planeRows,
+    cols: planeCols,
+    slice_count: count,
+    pixel_spacing_mm: Math.min(px, py),
+    spacing_x_mm: px,
+    spacing_y_mm: py,
+    slice_spacing_mm: name === 'axial' ? spacingZ : name === 'coronal' ? spacingY : spacingX,
+    origin: [0, 0, 0],
+    x_axis: axis(name === 'sagittal' ? [0, 1, 0] : [1, 0, 0]),
+    y_axis: axis(name === 'axial' ? [0, 1, 0] : [0, 0, 1]),
+    normal,
+  });
+  const metadata: MprMetadata = {
+    stack_index: stackIndex,
+    dimensions: [cols, rows, depth],
+    source_spacing_mm: [spacingX, spacingY, spacingZ],
+    source_origin: [0, 0, 0],
+    source_x_axis: [1, 0, 0],
+    source_y_axis: [0, 1, 0],
+    source_normal: [0, 0, 1],
+    source_slices: base.frames.map((frame) => ({ frame_key: frame.frame_key, sop_instance_uid: frame.sop_instance_uid, frame_number: frame.source_frame })),
+    patient_bounds_min: [0, 0, 0],
+    patient_bounds_max: [cols * spacingX, rows * spacingY, depth * spacingZ],
+    // Crosshair and patient bounds are expressed in the same physical
+    // coordinate system used by the Viewer geometry helpers (millimetres),
+    // while image points remain pixel coordinates.
+    initial_crosshair: [cols * spacingX / 2, rows * spacingY / 2, depth * spacingZ / 2],
+    planes: [
+      plane('axial', rows, cols, depth, spacingX, spacingY, [0, 0, 1]),
+      plane('coronal', depth, cols, rows, spacingX, spacingZ, [0, 1, 0]),
+      plane('sagittal', depth, rows, cols, spacingY, spacingZ, [1, 0, 0]),
+      // Oblique mode is client-side and starts from the axial basis. Keeping
+      // a metadata entry lets the shared MPR session initialize uniformly.
+      plane('oblique', rows, cols, depth, spacingX, spacingY, [0, 0, 1]),
+    ],
+    volume_rendering: {
+      dimensions: [cols, rows, depth],
+      spacing_mm: [spacingX, spacingY, spacingZ],
+      value_range: [minimum, maximum],
+      byte_length: volume.length * Uint16Array.BYTES_PER_ELEMENT,
+      available: true,
+      unavailable_reason: null,
+    },
+  };
+  browserMpr.set(handle, { metadata, volume });
+  return metadata;
+}
+
+function browserRenderMprSlice(
+  handle: number,
+  plane: MprPlane,
+  sliceIndex: number,
+  windowCenter: number,
+  windowWidth: number,
+  projection: MprProjectionMode,
+  slabThicknessMm: number,
+): ArrayBuffer {
+  const mpr = browserMpr.get(handle);
+  if (!mpr) throw new Error('尚未构建 MPR 体数据');
+  const p = browserMprPlane(mpr.metadata, plane);
+  const [cols, rows, depth] = mpr.metadata.dimensions;
+  const output = new Uint8Array(p.rows * p.cols);
+  const axisCount = plane === 'axial' ? depth : plane === 'coronal' ? rows : cols;
+  const center = Math.max(0, Math.min(axisCount - 1, Math.round(sliceIndex)));
+  const slab = projection === 'slice' ? 1 : Math.max(1, Math.round(Math.max(0.5, slabThicknessMm) / Math.max(0.001, p.slice_spacing_mm)));
+  const half = Math.floor(slab / 2);
+  const values = (x: number, y: number, axis: number): number => {
+    const z = plane === 'axial' ? axis : y;
+    const row = plane === 'sagittal' ? x : plane === 'coronal' ? axis : y;
+    const col = plane === 'sagittal' ? axis : x;
+    const index = z * rows * cols + row * cols + col;
+    return mpr.volume[index];
+  };
+  const mapValue = (value: number): number => {
+    const width = Math.max(1, windowWidth);
+    return Math.max(0, Math.min(255, Math.round(((value - (windowCenter - 0.5)) / (width - 1) + 0.5) * 255)));
+  };
+  for (let y = 0; y < p.rows; y += 1) for (let x = 0; x < p.cols; x += 1) {
+    let selected = values(x, y, center);
+    if (projection !== 'slice') {
+      for (let offset = -half; offset <= half; offset += 1) {
+        const candidateAxis = Math.max(0, Math.min(axisCount - 1, center + offset));
+        const candidate = values(x, y, candidateAxis);
+        selected = projection === 'mip' ? Math.max(selected, candidate) : Math.min(selected, candidate);
+      }
+    }
+    output[y * p.cols + x] = mapValue(selected);
+  }
+  return output.buffer;
+}
+
+function browserMeasureMprRoi(
+  handle: number,
+  plane: MprPlane,
+  sliceIndex: number,
+  shape: 'point' | 'rectangle' | 'ellipse',
+  start: [number, number],
+  end: [number, number],
+): RoiStatistics {
+  const mpr = browserMpr.get(handle);
+  if (!mpr) throw new Error('尚未构建 MPR 体数据');
+  const p = browserMprPlane(mpr.metadata, plane);
+  const [cols, rows, depth] = mpr.metadata.dimensions;
+  const axisCount = plane === 'axial' ? depth : plane === 'coronal' ? rows : cols;
+  const axis = Math.max(0, Math.min(axisCount - 1, Math.round(sliceIndex)));
+  const left = Math.min(start[0], end[0]);
+  const right = Math.max(start[0], end[0]);
+  const top = Math.min(start[1], end[1]);
+  const bottom = Math.max(start[1], end[1]);
+  const cx = (left + right) / 2;
+  const cy = (top + bottom) / 2;
+  const rx = (right - left) / 2;
+  const ry = (bottom - top) / 2;
+  const values: number[] = [];
+  const read = (x: number, y: number): number => {
+    const z = plane === 'axial' ? axis : y;
+    const row = plane === 'sagittal' ? x : plane === 'coronal' ? axis : y;
+    const col = plane === 'sagittal' ? axis : x;
+    return mpr.volume[z * rows * cols + row * cols + col];
+  };
+  if (shape === 'point') {
+    values.push(read(Math.max(0, Math.min(p.cols - 1, Math.round(start[0]))), Math.max(0, Math.min(p.rows - 1, Math.round(start[1])))));
+  } else {
+    for (let y = Math.max(0, Math.floor(top)); y <= Math.min(p.rows - 1, Math.ceil(bottom)); y += 1) {
+      for (let x = Math.max(0, Math.floor(left)); x <= Math.min(p.cols - 1, Math.ceil(right)); x += 1) {
+        const px = x + 0.5;
+        const py = y + 0.5;
+        if (shape === 'rectangle' ? px >= left && px <= right && py >= top && py <= bottom : rx > 0 && ry > 0 && ((px - cx) / rx) ** 2 + ((py - cy) / ry) ** 2 <= 1) values.push(read(x, y));
+      }
+    }
+  }
+  if (!values.length) throw new Error('测量区域内没有有效像素');
+  const count = values.length;
+  const mean = values.reduce((sum, value) => sum + value, 0) / count;
+  const variance = values.reduce((sum, value) => sum + (value - mean) ** 2, 0) / count;
+  const spacing = (p.spacing_x_mm ?? p.pixel_spacing_mm) * (p.spacing_y_mm ?? p.pixel_spacing_mm);
+  return { count, mean, standard_deviation: Math.sqrt(variance), minimum: Math.min(...values), maximum: Math.max(...values), area: shape === 'point' ? null : spacing * count, area_unit: shape === 'point' ? null : 'mm2', unit: null };
+}
+
+async function webInvoke<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {
+  ensureBrowserSessionBridge();
+  const id = encodeURIComponent;
+  switch (command) {
+    case 'remote_login': return browserLogin(String(args.serverUrl ?? ''), String(args.username ?? ''), String(args.password ?? '')) as Promise<T>;
+    case 'remote_logout': { if (webRefreshToken) await browserRequest('POST', 'api/v1/auth/logout', { refresh_token: webRefreshToken }).catch(() => undefined); webAccessToken = ''; webRefreshToken = ''; webBaseUrl = ''; sessionStorage.removeItem(WEB_SESSION_KEY); return undefined as T; }
+    case 'request_password_reset': await browserRequestPasswordReset(String(args.serverUrl ?? ''), String(args.username ?? ''), String(args.newPassword ?? '')); return undefined as T;
+    case 'discover_ca_certificate': case 'local_stack_info': return null as T;
+    case 'get_hotkey_preferences': return browserRequest('GET', 'api/v1/preferences/hotkeys') as Promise<T>;
+    case 'update_hotkey_preferences': return browserRequest('PATCH', 'api/v1/preferences/hotkeys', args.request) as Promise<T>;
+    case 'list_window_presets': return browserRequest('GET', 'api/window-presets') as Promise<T>;
+    case 'create_window_preset': return browserRequest('POST', 'api/window-presets', { modality: args.modality, name: args.name, center: args.center, width: args.width, function: args.function }) as Promise<T>;
+    case 'rename_window_preset': return browserRequest('PATCH', `api/window-presets/${id(String(args.presetId))}`, { name: args.name }) as Promise<T>;
+    case 'delete_window_preset': await browserRequest('DELETE', `api/window-presets/${id(String(args.presetId))}`); return undefined as T;
+    case 'list_patients': return browserRequest('GET', `api/patients${queryString({ query: args.query, limit: args.limit, offset: args.offset })}`) as Promise<T>;
+    case 'list_queue_studies': return browserRequest('GET', `api/queue/studies${queryString({ query: args.query, modality: args.modality, body_part: args.bodyPart, report_status: args.reportStatus, institution: args.institution, date_from: args.dateFrom, date_to: args.dateTo, sort: args.sort, order: args.order, limit: args.limit, offset: args.offset })}`) as Promise<T>;
+    case 'list_patient_studies': return browserRequest('GET', `api/patients/${id(String(args.patientId))}/studies`) as Promise<T>;
+    case 'list_study_series': return browserRequest('GET', `api/studies/${id(String(args.studyUid))}/series`) as Promise<T>;
+    case 'open_remote_series': return browserOpenRemoteSeries(String(args.studyUid), String(args.seriesUid)) as Promise<T>;
+    case 'cancel_remote_download': return undefined as T;
+    case 'cancel_transfer': return undefined as T;
+    case 'list_shared_annotations': return browserRequest('GET', `api/studies/${id(String(args.studyUid))}/series/${id(String(args.seriesUid))}/annotations${queryString({ since: args.since })}`) as Promise<T>;
+    case 'create_shared_annotation': return browserRequest('POST', `api/studies/${id(String(args.studyUid))}/series/${id(String(args.seriesUid))}/annotations`, args.annotation) as Promise<T>;
+    case 'update_shared_annotation': return browserRequest('PATCH', `api/studies/${id(String(args.studyUid))}/series/${id(String(args.seriesUid))}/annotations/${id(String(args.annotationId))}`, { expected_revision: args.expectedRevision, geometry: args.geometry, deleted: args.deleted }) as Promise<T>;
+    case 'transform_schema': return browserRequest('GET', 'api/dicom/schema') as Promise<T>;
+    case 'preview_clinical_transform': return browserRequest('POST', 'api/dicom/transformations/preview', { mode: 'clinical_correction', target: { target_type: args.targetType, key: args.targetKey }, rules: args.rules, reason: args.reason }) as Promise<T>;
+    case 'confirm_transform': return browserRequest('POST', 'api/dicom/transformations', { job_id: args.jobId, confirmation_token: args.confirmationToken }) as Promise<T>;
+    case 'transform_jobs': return browserRequest('GET', 'api/dicom/transformations') as Promise<T>;
+    case 'instance_revisions_by_sop': return browserRequest('GET', `api/dicom/instances/by-sop/${id(String(args.sopUid))}/revisions`) as Promise<T>;
+    case 'preview_rollback': return browserRequest('POST', `api/dicom/instances/${id(String(args.logicalId))}/rollback`, { version_id: args.versionId, reason: args.reason }) as Promise<T>;
+    case 'list_worklist': return browserRequest('GET', `api/v1/worklist${queryString({ status: args.status })}`) as Promise<T>;
+    case 'list_exam_requests': return browserRequest('GET', `api/v1/exam-requests${queryString({ status: args.status, limit: args.limit, offset: args.offset })}`) as Promise<T>;
+    case 'create_exam_request': return browserRequest('POST', 'api/v1/exam-requests', args) as Promise<T>;
+    case 'create_exam_request_for_study': return browserRequest('POST', `api/v1/exam-requests/study/${id(String(args.studyUid))}`, args) as Promise<T>;
+    case 'update_exam_request': return browserRequest('PUT', `api/v1/exam-requests/${id(String(args.requestId))}`, args) as Promise<T>;
+    case 'bind_exam_request': return browserRequest('POST', `api/v1/exam-requests/${id(String(args.requestId))}/bind`, { study_uid: args.studyUid, revision: args.revision }) as Promise<T>;
+    case 'exam_request_for_study': return browserRequest('GET', `api/v1/exam-requests/study/${id(String(args.studyUid))}`) as Promise<T>;
+    case 'list_exam_request_study_candidates': return browserRequest('GET', `api/v1/exam-requests/study-candidates${queryString({ query: args.query, limit: args.limit })}`) as Promise<T>;
+    case 'workload_report': return browserRequest('GET', `api/v1/workload${queryString({ date_from: args.dateFrom, date_to: args.dateTo })}`) as Promise<T>;
+    case 'work_item_for_series': return browserRequest('GET', `api/v1/worklist/series/${id(String(args.seriesUid))}`) as Promise<T>;
+    case 'study_work_items': return browserRequest('GET', `api/v1/worklist/study/${id(String(args.studyUid))}`) as Promise<T>;
+    case 'claim_study': return browserRequest('POST', `api/v1/worklist/study/${id(String(args.studyUid))}/claim`) as Promise<T>;
+    case 'release_study': return browserRequest('POST', `api/v1/worklist/study/${id(String(args.studyUid))}/release`) as Promise<T>;
+    case 'claim_work_item': return browserRequest('POST', `api/v1/worklist/${id(String(args.workId))}/claim`, { revision: args.revision }) as Promise<T>;
+    case 'release_work_item': return browserRequest('POST', `api/v1/worklist/${id(String(args.workId))}/release`, { revision: args.revision }) as Promise<T>;
+    case 'list_reports': return browserRequest('GET', `api/v1/reports${queryString({ study_uid: args.studyUid })}`) as Promise<T>;
+    case 'list_report_templates': return browserRequest('GET', `api/v1/report-templates${queryString({ modality: args.modality })}`) as Promise<T>;
+    case 'create_report': return browserRequest('POST', 'api/v1/reports', { study_uid: args.studyUid, covered_series_uids: args.seriesUids, template_payload: args.templatePayload, is_positive: args.isPositive }) as Promise<T>;
+    case 'update_report_draft': return browserRequest('PUT', `api/v1/reports/${id(String(args.reportId))}/draft`, { revision: args.revision, findings: args.findings, impression: args.impression, recommendation: args.recommendation, template_payload: args.templatePayload, is_positive: args.isPositive, clear_template_payload: args.clearTemplatePayload }) as Promise<T>;
+    case 'generate_report_ai_draft': return browserRequest('POST', `api/v1/reports/${id(String(args.reportId))}/ai-draft`, { revision: args.revision, idempotency_key: args.idempotencyKey }) as Promise<T>;
+    case 'apply_report_ai_draft': return browserRequest('POST', `api/v1/reports/${id(String(args.reportId))}/ai-runs/${id(String(args.runId))}/apply`) as Promise<T>;
+    case 'sign_report': return browserRequest('POST', `api/v1/reports/${id(String(args.reportId))}/sign`, { revision: args.revision }) as Promise<T>;
+    case 'submit_report': return browserRequest('POST', `api/v1/reports/${id(String(args.reportId))}/submit`, { revision: args.revision }) as Promise<T>;
+    case 'start_report_review': return browserRequest('POST', `api/v1/reports/${id(String(args.reportId))}/review/start`, { revision: args.revision }) as Promise<T>;
+    case 'approve_report': return browserRequest('POST', `api/v1/reports/${id(String(args.reportId))}/review/approve`, { revision: args.revision, modified: args.modified, findings: args.findings, impression: args.impression, recommendation: args.recommendation, review_comment: args.reviewComment }) as Promise<T>;
+    case 'return_report': return browserRequest('POST', `api/v1/reports/${id(String(args.reportId))}/review/return`, { revision: args.revision, reason: args.reason }) as Promise<T>;
+    case 'list_report_review_events': return browserRequest('GET', `api/v1/reports/${id(String(args.reportId))}/review-events`) as Promise<T>;
+    case 'begin_report_amendment': return browserRequest('POST', `api/v1/reports/${id(String(args.reportId))}/amendments`, { reason: args.reason }) as Promise<T>;
+    case 'list_report_versions': return browserRequest('GET', `api/v1/reports/${id(String(args.reportId))}/versions`) as Promise<T>;
+    case 'list_study_qc': return browserRequest('GET', `api/v1/study-qc${queryString({ status: args.status, limit: args.limit, offset: args.offset })}`) as Promise<T>;
+    case 'update_study_qc': return browserRequest('PUT', `api/v1/studies/${id(String(args.studyUid))}/qc`, { revision: args.revision, status: args.status, error_type: args.errorType, comment: args.comment }) as Promise<T>;
+    case 'list_segmentation_projects': return browserRequest('GET', `api/studies/${id(String(args.studyUid))}/series/${id(String(args.seriesUid))}/segmentations`) as Promise<T>;
+    case 'create_segmentation_project': return browserRequest('POST', `api/studies/${id(String(args.studyUid))}/series/${id(String(args.seriesUid))}/segmentations`, args.input) as Promise<T>;
+    case 'delete_segmentation_project': await browserRequest('DELETE', `api/studies/${id(String(args.studyUid))}/series/${id(String(args.seriesUid))}/segmentations/${id(String(args.projectId))}`); return undefined as T;
+    case 'list_segmentation_segments': return browserRequest('GET', `api/studies/${id(String(args.studyUid))}/series/${id(String(args.seriesUid))}/segmentations/${id(String(args.projectId))}/segments${queryString({ tag: args.tag })}`) as Promise<T>;
+    case 'update_segmentation_segment_tags': return browserRequest('PATCH', `api/studies/${id(String(args.studyUid))}/series/${id(String(args.seriesUid))}/segmentations/${id(String(args.projectId))}/segments/${id(String(args.segmentId))}`, args.input) as Promise<T>;
+    case 'list_segmentation_masks': return browserRequest('GET', `api/studies/${id(String(args.studyUid))}/series/${id(String(args.seriesUid))}/segmentations/${id(String(args.projectId))}/masks${queryString({ sop_instance_uid: args.sopInstanceUid, frame_number: args.frameNumber })}`) as Promise<T>;
+    case 'upsert_segmentation_mask': return browserRequest('PUT', `api/studies/${id(String(args.studyUid))}/series/${id(String(args.seriesUid))}/segmentations/${id(String(args.projectId))}/segments/${id(String(args.segmentId))}/mask`, args.input) as Promise<T>;
+    case 'list_segmentation_volume': return browserRequest('GET', `api/studies/${id(String(args.studyUid))}/series/${id(String(args.seriesUid))}/segmentations/${id(String(args.projectId))}/segments/${id(String(args.segmentId))}/masks`) as Promise<T>;
+    case 'upsert_segmentation_masks': return browserRequest('PUT', `api/studies/${id(String(args.studyUid))}/series/${id(String(args.seriesUid))}/segmentations/${id(String(args.projectId))}/segments/${id(String(args.segmentId))}/masks`, args.updates) as Promise<T>;
+    case 'list_users': return browserRequest('GET', 'api/v1/users') as Promise<T>;
+    case 'list_devices': return browserRequest('GET', `api/v1/devices${queryString({ status: args.status })}`) as Promise<T>;
+    case 'register_device': return browserRequest('POST', 'api/v1/devices', { name: args.name, calling_ae_title: args.callingAeTitle, source_ip: args.sourceIp, modality_hint: args.modalityHint }) as Promise<T>;
+    case 'approve_device': return browserRequest('POST', `api/v1/devices/${id(String(args.deviceId))}/approve`, { name: args.name, modality_hint: args.modalityHint }) as Promise<T>;
+    case 'set_device_status': await browserRequest('PATCH', `api/v1/devices/${id(String(args.deviceId))}`, { status: args.status }); return undefined as T;
+    case 'list_series_sources': return browserRequest('GET', `api/v1/series-sources${queryString({ unattributed: args.unattributed, limit: args.limit, offset: args.offset })}`) as Promise<T>;
+    case 'resolve_series_source': await browserRequest('POST', `api/v1/series/${id(String(args.seriesUid))}/resolve-source`, { device_id: args.deviceId }); return undefined as T;
+    case 'get_institution_settings': return browserRequest('GET', 'api/v1/institution/settings') as Promise<T>;
+    case 'update_institution_settings': return browserRequest('PATCH', 'api/v1/institution/settings', { review_required: args.reviewRequired, llm: args.llm }) as Promise<T>;
+    case 'create_user': return browserRequest('POST', 'api/v1/users', { username: args.username, display_name: args.displayName, role: args.role, temporary_password: args.temporaryPassword }) as Promise<T>;
+    case 'update_user': return browserRequest('PATCH', `api/v1/users/${id(String(args.userId))}`, { display_name: args.displayName, role: args.role, is_active: args.isActive }) as Promise<T>;
+    case 'list_password_reset_requests': return browserRequest('GET', 'api/v1/password-reset-requests') as Promise<T>;
+    case 'review_password_reset_request': return browserRequest('POST', `api/v1/password-reset-requests/${id(String(args.requestId))}/${args.approve ? 'approve' : 'reject'}`) as Promise<T>;
+    case 'list_user_permissions': return browserRequest('GET', `api/v1/users/${id(String(args.userId))}/permissions`) as Promise<T>;
+    case 'replace_user_permissions': return browserRequest('PUT', `api/v1/users/${id(String(args.userId))}/permissions`, { permissions: args.permissions }) as Promise<T>;
+    case 'list_user_device_grants': return browserRequest('GET', `api/v1/users/${id(String(args.userId))}/device-grants`) as Promise<T>;
+    case 'replace_user_device_grants': return browserRequest('PUT', `api/v1/users/${id(String(args.userId))}/device-grants`, { device_ids: args.deviceIds }) as Promise<T>;
+    case 'list_admin_report_templates': return browserRequest('GET', `api/v1/report-templates/manage${queryString({ modality: args.modality })}`) as Promise<T>;
+    case 'save_admin_report_template': return browserRequest('PUT', `api/v1/report-templates/manage/${id(String(args.templateId))}`, { name: args.name, body_part: args.bodyPart, structure: args.structure, source: args.source }) as Promise<T>;
+    case 'publish_admin_report_template': return browserRequest('POST', `api/v1/report-templates/manage/${id(String(args.templateId))}/publish`) as Promise<T>;
+    case 'archive_admin_report_template': await browserRequest('POST', `api/v1/report-templates/manage/${id(String(args.templateId))}/archive`); return undefined as T;
+    case 'list_admin_report_template_versions': return browserRequest('GET', `api/v1/report-templates/manage/${id(String(args.templateId))}/versions`) as Promise<T>;
+    case 'open_report_window': {
+      const context = args.context ?? null;
+      sessionStorage.setItem('aetheris.web.report-context', JSON.stringify(context));
+      const child = window.open(`${window.location.pathname}?mode=report`, '_blank');
+      if (!child) throw new Error('浏览器阻止了报告窗口，请允许弹出窗口');
+      sendBrowserSession(child);
+      for (const delay of [0, 100, 500]) window.setTimeout(() => { try { new BroadcastChannel('aetheris.report-context').postMessage(context); } catch { /* unavailable */ } }, delay);
+      return undefined as T;
+    }
+    case 'open_qc_window': { const child = window.open(`${window.location.pathname}?mode=qc`, '_blank'); if (!child) throw new Error('浏览器阻止了质控窗口，请允许弹出窗口'); sendBrowserSession(child); return undefined as T; }
+    case 'open_admin_window': { const child = window.open(`${window.location.pathname}?mode=admin`, '_blank'); if (!child) throw new Error('浏览器阻止了管理窗口，请允许弹出窗口'); sendBrowserSession(child); return undefined as T; }
+    case 'get_report_context': {
+      try {
+        const context = JSON.parse(sessionStorage.getItem('aetheris.web.report-context') ?? 'null') as T;
+        if (context) return context;
+      } catch { /* malformed context is ignored */ }
+      if (!window.opener) return null as T;
+      return await new Promise<T>((resolve) => {
+        let settled = false;
+        const onMessage = (event: MessageEvent<unknown>): void => {
+          if (event.origin !== window.location.origin || !event.data || typeof event.data !== 'object' || (event.data as { type?: string }).type !== 'aetheris-report-context') return;
+          settled = true;
+          window.removeEventListener('message', onMessage);
+          resolve(((event.data as { context?: unknown }).context ?? null) as T);
+        };
+        window.addEventListener('message', onMessage);
+        try { window.opener.postMessage({ type: 'aetheris-report-context-request' }, window.location.origin); } catch { /* closed opener */ }
+        window.setTimeout(() => { if (!settled) { window.removeEventListener('message', onMessage); resolve(null as T); } }, 1500);
+      });
+    }
+    case 'update_report_context': { const context = args.context ?? null; sessionStorage.setItem('aetheris.web.report-context', JSON.stringify(context)); try { new BroadcastChannel('aetheris.report-context').postMessage(context); } catch { /* unavailable */ } return undefined as T; }
+    case 'begin_mpr_prefetch': case 'prefetch_mpr_slices': return 0 as T;
+    case 'cancel_mpr_prefetch': case 'cancel_mpr_build': return undefined as T;
+    case 'close_mpr': browserMpr.delete(Number(args.handle)); return undefined as T;
+    case 'open_series': return browserOpenLocalSeries((args.paths as string[] | undefined) ?? []) as Promise<T>;
+    case 'close_series': browserSeries.delete(Number(args.handle)); browserMpr.delete(Number(args.handle)); return undefined as T;
+    case 'select_image_stack': { const metadata = browserSeries.get(Number(args.handle))?.metadata; if (!metadata) throw new Error('影像句柄不存在'); return metadata as T; }
+    case 'measure_frame_roi': return browserMeasureFrameRoi(Number(args.handle), Number(args.stackIndex), Number(args.frameIndex), args.shape as 'point' | 'rectangle' | 'ellipse', args.start as [number, number], args.end as [number, number]) as Promise<T>;
+    case 'measure_mpr_roi': return browserMeasureMprRoi(Number(args.handle), String(args.plane) as MprPlane, Number(args.sliceIndex), args.shape as 'point' | 'rectangle' | 'ellipse', args.start as [number, number], args.end as [number, number]) as T;
+    case 'prepare_mpr': return browserPrepareMpr(Number(args.handle), Number(args.stackIndex)) as Promise<T>;
+    case 'render_mpr_slice': {
+      const request = (args.request ?? {}) as Record<string, unknown>;
+      return browserRenderMprSlice(Number(request.handle), String(request.plane) as MprPlane, Number(request.sliceIndex), Number(request.windowCenter), Number(request.windowWidth), String(request.projection) as MprProjectionMode, Number(request.slabThicknessMm)) as T;
+    }
+    case 'list_ai_catalog': case 'refresh_ai_plugins': return { plugins: [], models: [] } as T;
+    case 'list_ai_models': return [] as T;
+    case 'list_ai_plugin_configurations': return [] as T;
+    case 'run_ai_segmentation': throw new Error('浏览器端 AI 插件需在 Tauri Viewer 中运行');
+    case 'cancel_ai_segmentation': return false as T;
+    case 'build_lut': { const center = Number(args.windowCenter ?? 40); const width = Math.max(1, Number(args.windowWidth ?? 400)); const lut = new Uint8Array(65536); for (let i = 0; i < lut.length; i += 1) lut[i] = Math.max(0, Math.min(255, Math.round(((i - (center - 0.5)) / (width - 1) + 0.5) * 255))); return lut as T; }
+    default: throw new Error(`浏览器端暂未接入操作：${command}`);
+  }
+}
+
 async function getInvoke(): Promise<InvokeFn> {
+  if (!isTauriRuntime()) return webInvoke;
   if (!invokeCache) {
     const module = await import('@tauri-apps/api/core');
     invokeCache = module.invoke as InvokeFn;
@@ -81,6 +851,7 @@ async function getInvoke(): Promise<InvokeFn> {
 }
 
 export async function chooseDicomFiles(): Promise<string[] | null> {
+  if (!isTauriRuntime()) return browserChooseDicomFiles();
   const { open } = await import('@tauri-apps/plugin-dialog');
   const selected = await open({
     multiple: true,
@@ -102,6 +873,7 @@ export async function updateHotkeyPreferences(input: { platform: 'windows' | 'ma
 }
 
 export async function savePng(bytes: Uint8Array, defaultName: string): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
   try {
     const { save } = await import('@tauri-apps/plugin-dialog');
     const destination = await save({ defaultPath: defaultName, filters: [{ name: 'PNG', extensions: ['png'] }] });
@@ -115,6 +887,36 @@ export async function savePng(bytes: Uint8Array, defaultName: string): Promise<b
 }
 
 export async function exportFromPacs(studyUid: string, seriesUid?: string): Promise<Record<string, unknown> | null> {
+  if (!isTauriRuntime()) {
+    const response = await browserRequest<{ job?: { id?: string } }>('POST', 'api/v1/exports', { study_uid: studyUid, series_uid: seriesUid ?? null });
+    const jobId = response.job?.id;
+    if (!jobId) return null;
+    let status: { job?: { status?: string; error_message?: string | null } } | null = null;
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      status = await browserRequest('GET', `api/v1/exports/${encodeURIComponent(jobId)}`);
+      const jobStatus = status?.job?.status;
+      if (jobStatus === 'succeeded') break;
+      if (jobStatus === 'failed' || jobStatus === 'cancelled') throw new Error(status?.job?.error_message || '导出任务未完成');
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 500));
+    }
+    if (status?.job?.status !== 'succeeded') throw new Error('导出任务超时，请稍后在传输任务中重试');
+    const download = await browserBinaryRequest('GET', `api/v1/exports/${encodeURIComponent(jobId)}/download`);
+    if (!download.ok) {
+      const detail = await download.text().catch(() => download.statusText);
+      throw new Error(detail || '导出文件下载失败');
+    }
+    const blob = await download.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = objectUrl;
+    anchor.download = `${seriesUid ? `series-${seriesUid}` : `study-${studyUid}`}.zip`;
+    anchor.rel = 'noopener';
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
+    return response as Record<string, unknown>;
+  }
   const { save } = await import('@tauri-apps/plugin-dialog');
   const destination = await save({ defaultPath: `${seriesUid ? `series-${seriesUid}` : `study-${studyUid}`}.zip`,
     filters: [{ name: 'ZIP', extensions: ['zip'] }] });
@@ -128,26 +930,31 @@ export async function cancelTransfer(kind: 'exports'): Promise<void> {
 }
 
 async function routerGet<T>(path: string): Promise<T> {
+  if (!isTauriRuntime()) return browserRequest<T>('GET', `api/v1/router/${path}`);
   const invoke = await getInvoke();
   return invoke<T>('router_get', { path });
 }
 
 async function routerWrite<T>(method: 'POST' | 'PUT', path: string, body: unknown): Promise<T> {
+  if (!isTauriRuntime()) return browserRequest<T>(method, `api/v1/router/${path}`, body);
   const invoke = await getInvoke();
   return invoke<T>('router_write', { method, path, body });
 }
 
 async function routerDelete(path: string): Promise<void> {
+  if (!isTauriRuntime()) { await browserRequest('DELETE', `api/v1/router/${path}`); return; }
   const invoke = await getInvoke();
   await invoke('router_delete', { path });
 }
 
 async function retrievalGet<T>(path: string): Promise<T> {
+  if (!isTauriRuntime()) return browserRequest<T>('GET', `api/v1/retrieval/${path}`);
   const invoke = await getInvoke();
   return invoke<T>('retrieval_get', { path });
 }
 
 async function retrievalWrite<T>(method: 'POST' | 'PUT', path: string, body: unknown): Promise<T> {
+  if (!isTauriRuntime()) return browserRequest<T>(method, `api/v1/retrieval/${path}`, body);
   const invoke = await getInvoke();
   return invoke<T>('retrieval_write', { method, path, body });
 }
@@ -200,16 +1007,19 @@ export const sendRouteScope = (
   });
 
 async function lifecycleGet<T>(path: string): Promise<T> {
+  if (!isTauriRuntime()) return browserRequest<T>('GET', `api/v1/lifecycle/${path}`);
   const invoke = await getInvoke();
   return invoke<T>('lifecycle_get', { path });
 }
 
 async function lifecycleWrite<T>(method: 'POST' | 'PUT', path: string, body: unknown = {}): Promise<T> {
+  if (!isTauriRuntime()) return browserRequest<T>(method, `api/v1/lifecycle/${path}`, body);
   const invoke = await getInvoke();
   return invoke<T>('lifecycle_write', { method, path, body });
 }
 
 async function lifecycleDelete(path: string): Promise<void> {
+  if (!isTauriRuntime()) { await browserRequest('DELETE', `api/v1/lifecycle/${path}`); return; }
   const invoke = await getInvoke();
   await invoke('lifecycle_delete', { path });
 }
@@ -245,6 +1055,7 @@ export const rejectPurgeRequest = (id: string): Promise<PurgeRequest> =>
 export const listLifecycleEvents = (): Promise<LifecycleEvent[]> => lifecycleGet('events');
 
 export async function chooseCaCertificate(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
   const { open } = await import('@tauri-apps/plugin-dialog');
   const selected = await open({
     multiple: false,
@@ -281,17 +1092,20 @@ export async function refreshAiPlugins(): Promise<AiCatalog> {
 }
 
 export async function chooseAiPluginFolder(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
   const { open } = await import('@tauri-apps/plugin-dialog');
   const selected = await open({ multiple: false, directory: true });
   return typeof selected === 'string' ? selected : null;
 }
 
 export async function checkAiPlugin(name: string, path: string): Promise<AiCatalog> {
+  if (!isTauriRuntime()) throw new Error('浏览器端不支持加载本地 AI 插件');
   const invoke = await getInvoke();
   return invoke<AiCatalog>('check_ai_plugin', { name, path });
 }
 
 export async function addAiPlugin(name: string, path: string): Promise<AiCatalog> {
+  if (!isTauriRuntime()) throw new Error('浏览器端不支持加载本地 AI 插件');
   const invoke = await getInvoke();
   return invoke<AiCatalog>('add_ai_plugin', { name, path });
 }
@@ -330,7 +1144,7 @@ export async function selectImageStack(
 
 export async function remoteLogin(
   serverUrl: string,
-  caCertPath: string,
+  caCertPath: string | null,
   username: string,
   password: string,
 ): Promise<RemoteUser> {
@@ -340,7 +1154,7 @@ export async function remoteLogin(
 
 export async function requestPasswordReset(
   serverUrl: string,
-  caCertPath: string,
+  caCertPath: string | null,
   username: string,
   newPassword: string,
 ): Promise<void> {
@@ -643,16 +1457,36 @@ export interface ReportWindowContext {
 }
 
 export async function openReportWindow(context: ReportWindowContext): Promise<void> {
+  if (!isTauriRuntime()) {
+    sessionStorage.setItem('aetheris.web.report-context', JSON.stringify(context));
+    const child = window.open(`${window.location.pathname}?mode=report`, '_blank');
+    if (!child) throw new Error('浏览器阻止了报告窗口，请允许弹出窗口');
+    sendBrowserSession(child);
+    for (const delay of [0, 100, 500]) window.setTimeout(() => { try { new BroadcastChannel('aetheris.report-context').postMessage(context); } catch { /* unavailable */ } }, delay);
+    return;
+  }
   const invoke = await getInvoke();
   await invoke('open_report_window', { context });
 }
 
 export async function openQcWindow(): Promise<void> {
+  if (!isTauriRuntime()) {
+    const child = window.open(`${window.location.pathname}?mode=qc`, '_blank');
+    if (!child) throw new Error('浏览器阻止了质控窗口，请允许弹出窗口');
+    sendBrowserSession(child);
+    return;
+  }
   const invoke = await getInvoke();
   await invoke('open_qc_window');
 }
 
 export async function openAdminWindow(): Promise<void> {
+  if (!isTauriRuntime()) {
+    const child = window.open(`${window.location.pathname}?mode=admin`, '_blank');
+    if (!child) throw new Error('浏览器阻止了管理窗口，请允许弹出窗口');
+    sendBrowserSession(child);
+    return;
+  }
   const invoke = await getInvoke();
   await invoke('open_admin_window');
 }
@@ -670,6 +1504,11 @@ export async function getReportContext(): Promise<ReportWindowContext | null> {
 export async function listenReportContext(
   callback: (context: ReportWindowContext) => void,
 ): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    const channel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('aetheris.report-context') : null;
+    channel?.addEventListener('message', (event) => callback(event.data as ReportWindowContext));
+    return () => { channel?.close(); };
+  }
   const module = await import('@tauri-apps/api/event');
   return module.listen<ReportWindowContext>('report-context', (event) => callback(event.payload));
 }
@@ -1258,14 +2097,30 @@ export async function cancelMprBuild(): Promise<void> {
 }
 
 export function getFrameUrl(handle: number, stack: number, frame: number): string {
+  if (!isTauriRuntime()) return browserEndpoint(`frames/${handle}/${stack}/${frame}`);
   return `pacs-frame://localhost/${handle}/${stack}/${frame}`;
 }
 
 export function getVolumeUrl(handle: number): string {
+  if (!isTauriRuntime()) return browserEndpoint(`volume/${handle}`);
   return `pacs-volume://localhost/${handle}`;
 }
 
 export async function loadVolume(handle: number, signal?: AbortSignal): Promise<ArrayBuffer> {
+  if (!isTauriRuntime()) {
+    if (signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
+    const mpr = browserMpr.get(handle);
+    if (!mpr) throw new Error('尚未构建 MPR 体数据');
+    const source = mpr.volume;
+    const packed = new Uint16Array(source.length);
+    const [minimum, maximum] = mpr.metadata.volume_rendering.value_range;
+    const width = maximum - minimum;
+    for (let index = 0; index < source.length; index += 1) {
+      const normalized = width > Number.EPSILON ? Math.max(0, Math.min(1, (source[index] - minimum) / width)) : 0;
+      packed[index] = Math.round(normalized * 65535);
+    }
+    return packed.buffer;
+  }
   const response = await fetch(getVolumeUrl(handle), { signal });
   if (!response.ok) {
     const detail = await response.text().catch(() => response.statusText);
@@ -1280,6 +2135,7 @@ export async function loadFrame(
   frame: number,
   signal?: AbortSignal,
 ): Promise<ArrayBuffer> {
+  if (!isTauriRuntime()) return browserLoadFrame(handle, frame, signal);
   const response = await fetch(getFrameUrl(handle, stack, frame), { signal });
   if (!response.ok) {
     const detail = await response.text().catch(() => response.statusText);

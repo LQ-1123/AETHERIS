@@ -100,6 +100,10 @@ export class ReportWindow {
   constructor() {
     el<HTMLButtonElement>('rw-image').addEventListener('click', async () => {
       // 聚焦主窗（切回影像）
+      if (typeof window !== 'undefined' && !(window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
+        window.close();
+        return;
+      }
       const { WebviewWindow } = await import('@tauri-apps/api/webviewWindow');
       const main = await WebviewWindow.getByLabel('main');
       await main?.setFocus();

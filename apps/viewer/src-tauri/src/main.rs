@@ -9,6 +9,7 @@
 
 mod ai;
 mod commands;
+#[cfg(not(feature = "remote-only"))]
 mod local;
 mod mpr;
 mod protocol;
@@ -39,6 +40,7 @@ fn main() {
             use tauri::Manager as _;
             app.manage(AiState::new(app.handle()));
             // 本地完整栈（内嵌 PostgreSQL + pacsd），双击即用模式
+            #[cfg(not(feature = "remote-only"))]
             app.manage(std::sync::Arc::new(local::LocalStack::new(app.handle())));
             // 主窗销毁时联动关闭报告小窗，避免孤儿窗口
             if let Some(main_window) = app.get_webview_window("main") {
@@ -188,6 +190,7 @@ fn main() {
             commands::lifecycle_get,
             commands::lifecycle_write,
             commands::lifecycle_delete,
+            #[cfg(not(feature = "remote-only"))]
             commands::local_stack_info,
         ]);
 
@@ -199,11 +202,14 @@ fn main() {
         .expect("error while building tauri application")
         .run(|app_handle, event| {
             // 退出时停止本地 pacsd 与 PostgreSQL（数据保留）
+            #[cfg(not(feature = "remote-only"))]
             if let tauri::RunEvent::Exit = event {
                 use tauri::Manager as _;
                 app_handle
                     .state::<std::sync::Arc<local::LocalStack>>()
                     .shutdown();
             }
+            #[cfg(feature = "remote-only")]
+            let _ = (app_handle, event);
         });
 }

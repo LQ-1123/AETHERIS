@@ -1,0 +1,83 @@
+name: aetheris-service
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-pacs}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      POSTGRES_DB: ${POSTGRES_DB:-pacs}
+    volumes:
+      - service_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-pacs} -d ${POSTGRES_DB:-pacs}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+    networks: [service_internal]
+
+  pacsd:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-pacs}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:-pacs}
+      PACS_STORAGE_ROOT: /data
+      PACS_HTTP_BIND: 0.0.0.0:8443
+      PACS_DIMSE_BIND: 0.0.0.0:11112
+      PACS_AE_TITLE: ${PACS_AE_TITLE:-AETHERIS_SERVICE}
+      PACS_JWT_SECRET: ${PACS_JWT_SECRET:?PACS_JWT_SECRET must be set}
+      PACS_WEB_ORIGINS: ${PACS_WEB_ORIGINS:?PACS_WEB_ORIGINS must be set}
+      PACS_TLS_CERT_PATH: ${PACS_TLS_CERT_PATH:-}
+      PACS_TLS_KEY_PATH: ${PACS_TLS_KEY_PATH:-}
+      PACS_TLS_CA_PATH: ${PACS_TLS_CA_PATH:-}
+      PACS_TLS_ALLOW_SELF_SIGNED: ${PACS_TLS_ALLOW_SELF_SIGNED:-false}
+      PACS_ADMIN_USERNAME: ${PACS_ADMIN_USERNAME:-admin}
+      PACS_ADMIN_PASSWORD: ${PACS_ADMIN_PASSWORD:?PACS_ADMIN_PASSWORD must be set}
+      RUST_LOG: ${RUST_LOG:-info,pacsd=info}
+    ports:
+      - "${PACS_HTTP_HOST:-0.0.0.0}:${PACS_HTTP_PORT:-8443}:8443"
+      - "${PACS_DIMSE_HOST:-0.0.0.0}:${PACS_DIMSE_PORT:-11112}:11112"
+    volumes:
+      - ${PACS_DATA_DIR:-./data/service-storage}:/data
+      - ${PACS_TLS_DIR:-./deploy/tls}:/run/aetheris-tls:ro
+    healthcheck:
+      test: ["CMD", "curl", "-kfsS", "https://127.0.0.1:8443/readyz"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    restart: unless-stopped
+    networks: [service_internal]
+    logging:
+      options:
+        max-size: "20m"
+        max-file: "10"
+
+  simulator:
+    profiles: ["simulator"]
+    build:
+      context: .
+      dockerfile: docker/simulator.Dockerfile
+    depends_on:
+      pacsd:
+        condition: service_healthy
+    environment:
+      SIMULATOR_BIND: 0.0.0.0
+      SIMULATOR_PORT: 8787
+      SIMULATOR_DEFAULT_PACS_HOST: pacsd
+      SIMULATOR_DEFAULT_CALLED_AE: ${PACS_AE_TITLE:-AETHERIS_SERVICE}
+    ports:
+      - "${SIMULATOR_HOST:-127.0.0.1}:${SIMULATOR_PORT:-8787}:8787"
+    restart: unless-stopped
+    networks: [service_internal]
+
+networks:
+  service_internal:
+
+volumes:
+  service_pgdata:

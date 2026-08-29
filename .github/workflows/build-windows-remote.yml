@@ -1,0 +1,64 @@
+# GitHub Actions 上构建不内置 Service 的 Windows Remote Viewer。
+# 产出仅包含 AETHERIS-Viewer.exe，不包含 pacsd、PostgreSQL、local-stack
+# 或 aetheris-launcher；Service 地址在首次启动时由用户填写，也可以通过
+# workflow_dispatch 的 service_url 预置。
+
+name: Build Windows Remote Viewer
+
+on:
+  workflow_dispatch:
+    inputs:
+      service_url:
+        description: '可选：预置 AETHERIS Service HTTPS 地址'
+        required: false
+        type: string
+        default: ''
+
+jobs:
+  build-windows-remote:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.97.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: apps/viewer/package-lock.json
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/viewer/src-tauri -> apps/viewer/src-tauri/target
+
+      - name: Install Inno Setup
+        shell: bash
+        run: choco install innosetup -y --no-progress
+
+      - name: Read application version
+        shell: bash
+        run: |
+          APP_VERSION="$(node -p "require('./apps/viewer/src-tauri/tauri.conf.json').version")"
+          echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
+
+      - name: Build Remote Viewer installer
+        shell: pwsh
+        env:
+          AETHERIS_SERVICE_URL: ${{ inputs.service_url }}
+        run: .\packaging\windows\build-remote.ps1
+
+      - name: Verify installer has no embedded Service
+        working-directory: apps/viewer
+        shell: bash
+        run: npm run check:remote-artifact -- ../../packaging/windows/output
+
+      - name: Upload Remote Viewer installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: AETHERIS-Viewer-Remote-${{ env.APP_VERSION }}-x64
+          path: packaging/windows/output/AETHERIS-Viewer-Remote-*.exe
+          if-no-files-found: error

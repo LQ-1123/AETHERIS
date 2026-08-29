@@ -118,6 +118,9 @@ import {
 } from './hotkeys';
 
 import { AdminConsole } from './admin-console';
+import { serviceLoginError, validateServiceUrl } from './service-url';
+
+const REMOTE_ONLY_BUILD = import.meta.env.VITE_REMOTE_ONLY === '1';
 import { volumeCapabilityReason } from './volume-capability';
 import { MAX_SERIES_PANES, seriesGridLayout } from './viewport-layout';
 import { crossReferenceSegment } from './series-sync';
@@ -713,7 +716,7 @@ export class App {
     this.restoreConnectionFields();
     this.updateUi();
     void this.autoDiscoverCertificate();
-    void this.autoLoginLocal();
+    if (!REMOTE_ONLY_BUILD) void this.autoLoginLocal();
   }
 
   private setupWorklistResizer(): void {
@@ -4285,12 +4288,33 @@ export class App {
   private restoreConnectionFields(): void {
     const savedUrl = localStorage.getItem('remote-pacs.server-url');
     const savedCa = localStorage.getItem('remote-pacs.ca-cert-path');
-    if (savedUrl) requiredElement<HTMLInputElement>('server-url').value = savedUrl;
-    if (savedCa) requiredElement<HTMLInputElement>('ca-cert-path').value = savedCa;
+    const serverField = requiredElement<HTMLInputElement>('server-url');
+    const caField = requiredElement<HTMLInputElement>('ca-cert-path');
+    const configuredUrl = (import.meta.env.VITE_PACS_SERVER_URL ?? '').trim();
+    if (savedUrl) serverField.value = savedUrl;
+    else if (configuredUrl) serverField.value = configuredUrl;
+    if (savedCa) caField.value = savedCa;
+    // A public HTTPS certificate needs no user-supplied CA file.  Private
+    // deployments can still opt into a custom CA through the picker.
+    caField.required = false;
+    // In a normal web deployment the PACS API and the Viewer are served from
+    // the same origin.  Avoid sending a browser user to the desktop-only
+    // localhost default; an explicit saved URL still wins.
+    if (!savedUrl && typeof window !== 'undefined' && !(window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
+      // A standalone Vite page is not a PACS Service.  Leave the field empty
+      // unless deployment supplied an explicit VITE_PACS_SERVER_URL; the user
+      // must choose the actual API endpoint (or same-origin reverse proxy).
+      if (!configuredUrl) serverField.value = '';
+      caField.required = false;
+      caField.disabled = true;
+      caField.placeholder = '浏览器使用服务器标准 TLS 证书';
+      requiredElement<HTMLButtonElement>('choose-ca-btn').hidden = true;
+    }
   }
 
   /** 桌面端自动填入本地 PACS CA；外部服务器找不到时仍可手动选择。 */
   private async autoDiscoverCertificate(): Promise<void> {
+    if (REMOTE_ONLY_BUILD) return;
     const field = requiredElement<HTMLInputElement>('ca-cert-path');
     if (field.value.trim()) return;
     try {
@@ -4354,14 +4378,15 @@ export class App {
     }
     submit.disabled = true;
     try {
-      await requestPasswordReset(serverUrl, caCertPath, username, password);
+      const serviceUrl = validateServiceUrl(serverUrl).origin;
+      await requestPasswordReset(serviceUrl, caCertPath || null, username, password);
       requiredElement<HTMLDialogElement>('password-reset-dialog').close();
       const notice = requiredElement<HTMLElement>('login-notice');
       notice.textContent = '申请已提交。管理员审核通过后，即可使用新密码登录。';
       notice.hidden = false;
       requiredElement<HTMLInputElement>('login-username').value = username;
     } catch (submitError) {
-      error.textContent = errorMessage(submitError);
+      error.textContent = serviceLoginError(submitError);
       error.hidden = false;
     } finally {
       submit.disabled = false;
@@ -4379,10 +4404,11 @@ export class App {
     loginError.hidden = true;
     requiredElement<HTMLElement>('login-notice').hidden = true;
     try {
-      const user = await remoteLogin(serverUrl, caCertPath, username, passwordInput.value);
+      const serviceUrl = validateServiceUrl(serverUrl).origin;
+      const user = await remoteLogin(serviceUrl, caCertPath || null, username, passwordInput.value);
       this.remoteUser = user;
       passwordInput.value = '';
-      localStorage.setItem('remote-pacs.server-url', serverUrl);
+      localStorage.setItem('remote-pacs.server-url', serviceUrl);
       localStorage.setItem('remote-pacs.ca-cert-path', caCertPath);
       setText('current-user', user.display_name?.trim() || user.username);
       // 角色相关入口不能等到打开检查后才刷新；首次登录成功时立即同步。
@@ -4394,8 +4420,8 @@ export class App {
       await this.initializeTransformTools();
       this.resizeViewport();
       this.queuePage.open();
-    } catch (error) {
-      loginError.textContent = errorMessage(error);
+    } catch (validationError) {
+      loginError.textContent = serviceLoginError(validationError);
       loginError.hidden = false;
     } finally {
       loginButton.disabled = false;
@@ -4453,6 +4479,7 @@ export class App {
   }
 
   private setupRemoteProgress(): void {
+    if (typeof window !== 'undefined' && !(window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) return;
     void import('@tauri-apps/api/event').then(({ listen }) =>
       listen<DownloadProgress>('remote-download-progress', ({ payload }) => {
         if (!this.remoteDownloadActive) return;

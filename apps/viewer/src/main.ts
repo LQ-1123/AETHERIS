@@ -242,5 +242,12 @@ window.addEventListener('DOMContentLoaded', () => {
     });
     return;
   }
-  void installBrowserAcceptanceMock().then(() => new App());
+  // The acceptance fixture is opt-in.  Installing Tauri's mock IPC in every
+  // browser session makes a real web deployment look like a desktop runtime
+  // and silently returns empty data instead of calling the PACS HTTP API.
+  if (import.meta.env.DEV && query.get('acceptance') === 'browser') {
+    void installBrowserAcceptanceMock().then(() => new App());
+  } else {
+    new App();
+  }
 });

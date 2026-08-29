@@ -5,6 +5,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "build:remote": "node scripts/build-frontend.mjs --remote",
+    "check:remote-artifact": "node scripts/check-remote-artifact.mjs",
     "test": "vitest run",
     "test:visual": "node scripts/visual-check.mjs",
     "test:retrieval-visual": "node scripts/retrieval-visual.mjs",
@@ -15,7 +17,11 @@
     "test:visual:exam-requests": "node scripts/exam-request-acceptance.mjs",
     "test:visual:exam-request-workload": "node scripts/exam-request-workload-checklist.mjs",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "tauri:dev:remote": "tauri dev --features remote-only",
+    "tauri:dev:local": "tauri dev --config src-tauri/tauri.local.conf.json",
+    "tauri:build:remote": "tauri build --features remote-only",
+    "tauri:build:local": "tauri build --config src-tauri/tauri.local.conf.json"
   },
   "dependencies": {
     "@tauri-apps/api": "~2.1.0",

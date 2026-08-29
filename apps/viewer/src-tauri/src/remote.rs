@@ -50,7 +50,12 @@ pub struct UserWindowPreset {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HotkeyPreferences { pub platform: String, pub schema_version: i32, pub overrides: serde_json::Value, pub revision: i32 }
+pub struct HotkeyPreferences {
+    pub platform: String,
+    pub schema_version: i32,
+    pub overrides: serde_json::Value,
+    pub revision: i32,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReportTemplate {
@@ -456,7 +461,7 @@ impl RemoteState {
     pub async fn login(
         &self,
         server_url: &str,
-        ca_cert_path: &Path,
+        ca_cert_path: Option<&Path>,
         username: &str,
         password: &str,
     ) -> Result<RemoteUser, RemoteError> {
@@ -487,7 +492,7 @@ impl RemoteState {
     pub async fn request_password_reset(
         &self,
         server_url: &str,
-        ca_cert_path: &Path,
+        ca_cert_path: Option<&Path>,
         username: &str,
         new_password: &str,
     ) -> Result<(), RemoteError> {
@@ -532,7 +537,10 @@ impl RemoteState {
         self.get_json(url).await
     }
 
-    pub async fn update_hotkey_preferences(&self, input: serde_json::Value) -> Result<HotkeyPreferences, RemoteError> {
+    pub async fn update_hotkey_preferences(
+        &self,
+        input: serde_json::Value,
+    ) -> Result<HotkeyPreferences, RemoteError> {
         let url = self.session_url("api/v1/preferences/hotkeys").await?;
         self.authorized_json(Method::PATCH, url, Some(input)).await
     }
@@ -738,6 +746,7 @@ impl RemoteState {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn update_report_draft(
         &self,
         report_id: &str,
@@ -1425,6 +1434,7 @@ impl RemoteState {
         self.get_json(url).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn list_queue_studies(
         &self,
         query: &str,
@@ -2175,18 +2185,23 @@ fn normalized_base_url(raw: &str) -> Result<Url, RemoteError> {
     Ok(url)
 }
 
-fn client_for(server_url: &str, ca_cert_path: &Path) -> Result<(Client, Url), RemoteError> {
+fn client_for(server_url: &str, ca_cert_path: Option<&Path>) -> Result<(Client, Url), RemoteError> {
     let base_url = normalized_base_url(server_url)?;
-    let certificate_bytes =
-        std::fs::read(ca_cert_path).map_err(|source| RemoteError::CertificateIo {
-            path: ca_cert_path.to_owned(),
-            source,
-        })?;
-    let certificate = reqwest::Certificate::from_pem(&certificate_bytes)
-        .map_err(|error| RemoteError::InvalidCertificate(error.to_string()))?;
-    let client = Client::builder()
-        .https_only(true)
-        .add_root_certificate(certificate)
+    let mut builder = Client::builder().https_only(true);
+    // Publicly trusted Service certificates use the operating system/root
+    // store.  A CA path remains available for private hospital or LAN PKI,
+    // but it is optional for the remote Viewer product.
+    if let Some(ca_cert_path) = ca_cert_path.filter(|path| !path.as_os_str().is_empty()) {
+        let certificate_bytes =
+            std::fs::read(ca_cert_path).map_err(|source| RemoteError::CertificateIo {
+                path: ca_cert_path.to_owned(),
+                source,
+            })?;
+        let certificate = reqwest::Certificate::from_pem(&certificate_bytes)
+            .map_err(|error| RemoteError::InvalidCertificate(error.to_string()))?;
+        builder = builder.add_root_certificate(certificate);
+    }
+    let client = builder
         .connect_timeout(Duration::from_secs(10))
         // Control-plane requests must fail fast so a slow Router destination
         // cannot make the administrator workbench appear frozen.
@@ -2252,6 +2267,16 @@ mod tests {
         ));
         let url = normalized_base_url("https://127.0.0.1:8443/something?ignored=1").unwrap();
         assert_eq!(url.as_str(), "https://127.0.0.1:8443/");
+    }
+
+    #[test]
+    fn public_ca_uses_system_roots_and_private_ca_remains_optional() {
+        assert!(client_for("https://example.com", None).is_ok());
+        let missing = client_for(
+            "https://example.com",
+            Some(Path::new("/definitely/missing/aetheris-ca.crt")),
+        );
+        assert!(matches!(missing, Err(RemoteError::CertificateIo { .. })));
     }
 
     #[test]

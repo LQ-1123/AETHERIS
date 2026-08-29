@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "build": {
+    "beforeBuildCommand": "npm run build && node scripts/stage-ai-plugins.mjs && bash scripts/stage-local-stack.sh"
+  },
+  "bundle": {
+    "resources": {
+      "./ai-plugins": ".",
+      "./local-stack": "."
+    }
+  }
+}

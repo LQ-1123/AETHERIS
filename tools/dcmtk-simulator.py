@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Local DCMTK multi-device sender UI. Run: python3 tools/dcmtk-simulator.py"""
-import json, os, shutil, subprocess, tempfile, threading, uuid
+import html, json, os, shutil, subprocess, tempfile, threading, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -8,6 +8,8 @@ ROOT = Path(__file__).resolve().parent
 PORT = int(os.getenv('SIMULATOR_PORT', '8787'))
 # 容器化时需绑 0.0.0.0 才能被宿主机端口映射访问；本机运行保持默认回环。
 BIND = os.getenv('SIMULATOR_BIND', '127.0.0.1')
+DEFAULT_PACS_HOST = os.getenv('SIMULATOR_DEFAULT_PACS_HOST', '127.0.0.1')
+DEFAULT_CALLED_AE = os.getenv('SIMULATOR_DEFAULT_CALLED_AE', 'REMOTE_PACS')
 jobs = {}
 
 class Handler(BaseHTTPRequestHandler):
@@ -17,7 +19,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Type','application/json'); self.send_header('Content-Length',str(len(data))); self.end_headers(); self.wfile.write(data)
     def do_GET(self):
         if self.path == '/':
-            data=(ROOT/'dcmtk-simulator.html').read_bytes(); self.send_response(200); self.send_header('Content-Type','text/html'); self.send_header('Content-Length',str(len(data))); self.end_headers(); self.wfile.write(data)
+            page=(ROOT/'dcmtk-simulator.html').read_text()
+            page=page.replace('__DEFAULT_PACS_HOST__', html.escape(DEFAULT_PACS_HOST, quote=True))
+            page=page.replace('__DEFAULT_CALLED_AE__', html.escape(DEFAULT_CALLED_AE, quote=True))
+            data=page.encode(); self.send_response(200); self.send_header('Content-Type','text/html'); self.send_header('Content-Length',str(len(data))); self.end_headers(); self.wfile.write(data)
         elif self.path.startswith('/api/jobs/'):
             self._json(jobs.get(self.path.rsplit('/',1)[-1], {'error':'not found'}))
         else: self._json({'error':'not found'},404)

@@ -296,11 +296,13 @@ async fn migration_0037_upgrade_preserves_clinical_data_and_adds_ai_settings() {
         .execute(&pool)
         .await
         .expect("0045 Viewer 快捷键偏好表应可写入");
-    let hotkey_revision: i32 = sqlx::query_scalar("SELECT revision FROM user_hotkey_preferences WHERE user_fk=$1 AND platform='macos'")
-        .bind(user_id)
-        .fetch_one(&pool)
-        .await
-        .expect("应能读取 Viewer 快捷键偏好");
+    let hotkey_revision: i32 = sqlx::query_scalar(
+        "SELECT revision FROM user_hotkey_preferences WHERE user_fk=$1 AND platform='macos'",
+    )
+    .bind(user_id)
+    .fetch_one(&pool)
+    .await
+    .expect("应能读取 Viewer 快捷键偏好");
     assert_eq!(hotkey_revision, 1);
 
     drop_isolated_database(pool, base, &database).await;

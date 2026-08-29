@@ -331,18 +331,16 @@ pub fn cancel_mpr_build(state: State<'_, ViewerState>) {
 #[tauri::command]
 pub async fn remote_login(
     server_url: String,
-    ca_cert_path: String,
+    ca_cert_path: Option<String>,
     username: String,
     password: String,
     state: State<'_, RemoteState>,
 ) -> Result<RemoteUser, String> {
+    let ca_cert_path = ca_cert_path
+        .filter(|path| !path.trim().is_empty())
+        .map(PathBuf::from);
     state
-        .login(
-            &server_url,
-            PathBuf::from(ca_cert_path).as_path(),
-            &username,
-            &password,
-        )
+        .login(&server_url, ca_cert_path.as_deref(), &username, &password)
         .await
         .map_err(|error| error.to_string())
 }
@@ -350,15 +348,18 @@ pub async fn remote_login(
 #[tauri::command]
 pub async fn request_password_reset(
     server_url: String,
-    ca_cert_path: String,
+    ca_cert_path: Option<String>,
     username: String,
     new_password: String,
     state: State<'_, RemoteState>,
 ) -> Result<(), String> {
+    let ca_cert_path = ca_cert_path
+        .filter(|path| !path.trim().is_empty())
+        .map(PathBuf::from);
     state
         .request_password_reset(
             &server_url,
-            PathBuf::from(ca_cert_path).as_path(),
+            ca_cert_path.as_deref(),
             &username,
             &new_password,
         )
@@ -399,10 +400,8 @@ pub async fn discover_ca_certificate(
     };
 
     let local_stack = server_url.contains(":18443");
-    if local_stack {
-        if let Ok(root) = app.path().app_data_dir() {
-            push(root, &mut candidates);
-        }
+    if local_stack && let Ok(root) = app.path().app_data_dir() {
+        push(root, &mut candidates);
     }
     if let Ok(root) = std::env::current_dir() {
         let mut cursor = Some(root);
@@ -412,20 +411,18 @@ pub async fn discover_ca_certificate(
             cursor = root.parent().map(PathBuf::from);
         }
     }
-    if !local_stack {
-        if let Ok(root) = app.path().app_data_dir() {
-            push(root, &mut candidates);
-        }
+    if !local_stack && let Ok(root) = app.path().app_data_dir() {
+        push(root, &mut candidates);
     }
     if let Ok(root) = app.path().resource_dir() {
         push(root, &mut candidates);
     }
-    if let Ok(executable) = std::env::current_exe() {
-        if let Some(root) = executable.parent() {
-            push(root.to_path_buf(), &mut candidates);
-            if let Some(parent) = root.parent() {
-                push(parent.to_path_buf(), &mut candidates);
-            }
+    if let Ok(executable) = std::env::current_exe()
+        && let Some(root) = executable.parent()
+    {
+        push(root.to_path_buf(), &mut candidates);
+        if let Some(parent) = root.parent() {
+            push(parent.to_path_buf(), &mut candidates);
         }
     }
 
@@ -478,26 +475,44 @@ pub async fn remote_logout(state: State<'_, RemoteState>) -> Result<(), String> 
 }
 
 #[tauri::command]
-pub async fn get_hotkey_preferences(state: State<'_, RemoteState>) -> Result<Vec<crate::remote::HotkeyPreferences>, String> {
-    state.get_hotkey_preferences().await.map_err(|e| e.to_string())
+pub async fn get_hotkey_preferences(
+    state: State<'_, RemoteState>,
+) -> Result<Vec<crate::remote::HotkeyPreferences>, String> {
+    state
+        .get_hotkey_preferences()
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn update_hotkey_preferences(request: serde_json::Value, state: State<'_, RemoteState>) -> Result<crate::remote::HotkeyPreferences, String> {
-    state.update_hotkey_preferences(request).await.map_err(|e| e.to_string())
+pub async fn update_hotkey_preferences(
+    request: serde_json::Value,
+    state: State<'_, RemoteState>,
+) -> Result<crate::remote::HotkeyPreferences, String> {
+    state
+        .update_hotkey_preferences(request)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub async fn save_png(destination: String, bytes: Vec<u8>) -> Result<(), String> {
-    if bytes.len() < 8 || bytes.len() > 128 * 1024 * 1024 || !bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+    if bytes.len() < 8
+        || bytes.len() > 128 * 1024 * 1024
+        || !bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10])
+    {
         return Err("PNG 数据无效或过大".to_owned());
     }
     let target = PathBuf::from(destination);
     let part = target.with_extension("png.part");
-    let mut file = tokio::fs::File::create(&part).await.map_err(|e| e.to_string())?;
+    let mut file = tokio::fs::File::create(&part)
+        .await
+        .map_err(|e| e.to_string())?;
     file.write_all(&bytes).await.map_err(|e| e.to_string())?;
     file.sync_all().await.map_err(|e| e.to_string())?;
-    tokio::fs::rename(part, target).await.map_err(|e| e.to_string())
+    tokio::fs::rename(part, target)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -684,6 +699,7 @@ pub async fn create_report(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn update_report_draft(
     report_id: String,
     revision: i32,
@@ -1290,6 +1306,7 @@ pub async fn list_patients(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn list_queue_studies(
     query: String,
     modality: Option<String>,
@@ -1870,6 +1887,7 @@ async fn poll_transfer(
 }
 
 #[tauri::command]
+#[cfg(not(feature = "remote-only"))]
 pub async fn local_stack_info(
     state: State<'_, std::sync::Arc<crate::local::LocalStack>>,
 ) -> Result<Option<crate::local::LocalModeInfo>, String> {

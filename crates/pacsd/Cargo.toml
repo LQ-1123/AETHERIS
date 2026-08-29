@@ -33,9 +33,11 @@ rcgen.workspace = true
 uuid.workspace = true
 sha2.workspace = true
 dicom.workspace = true
+tower-http.workspace = true
 
 [dev-dependencies]
 pacs-core = { workspace = true, features = ["fixtures"] }
 dotenvy.workspace = true
 tempfile.workspace = true
 serde_json.workspace = true
+tower.workspace = true

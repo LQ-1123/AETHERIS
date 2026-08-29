@@ -17,6 +17,10 @@ pub struct Config {
     pub tls_key_path: Option<PathBuf>,
     pub tls_ca_cert_path: Option<PathBuf>,
     pub tls_allow_self_signed: bool,
+    /// Browser Viewer origins allowed to call the Service.  An empty list
+    /// keeps the development-friendly permissive CORS behavior; production
+    /// deployments should set PACS_WEB_ORIGINS explicitly.
+    pub web_origins: Vec<String>,
 }
 
 impl Config {
@@ -35,6 +39,7 @@ impl Config {
                 "PACS_TLS_ALLOW_SELF_SIGNED",
                 cfg!(debug_assertions),
             )?,
+            web_origins: optional_list("PACS_WEB_ORIGINS"),
         })
     }
 
@@ -71,6 +76,18 @@ fn optional_path(key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn optional_list(key: &str) -> Vec<String> {
+    parse_list(&std::env::var(key).unwrap_or_default())
+}
+
+fn parse_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
 fn optional_bool(key: &str, fallback: bool) -> Result<bool> {
     match std::env::var(key) {
         Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
@@ -98,6 +115,7 @@ mod tests {
             tls_key_path: None,
             tls_ca_cert_path: None,
             tls_allow_self_signed: true,
+            web_origins: Vec::new(),
         }
     }
 
@@ -141,5 +159,14 @@ mod tests {
         // 少了端口也不行 —— 别默默用一个我们没打算用的端口
         assert!(parse_bind("PACS_TEST_UNSET_BIND", "127.0.0.1").is_err());
         assert!(parse_bind("PACS_TEST_UNSET_BIND", "127.0.0.1:11112").is_ok());
+    }
+
+    #[test]
+    fn web_origins_are_trimmed_and_empty_entries_are_ignored() {
+        let values = parse_list(" https://viewer.example.com, ,https://viewer2.example.com ");
+        assert_eq!(
+            values,
+            ["https://viewer.example.com", "https://viewer2.example.com"]
+        );
     }
 }

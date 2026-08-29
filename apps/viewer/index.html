@@ -18,12 +18,12 @@
         </div>
         <label>
           <span>服务器</span>
-          <input id="server-url" name="server" type="url" value="https://127.0.0.1:8443" required spellcheck="false" />
+          <input id="server-url" name="server" type="url" value="" required spellcheck="false" placeholder="https://pacs.example.com:8443" />
         </label>
         <label>
           <span>CA 证书</span>
           <span class="path-control">
-            <input id="ca-cert-path" name="certificate" type="text" required spellcheck="false" placeholder="自动查找，找不到时手动选择" />
+          <input id="ca-cert-path" name="certificate" type="text" spellcheck="false" placeholder="公共 HTTPS 证书可留空；私有 CA 可手动选择" />
             <button id="choose-ca-btn" class="icon-button" type="button" title="选择 CA 证书" aria-label="选择 CA 证书">
               <i data-lucide="folder-open"></i>
             </button>

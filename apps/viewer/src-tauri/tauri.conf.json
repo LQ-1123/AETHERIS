@@ -5,7 +5,7 @@
   "identifier": "cn.local.remote-pacs.viewer",
   "build": {
     "frontendDist": "../dist",
-    "beforeBuildCommand": "npm run build && node scripts/stage-ai-plugins.mjs && bash scripts/stage-local-stack.sh"
+    "beforeBuildCommand": "npm run build:remote && node scripts/stage-ai-plugins.mjs"
   },
   "app": {
     "withGlobalTauri": true,
@@ -43,8 +43,7 @@
     "active": true,
     "targets": ["dmg", "app"],
     "resources": {
-      "./ai-plugins": ".",
-      "./local-stack": "."
+      "./ai-plugins": "."
     },
     "icon": [
       "icons/32x32.png",
@@ -55,6 +54,6 @@
     ],
     "copyright": "AETHERIS Medical Imaging Cloud",
     "shortDescription": "AETHERIS DICOM 影像查看器",
-    "longDescription": "AETHERIS Medical Imaging Cloud 的桌面查看器,可连接服务端或直接打开本地 DICOM 文件。"
+    "longDescription": "AETHERIS Medical Imaging Cloud 的远程桌面查看器，通过 HTTPS 连接 AETHERIS Service，也可直接打开本地 DICOM 文件。"
   }
 }
