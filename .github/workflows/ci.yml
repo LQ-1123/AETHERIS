@@ -38,6 +38,9 @@ jobs:
 
     env:
       PACS_TEST_DATABASE_URL: postgres://pacs:pacs@127.0.0.1:5432/pacs_test
+      # 机构 LLM 密钥加密（seal_api_key）从该变量派生主密钥；本地经 .env 提供，
+      # CI 缺失时 PATCH /institution/settings 会 500（admin_console 测试依赖）
+      PACS_JWT_SECRET: ci-test-secret-0123456789abcdef0123456789abcdef
 
     steps:
       - uses: actions/checkout@v4
