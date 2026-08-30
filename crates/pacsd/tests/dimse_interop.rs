@@ -64,7 +64,7 @@ fn free_port() -> u16 {
         .port()
 }
 
-fn start_pacsd(database_url: &str, storage_root: &Path, port: u16) -> ServerGuard {
+async fn start_pacsd(database_url: &str, storage_root: &Path, port: u16) -> ServerGuard {
     let http_port = free_port();
     let child = Command::new(env!("CARGO_BIN_EXE_pacsd"))
         .env("DATABASE_URL", database_url)
@@ -84,11 +84,26 @@ fn start_pacsd(database_url: &str, storage_root: &Path, port: u16) -> ServerGuar
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         if std::net::TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok() {
-            return guard;
+            break;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    panic!("pacsd 在 20 秒内没有监听 {address}");
+    if Instant::now() >= deadline {
+        panic!("pacsd 在 20 秒内没有监听 {address}");
+    }
+
+    // C-STORE/C-FIND 要求来源(AE+IP)在已启用设备白名单里。互操作测试以
+    // TEST_SCU 身份发流量,启动后先把它登记为启用设备(与 retrieve_interop 同款)。
+    let pool = pacs_db::connect(database_url)
+        .await
+        .expect("应能连接测试库");
+    let device = pacs_db::observe_device(&pool, 1, CALLING_AE, "127.0.0.1")
+        .await
+        .expect("应能登记测试设备");
+    pacs_db::set_device_status(&pool, 1, device.id, "active")
+        .await
+        .expect("应能启用测试设备");
+    guard
 }
 
 fn run(program: &str, args: &[&str]) -> (bool, String) {
@@ -112,7 +127,7 @@ async fn echoscu_verifies_the_server_and_records_the_peer() {
     };
     let storage = tempfile::tempdir().unwrap();
     let port = free_port();
-    let _server = start_pacsd(&database_url, storage.path(), port);
+    let _server = start_pacsd(&database_url, storage.path(), port).await;
 
     let (ok, output) = run(
         "echoscu",
@@ -143,14 +158,14 @@ async fn echoscu_verifies_the_server_and_records_the_peer() {
 ///
 /// 这不是认证(AE Title 可以随便填),但能挡住配错目标的设备 ——
 /// 把别人家的影像收进来是很实际的事故。
-#[test]
-fn association_is_rejected_for_wrong_called_ae_title() {
+#[tokio::test]
+async fn association_is_rejected_for_wrong_called_ae_title() {
     let Some(database_url) = prerequisites() else {
         return;
     };
     let storage = tempfile::tempdir().unwrap();
     let port = free_port();
-    let _server = start_pacsd(&database_url, storage.path(), port);
+    let _server = start_pacsd(&database_url, storage.path(), port).await;
 
     let (ok, output) = run(
         "echoscu",
@@ -177,7 +192,7 @@ async fn storescu_stores_an_instance_end_to_end() {
     };
     let storage = tempfile::tempdir().unwrap();
     let port = free_port();
-    let _server = start_pacsd(&database_url, storage.path(), port);
+    let _server = start_pacsd(&database_url, storage.path(), port).await;
 
     // 造一份 CT 实例写到磁盘,交给 storescu 发送
     let (study_uid, series_uid, sop_uid) = (unique_uid(), unique_uid(), unique_uid());
@@ -246,7 +261,7 @@ async fn retransmission_over_dimse_is_idempotent() {
     };
     let storage = tempfile::tempdir().unwrap();
     let port = free_port();
-    let _server = start_pacsd(&database_url, storage.path(), port);
+    let _server = start_pacsd(&database_url, storage.path(), port).await;
 
     let (study_uid, series_uid, sop_uid) = (unique_uid(), unique_uid(), unique_uid());
     let object = ct_instance(&study_uid, &series_uid, &sop_uid);
@@ -286,7 +301,7 @@ async fn multiple_instances_in_one_association() {
     };
     let storage = tempfile::tempdir().unwrap();
     let port = free_port();
-    let _server = start_pacsd(&database_url, storage.path(), port);
+    let _server = start_pacsd(&database_url, storage.path(), port).await;
 
     let (study_uid, series_uid) = (unique_uid(), unique_uid());
     let source_dir = tempfile::tempdir().unwrap();
@@ -332,4 +347,49 @@ async fn multiple_instances_in_one_association() {
             .await
             .unwrap();
     assert_eq!(instances, 5);
+}
+
+/// 白名单准入(v1.1 T-101):AE+IP 不在已启用设备表里的来源,C-STORE 必须被拒,
+/// 且不留任何入库痕迹。TEST_SCU 已在 start_pacsd 里批准,这里用一个陌生 AE。
+#[tokio::test]
+async fn unapproved_peer_cannot_store() {
+    let Some(database_url) = prerequisites() else {
+        return;
+    };
+    let storage = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let _server = start_pacsd(&database_url, storage.path(), port).await;
+
+    let (study_uid, series_uid, sop_uid) = (unique_uid(), unique_uid(), unique_uid());
+    let source_dir = tempfile::tempdir().unwrap();
+    let source_file = source_dir.path().join("instance.dcm");
+    ct_instance(&study_uid, &series_uid, &sop_uid)
+        .write_to_file(&source_file)
+        .expect("应能写出 DICOM 文件");
+
+    let (ok, output) = run(
+        "storescu",
+        &[
+            "-aec",
+            CALLED_AE,
+            "-aet",
+            "ROGUE_SCU",
+            "127.0.0.1",
+            &port.to_string(),
+            source_file.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !ok,
+        "未批准来源的 C-STORE 应失败,实际 storescu 却成功了:\n{output}"
+    );
+
+    let pool = pacs_db::connect(&database_url).await.unwrap();
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM instances WHERE sop_instance_uid = $1")
+            .bind(&sop_uid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 0, "被拒的影像不得入库");
 }

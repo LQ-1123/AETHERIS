@@ -61,7 +61,7 @@ fn free_port() -> u16 {
         .port()
 }
 
-fn start_pacsd(database_url: &str, storage_root: &Path, port: u16) -> ServerGuard {
+async fn start_pacsd(database_url: &str, storage_root: &Path, port: u16) -> ServerGuard {
     let http_port = free_port();
     let child = Command::new(env!("CARGO_BIN_EXE_pacsd"))
         .env("DATABASE_URL", database_url)
@@ -80,11 +80,26 @@ fn start_pacsd(database_url: &str, storage_root: &Path, port: u16) -> ServerGuar
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         if std::net::TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok() {
-            return guard;
+            break;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    panic!("pacsd 在 20 秒内没有监听 {address}");
+    if Instant::now() >= deadline {
+        panic!("pacsd 在 20 秒内没有监听 {address}");
+    }
+
+    // C-STORE/C-FIND 要求来源(AE+IP)在已启用设备白名单里。互操作测试以
+    // TEST_SCU 身份发流量,启动后先把它登记为启用设备(与 retrieve_interop 同款)。
+    let pool = pacs_db::connect(database_url)
+        .await
+        .expect("应能连接测试库");
+    let device = pacs_db::observe_device(&pool, 1, CALLING_AE, "127.0.0.1")
+        .await
+        .expect("应能登记测试设备");
+    pacs_db::set_device_status(&pool, 1, device.id, "active")
+        .await
+        .expect("应能启用测试设备");
+    guard
 }
 
 /// 造一份 CT 推给服务端,返回它的三个 UID。
@@ -189,7 +204,7 @@ async fn study_level_query_returns_the_requested_keys() {
     };
     let storage = tempfile::tempdir().unwrap();
     let port = free_port();
-    let _server = start_pacsd(&database_url, storage.path(), port);
+    let _server = start_pacsd(&database_url, storage.path(), port).await;
 
     let (study, series, sop) = (unique_uid(), unique_uid(), unique_uid());
     push_instance(port, &study, &series, &sop);
@@ -244,7 +259,7 @@ async fn wildcard_matching_on_patient_name() {
     };
     let storage = tempfile::tempdir().unwrap();
     let port = free_port();
-    let _server = start_pacsd(&database_url, storage.path(), port);
+    let _server = start_pacsd(&database_url, storage.path(), port).await;
 
     let (study, series, sop) = (unique_uid(), unique_uid(), unique_uid());
     push_instance(port, &study, &series, &sop);
@@ -296,7 +311,7 @@ async fn date_range_matching_covers_open_and_closed_forms() {
     };
     let storage = tempfile::tempdir().unwrap();
     let port = free_port();
-    let _server = start_pacsd(&database_url, storage.path(), port);
+    let _server = start_pacsd(&database_url, storage.path(), port).await;
 
     let (study, series, sop) = (unique_uid(), unique_uid(), unique_uid());
     push_instance(port, &study, &series, &sop);
@@ -354,7 +369,7 @@ async fn series_level_query_lists_series_under_a_study() {
     };
     let storage = tempfile::tempdir().unwrap();
     let port = free_port();
-    let _server = start_pacsd(&database_url, storage.path(), port);
+    let _server = start_pacsd(&database_url, storage.path(), port).await;
 
     let study = unique_uid();
     let series_uids: Vec<String> = (0..3).map(|_| unique_uid()).collect();
@@ -398,7 +413,7 @@ async fn image_level_query_lists_instances_under_a_series() {
     };
     let storage = tempfile::tempdir().unwrap();
     let port = free_port();
-    let _server = start_pacsd(&database_url, storage.path(), port);
+    let _server = start_pacsd(&database_url, storage.path(), port).await;
 
     let (study, series) = (unique_uid(), unique_uid());
     let sop_uids: Vec<String> = (0..4).map(|_| unique_uid()).collect();
@@ -442,7 +457,7 @@ async fn patient_root_supports_the_patient_level() {
     };
     let storage = tempfile::tempdir().unwrap();
     let port = free_port();
-    let _server = start_pacsd(&database_url, storage.path(), port);
+    let _server = start_pacsd(&database_url, storage.path(), port).await;
 
     let (study, series, sop) = (unique_uid(), unique_uid(), unique_uid());
     push_instance(port, &study, &series, &sop);
@@ -489,7 +504,7 @@ async fn study_root_rejects_a_patient_level_query() {
     };
     let storage = tempfile::tempdir().unwrap();
     let port = free_port();
-    let _server = start_pacsd(&database_url, storage.path(), port);
+    let _server = start_pacsd(&database_url, storage.path(), port).await;
 
     let (study, series, sop) = (unique_uid(), unique_uid(), unique_uid());
     push_instance(port, &study, &series, &sop);
@@ -550,7 +565,7 @@ async fn a_literal_percent_sign_does_not_match_everything() {
     };
     let storage = tempfile::tempdir().unwrap();
     let port = free_port();
-    let _server = start_pacsd(&database_url, storage.path(), port);
+    let _server = start_pacsd(&database_url, storage.path(), port).await;
 
     let (study, series, sop) = (unique_uid(), unique_uid(), unique_uid());
     push_instance(port, &study, &series, &sop);
@@ -596,7 +611,7 @@ async fn a_lower_level_key_at_study_level_is_ignored_with_a_warning() {
     };
     let storage = tempfile::tempdir().unwrap();
     let port = free_port();
-    let _server = start_pacsd(&database_url, storage.path(), port);
+    let _server = start_pacsd(&database_url, storage.path(), port).await;
 
     let (study, series, sop) = (unique_uid(), unique_uid(), unique_uid());
     push_instance(port, &study, &series, &sop);
@@ -662,7 +677,7 @@ async fn a_query_with_no_matches_completes_successfully() {
     };
     let storage = tempfile::tempdir().unwrap();
     let port = free_port();
-    let _server = start_pacsd(&database_url, storage.path(), port);
+    let _server = start_pacsd(&database_url, storage.path(), port).await;
 
     let responses = findscu(
         port,
@@ -685,7 +700,7 @@ async fn find_and_store_coexist_on_the_same_server() {
     };
     let storage = tempfile::tempdir().unwrap();
     let port = free_port();
-    let _server = start_pacsd(&database_url, storage.path(), port);
+    let _server = start_pacsd(&database_url, storage.path(), port).await;
 
     let echo = Command::new("echoscu")
         .args([

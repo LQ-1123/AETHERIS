@@ -85,6 +85,28 @@ impl StoreHandler for PacsStoreHandler {
         // 这里不再重新读盘解析一遍 —— 那既慢又可能与已落盘的字节不一致。
         let metadata = instance.metadata;
 
+        // 来源准入:C-STORE 与 C-MOVE/C-GET 同一实时白名单(AE+IP 必须是已启用设备)。
+        // 审批是管理动作、撤销即时生效;未批准来源在这里被拒,影像不落盘。
+        let authorized = pacs_db::is_authorized_dimse_peer(
+            &self.pool,
+            1,
+            instance.calling_ae_title,
+            &instance.remote_addr.ip().to_string(),
+        )
+        .await
+        .map_err(|error| StoreFailure::Processing(error.to_string()))?;
+        if !authorized {
+            tracing::warn!(
+                calling_ae_title = instance.calling_ae_title,
+                remote_addr = %instance.remote_addr,
+                sop_instance_uid = %metadata.instance.uid,
+                "未批准设备尝试 DICOM 存储,已拒绝"
+            );
+            return Err(StoreFailure::Refused(
+                "对端设备未获存储授权,请联系管理员审批设备".to_owned(),
+            ));
+        }
+
         let sha256: [u8; 32] = Sha256::digest(instance.file_bytes).into();
         match preflight_instance_for_institution(&self.pool, metadata, &sha256, 1)
             .await
@@ -185,6 +207,24 @@ impl StoreHandler for PacsStoreHandler {
 
 impl FindHandler for PacsStoreHandler {
     async fn find(&self, request: FindRequest<'_>) -> Result<FindResponse, FindFailure> {
+        // 查询会返回患者姓名/ID 等索引信息,来源必须与存储/检索同一实时白名单。
+        let authorized = pacs_db::is_authorized_dimse_peer(
+            &self.pool,
+            1,
+            request.calling_ae_title,
+            &request.remote_addr.ip().to_string(),
+        )
+        .await
+        .map_err(|error| FindFailure::Processing(error.to_string()))?;
+        if !authorized {
+            tracing::warn!(
+                calling_ae_title = request.calling_ae_title,
+                remote_addr = %request.remote_addr,
+                "未批准设备尝试 DICOM 查询,已拒绝"
+            );
+            return Err(FindFailure::Unsupported("对端设备未获查询授权".to_owned()));
+        }
+
         let results = pacs_db::find(&self.pool, request.query, self.find_limit)
             .await
             .map_err(|error| match error {

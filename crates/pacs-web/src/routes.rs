@@ -35,6 +35,8 @@ pub struct WebState {
     pub store: Option<Arc<pacs_store::Store>>,
     /// PACS 本机 DIMSE 节点。Router 管理端用它展示实际 AE 与监听端口。
     pub dicom_node: Option<DicomNodeConfig>,
+    /// 后台 worker 心跳注册表(/metrics、/readyz 消费)。
+    pub metrics: crate::metrics::WorkerRegistry,
 }
 
 #[derive(Clone, Debug)]
@@ -51,6 +53,7 @@ impl WebState {
             max_results: pacs_db::DEFAULT_LIMIT,
             store: None,
             dicom_node: None,
+            metrics: crate::metrics::WorkerRegistry::shared(),
         }
     }
 
@@ -61,6 +64,7 @@ impl WebState {
             max_results: pacs_db::DEFAULT_LIMIT,
             store: Some(store),
             dicom_node: None,
+            metrics: crate::metrics::WorkerRegistry::shared(),
         }
     }
 
@@ -88,6 +92,10 @@ pub fn dicomweb_routes(state: WebState, auth: Arc<AuthService>) -> Router {
             get(search_instances),
         )
         // —— WADO-RS ——
+        .route(
+            "/studies/{study_uid}/series/{series_uid}/metadata",
+            get(crate::wado::retrieve_series_metadata),
+        )
         .route(
             "/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}",
             get(crate::wado::retrieve_instance),

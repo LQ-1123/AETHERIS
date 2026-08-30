@@ -63,7 +63,7 @@ fn free_port() -> u16 {
         .port()
 }
 
-fn start_server(database_url: &str, storage_root: &Path) -> (ServerGuard, u16, u16) {
+async fn start_server(database_url: &str, storage_root: &Path) -> (ServerGuard, u16, u16) {
     let dimse_port = free_port();
     let http_port = free_port();
 
@@ -114,6 +114,18 @@ fn start_server(database_url: &str, storage_root: &Path) -> (ServerGuard, u16, u
         }
         assert!(ready, "pacsd 在 25 秒内没有监听 {address}");
     }
+
+    // C-STORE/C-FIND 要求来源(AE+IP)在已启用设备白名单里。互操作测试以
+    // TEST_SCU 身份发流量,启动后先把它登记为启用设备(与 retrieve_interop 同款)。
+    let pool = pacs_db::connect(database_url)
+        .await
+        .expect("应能连接测试库");
+    let device = pacs_db::observe_device(&pool, 1, CALLING_AE, "127.0.0.1")
+        .await
+        .expect("应能登记测试设备");
+    pacs_db::set_device_status(&pool, 1, device.id, "active")
+        .await
+        .expect("应能启用测试设备");
     (guard, dimse_port, http_port)
 }
 
@@ -244,7 +256,7 @@ async fn retrieved_instance_is_byte_identical() {
         return;
     };
     let storage = tempfile::tempdir().unwrap();
-    let (_server, dimse, http) = start_server(&database_url, storage.path());
+    let (_server, dimse, http) = start_server(&database_url, storage.path()).await;
 
     let (study, series, sop) = (unique_uid(), unique_uid(), unique_uid());
     let original = push_instance(dimse, &study, &series, &sop);
@@ -305,7 +317,7 @@ async fn metadata_excludes_pixel_data() {
         return;
     };
     let storage = tempfile::tempdir().unwrap();
-    let (_server, dimse, http) = start_server(&database_url, storage.path());
+    let (_server, dimse, http) = start_server(&database_url, storage.path()).await;
 
     let (study, series, sop) = (unique_uid(), unique_uid(), unique_uid());
     push_instance(dimse, &study, &series, &sop);
@@ -359,7 +371,7 @@ async fn frame_numbers_start_at_one() {
         return;
     };
     let storage = tempfile::tempdir().unwrap();
-    let (_server, dimse, http) = start_server(&database_url, storage.path());
+    let (_server, dimse, http) = start_server(&database_url, storage.path()).await;
 
     let (study, series, sop) = (unique_uid(), unique_uid(), unique_uid());
     push_instance(dimse, &study, &series, &sop);
@@ -414,7 +426,7 @@ async fn retrieval_endpoints_require_authentication() {
         return;
     };
     let storage = tempfile::tempdir().unwrap();
-    let (_server, dimse, http) = start_server(&database_url, storage.path());
+    let (_server, dimse, http) = start_server(&database_url, storage.path()).await;
 
     let (study, series, sop) = (unique_uid(), unique_uid(), unique_uid());
     push_instance(dimse, &study, &series, &sop);
@@ -449,7 +461,7 @@ async fn hierarchy_mismatch_returns_404() {
         return;
     };
     let storage = tempfile::tempdir().unwrap();
-    let (_server, dimse, http) = start_server(&database_url, storage.path());
+    let (_server, dimse, http) = start_server(&database_url, storage.path()).await;
 
     let (study, series, sop) = (unique_uid(), unique_uid(), unique_uid());
     push_instance(dimse, &study, &series, &sop);
@@ -502,7 +514,7 @@ async fn invalid_uids_are_rejected_with_400() {
         return;
     };
     let storage = tempfile::tempdir().unwrap();
-    let (_server, _dimse, http) = start_server(&database_url, storage.path());
+    let (_server, _dimse, http) = start_server(&database_url, storage.path()).await;
 
     let token = login(http);
     let valid = "1.2.840.10008.1.1";
@@ -526,7 +538,7 @@ async fn responses_are_cacheable() {
         return;
     };
     let storage = tempfile::tempdir().unwrap();
-    let (_server, dimse, http) = start_server(&database_url, storage.path());
+    let (_server, dimse, http) = start_server(&database_url, storage.path()).await;
 
     let (study, series, sop) = (unique_uid(), unique_uid(), unique_uid());
     push_instance(dimse, &study, &series, &sop);

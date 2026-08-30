@@ -243,12 +243,53 @@ async function browserRequestPasswordReset(serverUrl: string, username: string, 
 }
 function dicomValue(dataset: Record<string, unknown>, tag: string): unknown { return (dataset[tag] as { Value?: unknown[] } | undefined)?.Value?.[0]; }
 function dicomString(dataset: Record<string, unknown>, tag: string): string | null { const value = dicomValue(dataset, tag); return value == null ? null : String(value); }
+/** PN(DICOM JSON) 的值是 {Alphabetic/Ideographic...} 对象,取 Alphabetic;纯字符串(本地解析路径)原样返回。 */
+function dicomPersonName(dataset: Record<string, unknown>, tag: string): string | null {
+  const value = dicomValue(dataset, tag);
+  if (value == null) return null;
+  if (typeof value === 'string') return value;
+  const alphabetic = (value as { Alphabetic?: unknown }).Alphabetic;
+  return alphabetic == null ? null : String(alphabetic);
+}
 function dicomNumber(dataset: Record<string, unknown>, tag: string, fallback: number): number { const value = Number(dicomValue(dataset, tag)); return Number.isFinite(value) ? value : fallback; }
 function dicomNumbers(dataset: Record<string, unknown>, tag: string): number[] | null { const values = (dataset[tag] as { Value?: unknown[] } | undefined)?.Value?.map(Number).filter(Number.isFinite); return values?.length ? values : null; }
 function findBytes(haystack: Uint8Array, needle: Uint8Array, from = 0): number { outer: for (let i = from; i <= haystack.length - needle.length; i += 1) { for (let j = 0; j < needle.length; j += 1) if (haystack[i + j] !== needle[j]) continue outer; return i; } return -1; }
 
+/** 与 Tauri(Rust) 路径对齐：从 Window Center/Width 标签推导窗宽窗位预设；缺失时按位深兜底，
+ * 否则浏览器部署下 activateSeries 会因 window_presets 为空而拒绝打开远程序列。 */
+function windowPresetsFor(
+  dataset: Record<string, unknown>,
+  bits: 8 | 16,
+  pixelFormat: 'gray8' | 'gray16' | 'rgb8',
+): Array<{ center: number; width: number; explanation?: string | null; function: 'LINEAR' | 'LINEAR_EXACT' | 'SIGMOID' }> {
+  const voiRaw = (dicomString(dataset, '00281056') ?? 'LINEAR').toUpperCase();
+  const voiFunction = (['LINEAR', 'LINEAR_EXACT', 'SIGMOID'] as const).find((v) => v === voiRaw) ?? 'LINEAR';
+  const centers = dicomNumbers(dataset, '00281050') ?? [];
+  const widths = dicomNumbers(dataset, '00281051') ?? [];
+  const presets: Array<{ center: number; width: number; explanation?: string | null; function: 'LINEAR' | 'LINEAR_EXACT' | 'SIGMOID' }> = [];
+  const count = Math.min(centers.length, widths.length);
+  for (let i = 0; i < count; i += 1) {
+    const width = widths[i];
+    if (Number.isFinite(width) && width > 0) {
+      presets.push({ center: centers[i], width, function: voiFunction, explanation: 'DICOM 窗宽窗位' });
+    }
+  }
+  if (!presets.length) {
+    if (pixelFormat === 'rgb8') {
+      presets.push({ center: 128, width: 256, function: 'LINEAR', explanation: 'RGB 全范围兜底' });
+    } else {
+      const signed = dicomNumber(dataset, '00280103', 0) === 1;
+      const span = 1 << bits;
+      presets.push({ center: signed ? 0 : span >> 1, width: span, function: 'LINEAR', explanation: '位深全范围兜底' });
+    }
+  }
+  return presets;
+}
+
 async function browserOpenRemoteSeries(studyUid: string, seriesUid: string): Promise<SeriesMetadata> {
-  const query = (await browserRequest<Record<string, unknown>[] | undefined>('GET', `dicomweb/studies/${encodeURIComponent(studyUid)}/series/${encodeURIComponent(seriesUid)}/instances?includefield=all`)) ?? [];
+  // 序列级 WADO metadata 一次给出全量属性(BitsAllocated/Window/Position 等);
+  // QIDO 列表只回索引投影,不足以渲染。
+  const query = (await browserRequest<Record<string, unknown>[] | undefined>('GET', `dicomweb/studies/${encodeURIComponent(studyUid)}/series/${encodeURIComponent(seriesUid)}/metadata`)) ?? [];
   if (!query.length) throw new Error('该序列没有可用实例');
   const sourceFrames: Array<{ sopUid: string; frameNumber: number; dataset: Record<string, unknown> }> = [];
   for (const dataset of query) {
@@ -290,11 +331,11 @@ async function browserOpenRemoteSeries(studyUid: string, seriesUid: string): Pro
       quantitative: { unit: null, suvbw_factor: null, suvbw_status: null }, laterality: dicomString(dataset, '00200060'), view_position: dicomString(dataset, '00185101'), patient_orientation: [],
       position: position && position.length >= 3 ? [position[0], position[1], position[2]] as [number, number, number] : null,
       orientation: orientation && orientation.length >= 6 ? [orientation[0], orientation[1], orientation[2], orientation[3], orientation[4], orientation[5]] as [number, number, number, number, number, number] : null,
-      window_presets: [], spacing: { confidence: (spacing ? 'detector' : 'none') as 'detector' | 'none', source: spacing ? 'PixelSpacing' : null, description: spacing ? 'DICOM PixelSpacing' : '未提供', row_mm: spacing?.[0] ?? null, col_mm: spacing?.[1] ?? null, column_over_row: spacing ? spacing[1] / Math.max(spacing[0], 0.0001) : 1 },
+      window_presets: windowPresetsFor(dataset, bits as 8 | 16, pixelFormat), spacing: { confidence: (spacing ? 'detector' : 'none') as 'detector' | 'none', source: spacing ? 'PixelSpacing' : null, description: spacing ? 'DICOM PixelSpacing' : '未提供', row_mm: spacing?.[0] ?? null, col_mm: spacing?.[1] ?? null, column_over_row: spacing ? spacing[1] / Math.max(spacing[0], 0.0001) : 1 },
     };
   });
   const patient = {
-    patient_name: dicomString(first, '00100010'), patient_id: dicomString(first, '00100020'), patient_sex: dicomString(first, '00100040'), patient_birth_date: dicomString(first, '00100030'), study_date: dicomString(first, '00080020'), accession_number: dicomString(first, '00080050'), modality: dicomString(first, '00080060'), study_description: dicomString(first, '00081030'), series_description: dicomString(first, '0008103E'),
+    patient_name: dicomPersonName(first, '00100010'), patient_id: dicomString(first, '00100020'), patient_sex: dicomString(first, '00100040'), patient_birth_date: dicomString(first, '00100030'), study_date: dicomString(first, '00080020'), accession_number: dicomString(first, '00080050'), modality: dicomString(first, '00080060'), study_description: dicomString(first, '00081030'), series_description: dicomString(first, '0008103E'),
   };
   const metadata: SeriesMetadata = { handle, patient, study_uid: studyUid, series_uid: seriesUid, active_stack: 0, image_stacks: [{ index: 0, label: patient.modality || 'Series', frame_count: frames.length, rows, cols }], frames, warnings: [] };
   const entry = browserSeries.get(handle); if (entry) entry.metadata = metadata;
@@ -373,7 +414,7 @@ async function browserOpenLocalSeries(paths: string[]): Promise<SeriesMetadata> 
     }));
   });
   const handle = ++webSeriesHandle; browserSeries.set(handle, { studyUid: '', seriesUid: '', frames });
-  const patient = { patient_name: dicomString(dataset, '00100010'), patient_id: dicomString(dataset, '00100020'), patient_sex: dicomString(dataset, '00100040'), patient_birth_date: dicomString(dataset, '00100030'), study_date: dicomString(dataset, '00080020'), accession_number: dicomString(dataset, '00080050'), modality: dicomString(dataset, '00080060'), study_description: dicomString(dataset, '00081030'), series_description: dicomString(dataset, '0008103E') };
+  const patient = { patient_name: dicomPersonName(dataset, '00100010'), patient_id: dicomString(dataset, '00100020'), patient_sex: dicomString(dataset, '00100040'), patient_birth_date: dicomString(dataset, '00100030'), study_date: dicomString(dataset, '00080020'), accession_number: dicomString(dataset, '00080050'), modality: dicomString(dataset, '00080060'), study_description: dicomString(dataset, '00081030'), series_description: dicomString(dataset, '0008103E') };
   const position = dicomNumbers(dataset, '00200032');
   const orientation = dicomNumbers(dataset, '00200037');
   const windowCenter = dicomNumbers(dataset, '00281050');

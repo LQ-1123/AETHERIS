@@ -455,6 +455,7 @@ pub fn start_transform_worker(state: WebState) -> tokio::task::JoinHandle<()> {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
         loop {
             interval.tick().await;
+            state.metrics.beat("transform", false);
             let jobs = match pacs_db::list_runnable_jobs(&state.pool, 8).await {
                 Ok(jobs) => jobs,
                 Err(error) => {

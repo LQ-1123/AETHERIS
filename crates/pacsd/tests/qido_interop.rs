@@ -70,7 +70,7 @@ fn free_port() -> u16 {
 }
 
 /// 起一个服务端,返回 (guard, dimse_port, http_port)。
-fn start_server(database_url: &str, storage_root: &Path) -> (ServerGuard, u16, u16) {
+async fn start_server(database_url: &str, storage_root: &Path) -> (ServerGuard, u16, u16) {
     let dimse_port = free_port();
     let http_port = free_port();
 
@@ -123,6 +123,18 @@ fn start_server(database_url: &str, storage_root: &Path) -> (ServerGuard, u16, u
         }
         assert!(ready, "pacsd 在 25 秒内没有监听 {address}");
     }
+
+    // C-STORE/C-FIND 要求来源(AE+IP)在已启用设备白名单里。互操作测试以
+    // TEST_SCU 身份发流量,启动后先把它登记为启用设备(与 retrieve_interop 同款)。
+    let pool = pacs_db::connect(database_url)
+        .await
+        .expect("应能连接测试库");
+    let device = pacs_db::observe_device(&pool, 1, CALLING_AE, "127.0.0.1")
+        .await
+        .expect("应能登记测试设备");
+    pacs_db::set_device_status(&pool, 1, device.id, "active")
+        .await
+        .expect("应能启用测试设备");
     (guard, dimse_port, http_port)
 }
 
@@ -257,7 +269,7 @@ async fn every_endpoint_rejects_unauthenticated_requests() {
         return;
     };
     let storage = tempfile::tempdir().unwrap();
-    let (_server, _dimse, http) = start_server(&database_url, storage.path());
+    let (_server, _dimse, http) = start_server(&database_url, storage.path()).await;
 
     let uid = "1.2.840.10008.1.1";
     for path in [
@@ -295,7 +307,7 @@ async fn worklist_groups_dcmtk_uploads_into_patient_study_series() {
         return;
     };
     let storage = tempfile::tempdir().unwrap();
-    let (_server, dimse, http) = start_server(&database_url, storage.path());
+    let (_server, dimse, http) = start_server(&database_url, storage.path()).await;
 
     let patient_id = format!("WORKLIST-{}", unique_uid());
     let study_a = unique_uid();
@@ -345,7 +357,7 @@ async fn qido_wado_and_worklist_enforce_institution_scope() {
         return;
     };
     let storage = tempfile::tempdir().unwrap();
-    let (_server, dimse, http) = start_server(&database_url, storage.path());
+    let (_server, dimse, http) = start_server(&database_url, storage.path()).await;
 
     let patient_id = format!("TENANT-{}", unique_uid());
     let (study, series, sop) = (unique_uid(), unique_uid(), unique_uid());
@@ -413,7 +425,7 @@ async fn study_query_returns_dicom_json() {
         return;
     };
     let storage = tempfile::tempdir().unwrap();
-    let (_server, dimse, http) = start_server(&database_url, storage.path());
+    let (_server, dimse, http) = start_server(&database_url, storage.path()).await;
 
     let (study, series, sop) = (unique_uid(), unique_uid(), unique_uid());
     push_instance(dimse, &study, &series, &sop);
@@ -460,7 +472,7 @@ async fn no_matches_returns_no_content() {
         return;
     };
     let storage = tempfile::tempdir().unwrap();
-    let (_server, _dimse, http) = start_server(&database_url, storage.path());
+    let (_server, _dimse, http) = start_server(&database_url, storage.path()).await;
 
     let token = login(http);
     let response = request(
@@ -479,7 +491,7 @@ async fn hierarchical_queries_are_constrained_by_the_path() {
         return;
     };
     let storage = tempfile::tempdir().unwrap();
-    let (_server, dimse, http) = start_server(&database_url, storage.path());
+    let (_server, dimse, http) = start_server(&database_url, storage.path()).await;
 
     // 两个检查各一个序列
     let (study_a, series_a) = (unique_uid(), unique_uid());
@@ -517,7 +529,7 @@ async fn path_uid_overrides_a_conflicting_query_parameter() {
         return;
     };
     let storage = tempfile::tempdir().unwrap();
-    let (_server, dimse, http) = start_server(&database_url, storage.path());
+    let (_server, dimse, http) = start_server(&database_url, storage.path()).await;
 
     let (study_a, series_a) = (unique_uid(), unique_uid());
     let study_b = unique_uid();
@@ -550,7 +562,7 @@ async fn malformed_requests_are_rejected_with_400() {
         return;
     };
     let storage = tempfile::tempdir().unwrap();
-    let (_server, _dimse, http) = start_server(&database_url, storage.path());
+    let (_server, _dimse, http) = start_server(&database_url, storage.path()).await;
 
     let token = login(http);
     for (path, why) in [
@@ -575,7 +587,7 @@ async fn unsupported_parameters_are_announced_in_a_warning_header() {
         return;
     };
     let storage = tempfile::tempdir().unwrap();
-    let (_server, dimse, http) = start_server(&database_url, storage.path());
+    let (_server, dimse, http) = start_server(&database_url, storage.path()).await;
 
     let (study, series, sop) = (unique_uid(), unique_uid(), unique_uid());
     push_instance(dimse, &study, &series, &sop);
@@ -613,7 +625,7 @@ async fn limit_and_offset_paginate() {
         return;
     };
     let storage = tempfile::tempdir().unwrap();
-    let (_server, dimse, http) = start_server(&database_url, storage.path());
+    let (_server, dimse, http) = start_server(&database_url, storage.path()).await;
 
     let study = unique_uid();
     for _ in 0..3 {

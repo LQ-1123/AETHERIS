@@ -621,6 +621,8 @@ pub fn start_lifecycle_worker(state: WebState) -> tokio::task::JoinHandle<()> {
         let mut interval = tokio::time::interval(StdDuration::from_secs(1));
         let mut schedule_interval = tokio::time::interval(StdDuration::from_secs(60));
         loop {
+            // 生命周期任务可能长跑(清理大批文件),执行前标记忙碌,心跳超时阈值放宽
+            state.metrics.beat("lifecycle", false);
             tokio::select! {
                 _ = interval.tick() => {}
                 _ = schedule_interval.tick() => {

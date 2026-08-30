@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>AETHERIS 临床工作流泳道图</title>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root { --paper: #f4f6f6; --ink: #23303a; --muted: #4c5e6b; --soft: #74858f; --accent: #1f7f95; --link: #2e5aa8; }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: var(--paper); font-family: 'Geist','PingFang SC','Noto Sans SC',sans-serif; color: var(--ink); padding: 48px 40px 32px; }
+  .eyebrow { font-family: 'Geist Mono','PingFang SC',monospace; font-size: 11px; letter-spacing: 0.18em; color: var(--soft); text-transform: uppercase; }
+  h1 { font-family: 'Instrument Serif','Songti SC',serif; font-weight: 400; font-size: 28px; margin: 8px 0 4px; }
+  .sub { font-size: 13px; color: var(--muted); margin-bottom: 24px; }
+  svg { display: block; }
+</style>
+</head>
+<body>
+<p class="eyebrow">CLINICAL WORKFLOW · 临床工作流泳道图</p>
+<h1>从检查申请到签发报告的临床工作流</h1>
+<p class="sub">五个角色泳道：申请技师、设备与系统、质控员、报告医生、审核医生；青色虚线为退回修改回路</p>
+
+<svg viewBox="0 0 1280 660" width="1280" height="660" role="img" aria-labelledby="wf-title wf-desc" xmlns="http://www.w3.org/2000/svg">
+  <title id="wf-title">AETHERIS 临床工作流泳道图</title>
+  <desc id="wf-desc">泳道图展示五类角色协作的检查流程：技师创建检查申请，影像设备入库并自动创建质控，质控员判定，报告医生阅片撰写结构化报告并提交送审，审核医生签发或退回，签发后申请完成并计入工作量。</desc>
+  <defs>
+    <marker id="wf-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#4c5e6b"/>
+    </marker>
+    <marker id="wf-arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#1f7f95"/>
+    </marker>
+  </defs>
+  <rect width="100%" height="100%" fill="#f4f6f6"/>
+
+  <!-- lane dividers -->
+  <line x1="56" y1="168" x2="1240" y2="168" stroke="rgba(35,48,58,0.10)" stroke-width="1"/>
+  <line x1="56" y1="264" x2="1240" y2="264" stroke="rgba(35,48,58,0.10)" stroke-width="1"/>
+  <line x1="56" y1="360" x2="1240" y2="360" stroke="rgba(35,48,58,0.10)" stroke-width="1"/>
+  <line x1="56" y1="456" x2="1240" y2="456" stroke="rgba(35,48,58,0.10)" stroke-width="1"/>
+  <line x1="56" y1="72" x2="1240" y2="72" stroke="rgba(35,48,58,0.10)" stroke-width="1"/>
+  <line x1="56" y1="552" x2="1240" y2="552" stroke="rgba(35,48,58,0.10)" stroke-width="1"/>
+  <line x1="56" y1="72" x2="56" y2="552" stroke="rgba(35,48,58,0.10)" stroke-width="1"/>
+
+  <!-- lane labels -->
+  <text x="64" y="124" fill="#74858f" font-size="8" font-family="'Geist Mono','PingFang SC',monospace" letter-spacing="0.12em">技师 / 申请医生</text>
+  <text x="64" y="220" fill="#74858f" font-size="8" font-family="'Geist Mono','PingFang SC',monospace" letter-spacing="0.12em">影像设备 · 系统</text>
+  <text x="64" y="316" fill="#74858f" font-size="8" font-family="'Geist Mono','PingFang SC',monospace" letter-spacing="0.12em">质控员</text>
+  <text x="64" y="412" fill="#74858f" font-size="8" font-family="'Geist Mono','PingFang SC',monospace" letter-spacing="0.12em">报告医生</text>
+  <text x="64" y="508" fill="#74858f" font-size="8" font-family="'Geist Mono','PingFang SC',monospace" letter-spacing="0.12em">审核医生</text>
+
+  <!-- arrows -->
+  <path d="M225,152 V160 Q225,168 233,168 H367 Q375,168 375,176 V184" fill="none" stroke="#4c5e6b" stroke-width="1.2" marker-end="url(#wf-arrow)"/>
+  <path d="M375,248 V256 Q375,264 383,264 H517 Q525,264 525,272 V280" fill="none" stroke="#4c5e6b" stroke-width="1.2" marker-end="url(#wf-arrow)"/>
+  <path d="M525,344 V352 Q525,360 533,360 H667 Q675,360 675,368 V376" fill="none" stroke="#4c5e6b" stroke-width="1.2" marker-end="url(#wf-arrow)"/>
+  <path d="M740,408 H760" fill="none" stroke="#4c5e6b" stroke-width="1.2" marker-end="url(#wf-arrow)"/>
+  <path d="M805,440 V456 Q805,464 813,464 H897 Q905,464 905,472" fill="none" stroke="#4c5e6b" stroke-width="1.2" marker-end="url(#wf-arrow)"/>
+  <!-- 签发 → 完成 -->
+  <path d="M985,504 H1137 Q1145,504 1145,496 V160" fill="none" stroke="#4c5e6b" stroke-width="1.2" marker-end="url(#wf-arrow)"/>
+  <rect x="1153" y="300" width="48" height="12" rx="2" fill="#f4f6f6"/>
+  <text x="1177" y="309" fill="#74858f" font-size="8" font-family="'Geist Mono','PingFang SC',monospace" text-anchor="middle">签发</text>
+  <!-- 退回 → 作者（accent dashed） -->
+  <path d="M945,472 V452 Q945,444 937,444 H853 Q845,444 845,448 V444" fill="none" stroke="#1f7f95" stroke-width="1.2" stroke-dasharray="5,4" marker-end="url(#wf-arrow-accent)"/>
+  <rect x="852" y="424" width="80" height="12" rx="2" fill="#f4f6f6"/>
+  <text x="892" y="433" fill="#1f7f95" font-size="8" font-family="'Geist Mono','PingFang SC',monospace" text-anchor="middle">退回修改</text>
+
+  <!-- nodes -->
+  <!-- s1 创建检查申请 L1 -->
+  <rect x="160" y="88" width="130" height="64" rx="6" fill="#f4f6f6"/>
+  <rect x="160" y="88" width="130" height="64" rx="6" fill="rgba(76,94,107,0.10)" stroke="#74858f" stroke-width="1"/>
+  <text x="172" y="102" fill="rgba(116,133,143,0.80)" font-size="7" font-family="'Geist Mono','PingFang SC',monospace" letter-spacing="0.10em">01</text>
+  <text x="225" y="122" fill="#23303a" font-size="12" font-weight="600" font-family="'Geist','PingFang SC',sans-serif" text-anchor="middle">创建检查申请</text>
+  <text x="225" y="140" fill="#4c5e6b" font-size="8" font-family="'Geist Mono','PingFang SC',monospace" text-anchor="middle">模态·部位·临床指征</text>
+
+  <!-- s2 影像入库 L2 -->
+  <rect x="310" y="184" width="130" height="64" rx="6" fill="#f4f6f6"/>
+  <rect x="310" y="184" width="130" height="64" rx="6" fill="#ffffff" stroke="#23303a" stroke-width="1"/>
+  <text x="322" y="198" fill="rgba(35,48,58,0.60)" font-size="7" font-family="'Geist Mono','PingFang SC',monospace" letter-spacing="0.10em">02</text>
+  <text x="375" y="218" fill="#23303a" font-size="12" font-weight="600" font-family="'Geist','PingFang SC',sans-serif" text-anchor="middle">影像入库</text>
+  <text x="375" y="236" fill="#4c5e6b" font-size="8" font-family="'Geist Mono','PingFang SC',monospace" text-anchor="middle">DIMSE · 自动开 QC</text>
+
+  <!-- s3 质控判定 L3 -->
+  <rect x="460" y="280" width="130" height="64" rx="6" fill="#f4f6f6"/>
+  <rect x="460" y="280" width="130" height="64" rx="6" fill="#ffffff" stroke="#23303a" stroke-width="1"/>
+  <text x="472" y="294" fill="rgba(35,48,58,0.60)" font-size="7" font-family="'Geist Mono','PingFang SC',monospace" letter-spacing="0.10em">03</text>
+  <text x="525" y="314" fill="#23303a" font-size="12" font-weight="600" font-family="'Geist','PingFang SC',sans-serif" text-anchor="middle">影像质控</text>
+  <text x="525" y="332" fill="#4c5e6b" font-size="8" font-family="'Geist Mono','PingFang SC',monospace" text-anchor="middle">通过 / 异常拦截</text>
+
+  <!-- s4 阅片报告 L4 -->
+  <rect x="610" y="376" width="130" height="64" rx="6" fill="#f4f6f6"/>
+  <rect x="610" y="376" width="130" height="64" rx="6" fill="#ffffff" stroke="#23303a" stroke-width="1"/>
+  <text x="622" y="390" fill="rgba(35,48,58,0.60)" font-size="7" font-family="'Geist Mono','PingFang SC',monospace" letter-spacing="0.10em">04</text>
+  <text x="675" y="410" fill="#23303a" font-size="12" font-weight="600" font-family="'Geist','PingFang SC',sans-serif" text-anchor="middle">阅片 · 报告撰写</text>
+  <text x="675" y="428" fill="#4c5e6b" font-size="8" font-family="'Geist Mono','PingFang SC',monospace" text-anchor="middle">结构化 · 可 AI 起草</text>
+
+  <!-- s5 提交送审 L4 -->
+  <rect x="760" y="376" width="130" height="64" rx="6" fill="#f4f6f6"/>
+  <rect x="760" y="376" width="130" height="64" rx="6" fill="#ffffff" stroke="#23303a" stroke-width="1"/>
+  <text x="772" y="390" fill="rgba(35,48,58,0.60)" font-size="7" font-family="'Geist Mono','PingFang SC',monospace" letter-spacing="0.10em">05</text>
+  <text x="825" y="410" fill="#23303a" font-size="12" font-weight="600" font-family="'Geist','PingFang SC',sans-serif" text-anchor="middle">提交送审</text>
+  <text x="825" y="428" fill="#4c5e6b" font-size="8" font-family="'Geist Mono','PingFang SC',monospace" text-anchor="middle">锁定 · 待审核</text>
+
+  <!-- s6 审核签发 L5 (focal) -->
+  <rect x="860" y="472" width="130" height="64" rx="6" fill="#f4f6f6"/>
+  <rect x="860" y="472" width="130" height="64" rx="6" fill="rgba(31,127,149,0.08)" stroke="#1f7f95" stroke-width="1.2"/>
+  <text x="872" y="486" fill="rgba(31,127,149,0.80)" font-size="7" font-family="'Geist Mono','PingFang SC',monospace" letter-spacing="0.10em">06</text>
+  <text x="925" y="506" fill="#23303a" font-size="12" font-weight="600" font-family="'Geist','PingFang SC',sans-serif" text-anchor="middle">审核签发 / 退回</text>
+  <text x="925" y="524" fill="#4c5e6b" font-size="8" font-family="'Geist Mono','PingFang SC',monospace" text-anchor="middle">不可变签名版本</text>
+
+  <!-- s7 完成归档 L1 -->
+  <rect x="1080" y="88" width="130" height="64" rx="6" fill="#f4f6f6"/>
+  <rect x="1080" y="88" width="130" height="64" rx="6" fill="rgba(76,94,107,0.10)" stroke="#74858f" stroke-width="1"/>
+  <text x="1092" y="102" fill="rgba(116,133,143,0.80)" font-size="7" font-family="'Geist Mono','PingFang SC',monospace" letter-spacing="0.10em">07</text>
+  <text x="1145" y="122" fill="#23303a" font-size="12" font-weight="600" font-family="'Geist','PingFang SC',sans-serif" text-anchor="middle">申请完成</text>
+  <text x="1145" y="140" fill="#4c5e6b" font-size="8" font-family="'Geist Mono','PingFang SC',monospace" text-anchor="middle">工作量统计归档</text>
+
+  <!-- legend -->
+  <line x1="60" y1="596" x2="1220" y2="596" stroke="rgba(35,48,58,0.10)" stroke-width="0.8"/>
+  <text x="60" y="616" fill="#4c5e6b" font-size="8" font-family="'Geist Mono','PingFang SC',monospace" letter-spacing="0.14em">LEGEND</text>
+  <line x1="140" y1="613" x2="172" y2="613" stroke="#4c5e6b" stroke-width="1.2"/>
+  <text x="180" y="616" fill="#74858f" font-size="8" font-family="'Geist Mono','PingFang SC',monospace">主流程</text>
+  <line x1="260" y1="613" x2="292" y2="613" stroke="#1f7f95" stroke-width="1.2" stroke-dasharray="5,4"/>
+  <text x="300" y="616" fill="#74858f" font-size="8" font-family="'Geist Mono','PingFang SC',monospace">退回修改回路</text>
+  <rect x="440" y="605" width="24" height="16" rx="3" fill="rgba(31,127,149,0.08)" stroke="#1f7f95" stroke-width="1"/>
+  <text x="472" y="616" fill="#74858f" font-size="8" font-family="'Geist Mono','PingFang SC',monospace">关键决策节点</text>
+</svg>
+</body>
+</html>

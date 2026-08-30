@@ -408,6 +408,7 @@ pub fn start_transfer_worker(state: WebState) -> tokio::task::JoinHandle<()> {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
         loop {
             interval.tick().await;
+            state.metrics.beat("transfer", false);
             if let Err(error) = pacs_db::recover_background_jobs(&state.pool).await {
                 tracing::error!(%error, "恢复传输任务失败");
             }

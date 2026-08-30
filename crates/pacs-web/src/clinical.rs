@@ -2333,6 +2333,7 @@ async fn generate_ai_draft(
                 crate::llm::LlmError::InvalidResponse => "llm_invalid_response",
                 crate::llm::LlmError::InvalidInput => "llm_invalid_input",
                 crate::llm::LlmError::Configuration => "llm_configuration_error",
+                crate::llm::LlmError::PhiSuspected => "llm_phi_suspected",
             };
             let _ = pacs_db::complete_report_ai_run(
                 &state.pool,

@@ -19,6 +19,7 @@ pub mod hotkeys;
 pub mod ingest;
 pub mod lifecycle;
 pub mod llm;
+pub mod metrics;
 pub mod qido;
 pub mod retrieval;
 pub mod router;

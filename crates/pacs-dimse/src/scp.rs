@@ -46,6 +46,10 @@ pub enum StoreFailure {
     OutOfResources(String),
     #[error("处理失败:{0}")]
     Processing(String),
+    /// 对端来源(AE+IP)不在已启用设备名单内。用 Refused 而非 Processing:
+    /// 这不是服务端故障,发送方重试无意义,应找管理员审批设备。
+    #[error("来源设备未获批准:{0}")]
+    Refused(String),
 }
 
 impl StoreFailure {
@@ -55,6 +59,8 @@ impl StoreFailure {
             // 处理失败通常不可恢复,重试也是白搭。这个区分对发送方的重试策略有意义。
             Self::OutOfResources(_) => Status::REFUSED_OUT_OF_RESOURCES,
             Self::Processing(_) => Status::PROCESSING_FAILURE,
+            // 0x0122:来源被拒。对端会把它当配置问题而不是宕机。
+            Self::Refused(_) => Status::SOP_CLASS_NOT_SUPPORTED,
         }
     }
 }
@@ -133,6 +139,7 @@ where
                     context_id,
                     handler,
                     &calling_ae_title,
+                    remote_addr,
                 )
                 .await?;
                 continue;

@@ -2,6 +2,33 @@
 
 本项目所有值得记录的变更。
 
+## [v1.1-P0 安全与可观测性批次] — 2026-08-30
+
+依据 `v1.1-plan.md`（三维审计：安全与密钥 / 工程质量债 / 临床标准符合性）完成的第一批修复。
+
+### 安全（严重级 S-1 关闭）
+
+- DIMSE 入站访问控制：C-STORE / C-FIND 与 C-MOVE/C-GET 使用同一实时设备白名单（AE+IP 匹配已启用设备，撤销即时生效）；未批准来源收到 0x0122 拒绝且零落盘。新增回归测试 `unapproved_peer_cannot_store`。**行为变更：新设备首次推送/查询会被拒，需管理员审批为启用设备。**
+- CORS 移除 `very_permissive()` 回退：未配置 `PACS_WEB_ORIGINS` 时仅放行回环来源（localhost/127.0.0.1/[::1]），生产漏配不再全开放，本地开发不受影响。
+- LLM 报告起草加固：provider base_url 强制 HTTPS（本机回环网关例外）；出网前对自由文本做高置信 PHI 检测（18 位居民身份证含校验位、手机号、邮箱），命中拒发并落 `llm_phi_suspected` 审计码。
+
+### 可观测性
+
+- 新增 `/metrics`（Prometheus 文本）：5 个后台 worker 心跳、按类型/状态的作业队列深度、最老排队年龄。
+- `/readyz` 从仅查数据库/存储升级为同时检查 worker 心跳（空闲 120s / 忙碌 900s 阈值），worker 卡死不再误报就绪。
+
+### 浏览器部署路径修复（首次以真实后端流量验证 Web Viewer）
+
+- 浏览器路径窗宽窗位预设恒为空导致无法打开远程序列：改为从 DICOM Window Center/Width 标签推导并带位深兜底。
+- 服务端新增序列级 WADO metadata（`GET .../series/{uid}/metadata`，PS3.18 §10.4），浏览器一次取全序列几何与显示参数。
+- DICOM PN 患者名（`{Alphabetic:...}` 对象）被显示为 `[object Object]`：新增 `dicomPersonName` 正确提取。
+
+### 工程与文档
+
+- 修复 5 个 Playwright 验收脚本与当前 UI 的漂移（CA 输入框禁用态、server-url 缺失、管理台独立窗口截图）；密码重置脚本补充管理台 13 栏目逐栏截图。
+- 新增 `v1.1-plan.md`（项目现状总结 + 缺陷清单 + v1.1/v1.2/v1.3 路线图）与 `course-design/`（软件工程课程设计报告及其配图）。
+- 回归基线：全 workspace 388 个测试通过（含 8 套 DCMTK 互操作）、clippy `-D warnings` 零告警、`fmt --check` 干净。
+
 ## [v1.0.0] — 2026-08-28
 
 ### 稳定版门禁与运维

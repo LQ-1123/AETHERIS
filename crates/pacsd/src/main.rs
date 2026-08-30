@@ -310,10 +310,18 @@ async fn main() -> Result<()> {
 
 fn cors_layer(origins: &[String]) -> CorsLayer {
     if origins.is_empty() {
+        // 不再回退 very_permissive:生产漏配不等于全开放。默认仅放行回环来源
+        // (localhost/127.0.0.1/[::1],任意端口) —— 远端恶意页面的 Origin 不可能
+        // 是回环地址,而本地开发(vite :5173 → API :18443)恰好只需要它。
         tracing::warn!(
-            "PACS_WEB_ORIGINS 未设置，当前使用开发用的宽松 CORS；生产环境请显式配置允许的 Viewer 来源"
+            "PACS_WEB_ORIGINS 未设置，跨源仅允许 localhost 开发来源；生产环境请显式配置允许的 Viewer 来源"
         );
-        return CorsLayer::very_permissive();
+        return CorsLayer::new()
+            .allow_origin(AllowOrigin::predicate(
+                |origin: &HeaderValue, _parts: &Parts| is_loopback_origin(origin),
+            ))
+            .allow_methods(Any)
+            .allow_headers(Any);
     }
 
     let allowed = origins
@@ -335,6 +343,20 @@ fn cors_layer(origins: &[String]) -> CorsLayer {
         ))
         .allow_methods(Any)
         .allow_headers(Any)
+}
+
+/// Origin 是否指向本机回环(协议与端口不限)。用于未配置白名单时的默认策略。
+fn is_loopback_origin(origin: &HeaderValue) -> bool {
+    let Ok(text) = origin.to_str() else {
+        return false;
+    };
+    // 形如 scheme://host[:port];IPv6 字面量带方括号
+    let rest = match text.split_once("://") {
+        Some((_, rest)) => rest,
+        None => return false,
+    };
+    let host = rest.rsplit_once(':').map_or(rest, |(host, _)| host);
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
 }
 
 async fn request_id(mut request: Request, next: Next) -> Response {
@@ -398,6 +420,66 @@ mod cors_tests {
                 .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
                 .is_none()
         );
+    }
+
+    /// 未配置白名单时的默认策略(v1.1 T-106):只放行回环来源,不再 very_permissive。
+    #[tokio::test]
+    async fn unconfigured_cors_allows_only_loopback_origins() {
+        let app = Router::new()
+            .route("/health", axum::routing::get(|| async { StatusCode::OK }))
+            .layer(cors_layer(&[]));
+
+        for dev_origin in [
+            "http://localhost:5173",
+            "https://localhost:5173",
+            "http://127.0.0.1:4173",
+        ] {
+            let allowed = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::OPTIONS)
+                        .uri("/health")
+                        .header(header::ORIGIN, dev_origin)
+                        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                allowed.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+                Some(&HeaderValue::from_str(dev_origin).unwrap()),
+                "开发回环来源 {dev_origin} 应被放行"
+            );
+        }
+
+        for remote_origin in [
+            "https://viewer.example.com",
+            "https://evil.example",
+            "http://viewer.example.com:5173",
+        ] {
+            let rejected = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::OPTIONS)
+                        .uri("/health")
+                        .header(header::ORIGIN, remote_origin)
+                        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                rejected
+                    .headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .is_none(),
+                "未配置白名单时远程来源 {remote_origin} 不得放行"
+            );
+        }
     }
 }
 

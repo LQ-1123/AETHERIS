@@ -246,12 +246,14 @@ async fn dcmtk_move_get_and_destination_whitelist_interoperate() {
     ct_instance(&study_uid, &second_series_uid, &second_sop_uid)
         .write_to_file(&second_source_file)
         .unwrap();
-    push_instance(pacs_port, &calling_ae, &source_file);
-    push_instance(pacs_port, &calling_ae, &second_source_file);
 
+    // C-STORE 现在也要求来源白名单,推送前先批准 calling AE
     let pool = pacs_db::connect(&database_url).await.unwrap();
     pacs_db::migrate(&pool).await.unwrap();
     approve_peer(&pool, &calling_ae, None).await;
+    push_instance(pacs_port, &calling_ae, &source_file);
+    push_instance(pacs_port, &calling_ae, &second_source_file);
+
     approve_peer(&pool, &move_destination, Some(move_port)).await;
 
     let _storescp = start_storescp(&move_destination, move_output.path(), move_port);

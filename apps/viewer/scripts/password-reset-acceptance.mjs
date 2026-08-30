@@ -21,6 +21,7 @@ page.on('dialog', (dialog) => dialog.accept());
 
 try {
   await page.goto(baseUrl, { waitUntil: 'networkidle' });
+  await page.fill('#server-url', 'https://127.0.0.1:8443');
   await page.fill('#login-username', 'doctor.li');
   await page.click('#forgot-password-btn');
   await page.fill('#password-reset-password', 'correct horse battery staple');
@@ -41,7 +42,9 @@ try {
   await page.screenshot({ path: `${outputDirectory}/password-reset-submitted.png` });
 
   // 管理员首次登录、不打开任何检查时，管理控制台入口必须立即出现。
-  await page.fill('#ca-cert-path', '/tmp/acceptance-ca.pem');
+  if (await page.locator('#ca-cert-path').isEnabled()) {
+    await page.fill('#ca-cert-path', '/tmp/acceptance-ca.pem');
+  }
   await page.fill('#login-username', 'admin.wang');
   await page.fill('#login-password', 'admin-password-secure-2026');
   await page.click('#login-btn');
@@ -195,6 +198,7 @@ try {
     await adminPage.getByText(detail, { exact: false }).first().waitFor();
     assert.equal(await navigation.getAttribute('aria-current'), 'page', `${heading} 导航应处于当前状态`);
     assert.equal(await adminPage.locator('#admin-console-error').isVisible(), false, `${heading} 不应显示错误`);
+    await adminPage.screenshot({ path: `${outputDirectory}/admin-tab-${tab}.png` });
   }
   await adminPage.screenshot({ path: `${outputDirectory}/admin-workbench-final.png` });
 

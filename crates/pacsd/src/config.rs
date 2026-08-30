@@ -18,8 +18,8 @@ pub struct Config {
     pub tls_ca_cert_path: Option<PathBuf>,
     pub tls_allow_self_signed: bool,
     /// Browser Viewer origins allowed to call the Service.  An empty list
-    /// keeps the development-friendly permissive CORS behavior; production
-    /// deployments should set PACS_WEB_ORIGINS explicitly.
+    /// falls back to loopback-only origins (localhost development); production
+    /// deployments must set PACS_WEB_ORIGINS explicitly.
     pub web_origins: Vec<String>,
 }
 

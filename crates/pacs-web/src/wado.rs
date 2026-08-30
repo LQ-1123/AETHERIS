@@ -77,6 +77,87 @@ pub async fn retrieve_instance(
         .into_response())
 }
 
+/// 取回一个序列全部实例的元数据(不含像素)。
+///
+/// 浏览器查看器打开远程序列时需要整个序列的几何与显示参数
+/// (BitsAllocated/Rescale/Window/Position),而 QIDO 列表只回索引投影,
+/// 逐实例请求 metadata 又是 N 次往返。序列级 metadata 是 PS3.18 §10.4
+/// 的标准能力,一次给出全量。
+pub async fn retrieve_series_metadata(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+    Path((study, series)): Path<(String, String)>,
+) -> Result<Response, WadoError> {
+    let study = parse_uid(&study, "StudyInstanceUID")?;
+    let series = parse_uid(&series, "SeriesInstanceUID")?;
+    authorize_series(&state, &identity, series.as_str()).await?;
+    let store = state.store.as_ref().ok_or(WadoError::StorageUnavailable)?;
+    let instances = pacs_db::list_series_instances(&state.pool, study.as_str(), series.as_str())
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "序列实例列表查询失败");
+            WadoError::Internal
+        })?;
+    if instances.is_empty() {
+        return Err(WadoError::NotFound);
+    }
+    record_access(&state, identity.institution_id, study.as_str()).await;
+
+    // 路径解析走 async;把磁盘解析完的结果交给阻塞线程做纯 CPU 的解析+序列化
+    let mut resolved = Vec::with_capacity(instances.len());
+    for instance in &instances {
+        resolved.push(
+            store
+                .resolve_for_read(&instance.storage_path)
+                .await
+                .map_err(|error| classify_store_error(error, &instance.storage_path))?,
+        );
+    }
+    let json = tokio::task::spawn_blocking(move || -> Result<String, WadoError> {
+        let mut parts = Vec::with_capacity(resolved.len());
+        for path in resolved {
+            let object = FileDicomObject::open_file(&path).map_err(|error| {
+                tracing::error!(%error, path = %path.display(), "盘上的文件无法解析");
+                WadoError::Corrupt
+            })?;
+
+            let mut dataset = object.into_inner();
+            pacs_core::normalize_dataset_text(&mut dataset);
+            for tag in [
+                dicom::dictionary_std::tags::PIXEL_DATA,
+                dicom::dictionary_std::tags::FLOAT_PIXEL_DATA,
+                dicom::dictionary_std::tags::DOUBLE_FLOAT_PIXEL_DATA,
+            ] {
+                dataset.remove_element(tag);
+            }
+            parts.push(dicom_json::to_string(&dataset).map_err(|error| {
+                tracing::error!(%error, "元数据序列化失败");
+                WadoError::Corrupt
+            })?);
+        }
+        Ok(format!("[{}]", parts.join(",")))
+    })
+    .await
+    .map_err(|error| {
+        tracing::error!(%error, "序列元数据任务 panic");
+        WadoError::Corrupt
+    })??;
+
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/dicom+json"),
+            // 同一 SOP 实例的元数据不可变,可长期缓存
+            (
+                header::CACHE_CONTROL,
+                "private, max-age=31536000, immutable",
+            ),
+        ],
+        json,
+    )
+        .into_response())
+}
+
 /// 取回一个实例的元数据(不含像素)。
 ///
 /// 用途是查看器在下载像素前先拿到几何和显示参数(Rows/Columns/Rescale/Window),

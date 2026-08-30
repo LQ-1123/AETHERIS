@@ -17,7 +17,9 @@ page.on('pageerror', (error) => pageErrors.push(error.message));
 try {
   await page.goto(baseUrl, { waitUntil: 'networkidle' });
   await page.fill('#server-url', 'https://127.0.0.1:8443');
-  await page.fill('#ca-cert-path', '/tmp/acceptance-ca.pem');
+  if (await page.locator('#ca-cert-path').isEnabled()) {
+    await page.fill('#ca-cert-path', '/tmp/acceptance-ca.pem');
+  }
   await page.fill('#login-username', 'admin');
   await page.fill('#login-password', 'acceptance');
   await page.click('#login-btn');

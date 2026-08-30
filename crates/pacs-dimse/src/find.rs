@@ -29,6 +29,7 @@
 //! 但绝不能因此中止 association,那会把对端后续的查询一起打断。
 
 use std::future::Future;
+use std::net::SocketAddr;
 
 use dicom::encoding::TransferSyntaxIndex;
 use dicom::object::InMemDicomObject;
@@ -50,6 +51,8 @@ pub struct FindRequest<'a> {
     pub sop_class_uid: &'a str,
     /// 发起方 AE Title。协议不认证,只作审计线索。
     pub calling_ae_title: &'a str,
+    /// TCP peer address。查询会返回患者索引信息,来源必须过设备白名单。
+    pub remote_addr: SocketAddr,
 }
 
 /// 查询结果。
@@ -100,6 +103,7 @@ pub async fn handle_find<S, H>(
     presentation_context_id: u8,
     handler: &H,
     calling_ae_title: &str,
+    remote_addr: SocketAddr,
 ) -> Result<(), MessageError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -167,6 +171,7 @@ where
             query: &query,
             sop_class_uid: &sop_class_uid,
             calling_ae_title,
+            remote_addr,
         })
         .await
     {

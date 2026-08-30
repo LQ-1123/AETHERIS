@@ -636,6 +636,7 @@ pub fn start_worker(state: WebState) -> tokio::task::JoinHandle<()> {
         let mut interval = tokio::time::interval(StdDuration::from_secs(1));
         loop {
             interval.tick().await;
+            state.metrics.beat("route", false);
             match pacs_db::claim_background_job(
                 &state.pool,
                 JobKind::Route,

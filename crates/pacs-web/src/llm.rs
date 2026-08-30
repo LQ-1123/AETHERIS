@@ -215,7 +215,10 @@ fn master_key() -> Result<[u8; 32], LlmError> {
 
 fn normalize_base_url(raw: &str) -> Option<Url> {
     let mut url = Url::parse(raw).ok()?;
-    if !matches!(url.scheme(), "https" | "http") {
+    // 报告文本与 API Key 都要走 TLS;明文 http 仅对本机回环网关放行
+    // (Ollama/LM Studio 等本地推理默认 http://127.0.0.1)。
+    let loopback_host = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if url.scheme() != "https" && !(url.scheme() == "http" && loopback_host) {
         return None;
     }
     url.host_str()?;
@@ -261,6 +264,8 @@ pub enum LlmError {
     UpstreamStatus(u16),
     #[error("LLM 返回内容无法解析为报告草稿")]
     InvalidResponse,
+    #[error("输入文本疑似包含患者身份信息，已拒绝发送")]
+    PhiSuspected,
 }
 
 #[derive(Debug, Deserialize)]
@@ -316,6 +321,12 @@ fn model_input(payload: &Value) -> Result<Value, LlmError> {
             if text.is_empty() {
                 continue;
             }
+            // 出网前的高置信 PHI 兜底:结构化投影已排除患者字段,但医生在自由
+            // 文本框里仍可能手写身份证号/手机号/邮箱。宁可拒绝起草也不外泄。
+            if let Some(kind) = suspected_phi_kind(&text) {
+                tracing::warn!(field = %key, kind, "自由文本疑似包含患者身份信息,已拒绝发送给 LLM");
+                return Err(LlmError::PhiSuspected);
+            }
             fields.push(json!({
                 "label": field.get("label").and_then(Value::as_str).unwrap_or(field_id),
                 "value": text,
@@ -334,6 +345,64 @@ fn model_input(payload: &Value) -> Result<Value, LlmError> {
         "selected_impression": sections.iter().filter(|section| section.get("id") == Some(&json!("impression"))).cloned().collect::<Vec<_>>(),
         "selected_recommendation": sections.iter().filter(|section| section.get("id") == Some(&json!("recommendation"))).cloned().collect::<Vec<_>>(),
     }))
+}
+
+/// 自由文本里的高置信 PHI 检测。只做误报率可忽略的模式:居民身份证号(18 位)、
+/// 手机号(1[3-9] 开头 11 位)、邮箱地址。中文姓名没有可靠特征,强行匹配会
+/// 把正常影像描述拦下来 —— 姓名级防护由结构化投影(根本不传患者字段)承担。
+fn suspected_phi_kind(text: &str) -> Option<&'static str> {
+    // 身份证:6 位地区码 + 8 位出生日期 + 3 位顺序码 + 校验位(数字或 X)
+    let mut id_candidates = text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|part| part.len() == 18);
+    if id_candidates.any(is_plausible_resident_id) {
+        return Some("resident_id");
+    }
+    // 手机号:前后都不是数字的 1[3-9]xxxxxxxx
+    let mut phone_candidates = text
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|p| (11..=13).contains(&p.len()));
+    if phone_candidates.any(|p| {
+        p.len() == 11
+            && p.starts_with('1')
+            && p.as_bytes()[1].is_ascii_digit()
+            && (b'3'..=b'9').contains(&p.as_bytes()[1])
+    }) {
+        return Some("phone");
+    }
+    if text.contains('@')
+        && text
+            .split_whitespace()
+            .any(|word| word.contains('@') && word.contains('.'))
+    {
+        return Some("email");
+    }
+    None
+}
+
+/// 粗校验 18 位身份证:出生日期段必须是合法年月日,校验位按 GB 11643 计算。
+fn is_plausible_resident_id(part: &str) -> bool {
+    let bytes = part.as_bytes();
+    if bytes.len() != 18 || !bytes[..17].iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let digits: Vec<u8> = bytes[..17].iter().map(|b| b - b'0').collect();
+    let year: i32 = digits[6..10]
+        .iter()
+        .fold(0, |acc, d| acc * 10 + i32::from(*d));
+    let month = digits[10] * 10 + digits[11];
+    let day = digits[12] * 10 + digits[13];
+    if !(1900..=2100).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return false;
+    }
+    const WEIGHTS: [u8; 17] = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2];
+    const CHECK: &[u8; 11] = b"10X98765432";
+    let sum: u32 = digits
+        .iter()
+        .zip(WEIGHTS)
+        .map(|(d, w)| u32::from(*d) * u32::from(w))
+        .sum();
+    CHECK[(sum % 11) as usize] == bytes[17].to_ascii_uppercase()
 }
 
 fn render_value(field: &Value, value: &Value) -> String {
@@ -513,5 +582,48 @@ mod tests {
         assert!(serialized.contains("未见异常"));
         assert!(!serialized.contains("不应发送"));
         assert!(!serialized.contains("1.2.3"));
+    }
+
+    /// v1.1 T-106:明文 http 仅放行本机回环网关,远程 provider 必须 HTTPS。
+    #[test]
+    fn plaintext_http_is_rejected_for_remote_providers() {
+        assert!(
+            normalize_base_url("http://127.0.0.1:9000/v1").is_some(),
+            "本机回环网关应放行"
+        );
+        assert!(
+            normalize_base_url("http://localhost:11434/v1").is_some(),
+            "localhost 网关应放行"
+        );
+        assert!(
+            normalize_base_url("http://api.deepseek.com/v1").is_none(),
+            "远程明文必须拒绝"
+        );
+        assert!(
+            normalize_base_url("https://api.deepseek.com/v1").is_some(),
+            "HTTPS 应放行"
+        );
+    }
+
+    /// v1.1 T-106:自由文本里的身份证/手机号/邮箱在出网前被拦下。
+    #[test]
+    fn phi_patterns_are_detected_in_free_text() {
+        assert_eq!(
+            suspected_phi_kind("身份证 11010519491231002X"),
+            Some("resident_id")
+        );
+        assert_eq!(suspected_phi_kind("联系 13800138000 复查"), Some("phone"));
+        assert_eq!(
+            suspected_phi_kind("邮箱 zhang.san@example.com"),
+            Some("email")
+        );
+        // 正常影像描述不得误伤
+        assert_eq!(
+            suspected_phi_kind("双肺纹理增粗,可见 12 mm 结节,边界清。"),
+            None
+        );
+        assert_eq!(suspected_phi_kind("随访 3-6 个月复查 CT。"), None);
+        // 18 位但校验位/生日不合法的数字串不算身份证
+        assert_eq!(suspected_phi_kind("000000000000000000"), None);
     }
 }

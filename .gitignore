@@ -61,3 +61,7 @@ temp/readme-preview/
 # Playwright 验收截图（可重建）
 temp/playwright/
 backups/
+
+# v1.1 冻结批次新增
+.video_agent/
+course-design/report/node_modules/
