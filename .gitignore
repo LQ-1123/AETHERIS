@@ -1,67 +1,60 @@
-temp/*-acceptance/
-temp/dcmtk-v1.0/
-__pycache__/
-*.pyc
-venv/
-.venv/
-*.pth
-*.h5
-*.ckpt
-data/
-*.dcm
-.DS_Store
+
+# Playwright 验收截图（可重建）
 # Rust
-target/
-**/target/
-
+# v1.1 冻结批次新增
 # 前端
-node_modules/
-dist/
-apps/viewer/src-tauri/ai-plugins/
-apps/viewer/src-tauri/local-stack/
-
 # 医学影像(补充格式)
+# 密钥与日志
+# 工具的本机配置(权限白名单因人而异,不进仓库;.claude/plans/ 要提交)
+# 打包产物与归档
+# 本机工具缓存与临时产物
+# 集中归档的本机构建缓存、打包成品与生成物
+**/target/
+*.ckpt
+*.dcm
+*.dmg
+*.h5
+*.key
+*.log
+*.mha
 *.nii
 *.nii.gz
 *.nrrd
-*.mha
 *.onnx
-datasets/
-
-# 密钥与日志
-.env
-.env.service
-*.log
-*.key
 *.pem
-
-# 工具的本机配置(权限白名单因人而异,不进仓库;.claude/plans/ 要提交)
-.claude/settings.local.json
-
-# 打包产物与归档
-*.dmg
-*.zip
+*.pth
+*.pyc
 *.tar.gz
 *.tgz
-packaging/windows/output/
-
-# 本机工具缓存与临时产物
+*.zip
+.DS_Store
+.claude/settings.local.json
 .dsh-*
+.env
+.env.service
+.mimosa/
+.v2c/
+.venv/
+.video_agent/
+__pycache__/
+apps/viewer/src-tauri/ai-plugins/
+apps/viewer/src-tauri/local-stack/
 artifacts/
-viz/
-
-# 集中归档的本机构建缓存、打包成品与生成物
-temp/generated/
+backups/
+course-design/report/node_modules/
+data/
+datasets/
+dist/
+node_modules/
+packaging/windows/output/
+target/
 temp/*-acceptance/
 temp/acceptance/
+temp/dcmtk-v1.0/
 temp/exam-request-workload-checklist/
-temp/release-0.3.0/
-temp/readme-preview/
-
-# Playwright 验收截图（可重建）
+temp/generated/
 temp/playwright/
-backups/
-
-# v1.1 冻结批次新增
-.video_agent/
-course-design/report/node_modules/
+temp/readme-preview/
+temp/release-0.3.0/
+venv/
+viz/

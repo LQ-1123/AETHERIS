@@ -2,6 +2,12 @@
 
 本项目所有值得记录的变更。
 
+## [v1.1.0] — 2026-08-30
+
+首个发布版安装包（完整 AETHERIS Service 安装包 + 独立 Remote Viewer 安装包），内容为 v1.0.0 基线加上 v1.1-P0 安全与可观测性批次（见下节）。
+
+- 修复 CI：`PACS_JWT_SECRET` 缺失导致 `institution_review_setting_is_persistent_and_admin_only` 测试 500 失败（本地 `.env` 有而 CI 无，现于 workflow env 显式提供）。
+
 ## [v1.1-P0 安全与可观测性批次] — 2026-08-30
 
 依据 `v1.1-plan.md`（三维审计：安全与密钥 / 工程质量债 / 临床标准符合性）完成的第一批修复。
