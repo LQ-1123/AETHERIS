@@ -34,11 +34,17 @@ pub async fn open_report_window(
         WebviewUrl::App("index.html?mode=report".into()),
     )
     .title("诊断报告")
-    .inner_size(470.0, 800.0)
+    .inner_size(980.0, 820.0)
     .min_inner_size(400.0, 560.0)
     .resizable(true)
     .build()
     .map_err(|error| error.to_string())?;
+    let app_handle = app.clone();
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            let _ = app_handle.emit_to("main", "report-window-closed", ());
+        }
+    });
     // 报告窗启动后自行 get_report_context 拉取，这里不再推送，避免监听未就绪。
     let _ = window.emit("report-context", &context);
     Ok(())

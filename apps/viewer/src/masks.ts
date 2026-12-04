@@ -247,7 +247,7 @@ export function paintMaskStroke(
   }
 }
 
-export function encodeMaskRle(mask: Uint8Array): Uint8Array {
+export function encodeMaskRleRuns(mask: Uint8Array): number[] {
   if (!mask.length) throw new Error('Mask 不能为空');
   const runs: number[] = [];
   let expected = 0;
@@ -263,6 +263,11 @@ export function encodeMaskRle(mask: Uint8Array): Uint8Array {
     }
   }
   runs.push(count);
+  return runs;
+}
+
+export function encodeMaskRle(mask: Uint8Array): Uint8Array {
+  const runs = encodeMaskRleRuns(mask);
   const encoded = new Uint8Array(runs.length * 4);
   const view = new DataView(encoded.buffer);
   runs.forEach((run, index) => view.setUint32(index * 4, run, true));

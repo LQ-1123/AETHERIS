@@ -295,6 +295,7 @@ async fn existing_study_request_uses_server_patient_and_is_created_atomically() 
             request_type: "增强",
             clinical_indication: "胸痛，排除肺栓塞",
             scheduled_at: None,
+            ..Default::default()
         },
     )
     .await
@@ -321,6 +322,7 @@ async fn existing_study_request_uses_server_patient_and_is_created_atomically() 
             request_type: "平扫",
             clinical_indication: "重复申请不得写入",
             scheduled_at: None,
+            ..Default::default()
         },
     )
     .await;
@@ -352,8 +354,92 @@ async fn existing_study_request_uses_server_patient_and_is_created_atomically() 
             request_type: "平扫",
             clinical_indication: "空检查不可申请",
             scheduled_at: None,
+            ..Default::default()
         },
     )
     .await;
     assert!(matches!(empty_result, Err(pacs_db::DbError::NotFound)));
+}
+
+#[tokio::test]
+async fn exam_request_for_study_can_bind_and_update_patient() {
+    let Some(pool) = pool().await else { return };
+    let suffix = Uuid::new_v4();
+    let technician: i64 = sqlx::query_scalar(
+        "INSERT INTO users(institution_id,username,password_hash,role) VALUES(1,$1,'x','technician') RETURNING id",
+    )
+    .bind(format!("bind-tech-{suffix}"))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let placeholder_pid = format!("UNBOUND-{suffix}");
+    let placeholder_pk: i64 = sqlx::query_scalar(
+        "INSERT INTO patients(institution_id,patient_id,patient_name,name_normalized) VALUES(1,$1,'','') RETURNING id",
+    )
+    .bind(&placeholder_pid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let study_uid = format!("1.2.826.0.1.3680043.9.8820.{}", suffix.simple());
+    let study_fk: i64 = sqlx::query_scalar(
+        "INSERT INTO studies(institution_id,patient_fk,study_instance_uid,study_date,description) VALUES(1,$1,$2,CURRENT_DATE,'设备直传未建档') RETURNING id",
+    )
+    .bind(placeholder_pk)
+    .bind(&study_uid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let series_fk: i64 = sqlx::query_scalar(
+        "INSERT INTO series(study_fk,series_instance_uid,modality,body_part_examined) VALUES($1,$2,'CT','HEAD') RETURNING id",
+    )
+    .bind(study_fk)
+    .bind(format!("1.2.826.0.1.3680043.9.8821.{}", suffix.simple()))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO instances(series_fk,sop_instance_uid,transfer_syntax_uid,storage_path,file_size,file_sha256,logical_instance_id) VALUES($1,$2,'1.2.840.10008.1.2.1','exam/unbound.dcm',1,'\\x00',gen_random_uuid())",
+    )
+    .bind(series_fk)
+    .bind(format!("1.2.826.0.1.3680043.9.8822.{}", suffix.simple()))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let real_pid = format!("REAL-{suffix}");
+    let created = pacs_db::create_exam_request_for_study(
+        &pool,
+        1,
+        technician,
+        &study_uid,
+        pacs_db::ExistingStudyExamRequestInput {
+            modality: "CT",
+            body_part: "头颅",
+            request_type: "平扫",
+            clinical_indication: "头晕待查",
+            scheduled_at: None,
+            patient_id: Some(&real_pid),
+            patient_name: Some("孙业德"),
+            patient_sex: Some("M"),
+            patient_birth_date: chrono::NaiveDate::from_ymd_opt(1972, 5, 18),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(created.patient_id, real_pid);
+    assert_eq!(created.patient_name, "孙业德");
+    assert_eq!(created.patient_sex.as_deref(), Some("M"));
+    assert_eq!(
+        created.patient_birth_date.unwrap().to_string(),
+        "1972-05-18"
+    );
+
+    let bound_patient_id: String = sqlx::query_scalar(
+        "SELECT p.patient_id FROM studies st JOIN patients p ON p.id=st.patient_fk WHERE st.id=$1",
+    )
+    .bind(study_fk)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(bound_patient_id, real_pid);
 }

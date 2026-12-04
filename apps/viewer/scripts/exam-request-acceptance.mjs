@@ -89,9 +89,6 @@ try {
 async function login(page, username, navigate = true) {
   if (navigate) await page.goto(baseUrl, { waitUntil: 'networkidle' });
   await page.fill('#server-url', 'https://127.0.0.1:8443');
-  if (await page.locator('#ca-cert-path').isEnabled()) {
-    await page.fill('#ca-cert-path', '/tmp/acceptance-ca.pem');
-  }
   await page.fill('#login-username', username);
   await page.fill('#login-password', 'acceptance-password');
   await page.click('#login-btn');

@@ -1005,16 +1005,17 @@ export interface ExamRequestInput {
   scheduledAt: string | null;
 }
 
-/** 为已入库检查开具申请单时可编辑的字段。
- *
- * 患者快照和目标检查由服务端根据 Study UID 读取，不能由客户端覆盖。
- */
+/** 为已入库检查开具申请单时可填写的字段（含未建档影像的患者补全/重绑定信息）。 */
 export interface ExistingStudyExamRequestInput {
   modality: string;
   bodyPart: string;
   requestType: string;
   clinicalIndication: string;
   scheduledAt: string | null;
+  patientId?: string | null;
+  patientName?: string | null;
+  patientSex?: string | null;
+  patientBirthDate?: string | null;
 }
 
 export interface ExamRequestStudyCandidate {

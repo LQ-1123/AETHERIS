@@ -335,7 +335,11 @@ export function installQueueAcceptanceMock(): void {
   const originalFetch = window.fetch.bind(window);
   window.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input.toString();
-    if (url.startsWith('pacs-frame://')) {
+    if (
+      url.startsWith('pacs-frame://')
+      || url.startsWith('http://pacs-frame.localhost/')
+      || url.startsWith('https://pacs-frame.localhost/')
+    ) {
       return Promise.resolve(new Response(new Uint8Array([
         240, 80, 80, 80, 200, 240, 80, 80, 240, 240, 200, 80,
       ]), { status: 200, headers: { 'Content-Type': 'application/octet-stream' } }));

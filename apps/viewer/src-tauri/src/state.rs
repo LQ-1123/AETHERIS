@@ -14,8 +14,8 @@ use pacs_core::geometry::{SliceInput, Vec3, group_slices_by_orientation, sort_sl
 use pacs_core::spacing::{Confidence, PixelSpacing, Source, resolve};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration as StdDuration, Instant};
@@ -47,6 +47,8 @@ struct LoadedSeries {
     identity: SeriesIdentity,
     image_stacks: Vec<LoadedImageStack>,
     mpr: Option<Arc<Volume>>,
+    is_nifti: bool,
+    source_paths: Vec<PathBuf>,
     /// 远程序列的下载目录。句柄关闭时随 `LoadedSeries` 一起删除。
     _temporary_directory: Option<tempfile::TempDir>,
 }
@@ -83,6 +85,7 @@ struct LoadedFrame {
     sop_instance_uid: Option<String>,
     path: PathBuf,
     source_frame: u32,
+    memory_bytes: Option<Arc<Vec<u8>>>,
     pipeline: Pipeline,
     rows: u32,
     cols: u32,
@@ -93,6 +96,25 @@ struct LoadedFrame {
     orientation: Option<[f64; 6]>,
     row_spacing_mm: Option<f64>,
     col_spacing_mm: Option<f64>,
+}
+
+pub struct ExportSeriesData {
+    pub is_nifti: bool,
+    pub source_paths: Vec<PathBuf>,
+    pub frames: Vec<ExportFrameData>,
+}
+
+pub struct ExportFrameData {
+    pub bytes: Vec<u8>,
+    pub rows: u32,
+    pub cols: u32,
+    pub bits_allocated: u16,
+    pub pixel_format: PixelFormat,
+    pub pipeline: Pipeline,
+    pub position: Option<[f64; 3]>,
+    pub orientation: Option<[f64; 6]>,
+    pub row_spacing_mm: Option<f64>,
+    pub col_spacing_mm: Option<f64>,
 }
 
 struct ParsedFile {
@@ -236,7 +258,7 @@ impl PixelFormat {
         }
     }
 
-    fn is_grayscale(self) -> bool {
+    pub fn is_grayscale(self) -> bool {
         !matches!(self, Self::Rgb8)
     }
 }
@@ -303,11 +325,26 @@ impl ViewerState {
         paths: Vec<PathBuf>,
         temporary_directory: Option<tempfile::TempDir>,
     ) -> Result<SeriesMetadata, ViewerError> {
-        if paths.is_empty() {
+        let expanded = expand_input_paths(paths)?;
+        if expanded.is_empty() {
             return Err(ViewerError::EmptySelection);
         }
 
-        let parsed = paths
+        let nifti_paths: Vec<&PathBuf> = expanded
+            .iter()
+            .filter(|path| crate::nifti::is_nifti_path(path))
+            .collect();
+        if !nifti_paths.is_empty() {
+            if expanded.len() > 1 {
+                return Err(ViewerError::Unsupported(
+                    "一次仅支持打开一个 NIfTI (.nii/.nii.gz) 文件，不能与多文件混选".to_owned(),
+                ));
+            }
+            return self.open_nifti_file(&expanded[0], temporary_directory);
+        }
+
+        let source_paths = expanded.clone();
+        let parsed = expanded
             .into_iter()
             .map(parse_file)
             .collect::<Result<Vec<_>, _>>()?;
@@ -345,12 +382,167 @@ impl ViewerState {
             identity,
             image_stacks,
             mpr: None,
+            is_nifti: false,
+            source_paths,
             _temporary_directory: temporary_directory,
         };
         let metadata = loaded.metadata(handle, 0)?;
         inner.series.insert(handle, loaded);
 
         Ok(metadata)
+    }
+
+    fn open_nifti_file(
+        &self,
+        path: &Path,
+        temporary_directory: Option<tempfile::TempDir>,
+    ) -> Result<SeriesMetadata, ViewerError> {
+        let loaded_nifti = crate::nifti::load_nifti(path)?;
+        if loaded_nifti.slices.is_empty() {
+            return Err(ViewerError::Unsupported(
+                "NIfTI 文件不含任何切片".to_owned(),
+            ));
+        }
+        let rows = loaded_nifti.slices[0].rows;
+        let cols = loaded_nifti.slices[0].cols;
+        let slice_count = u32::try_from(loaded_nifti.slices.len())
+            .map_err(|_| ViewerError::Unsupported("NIfTI 切片数超出范围".to_owned()))?;
+
+        let mut frames = Vec::with_capacity(loaded_nifti.slices.len());
+        let mut frame_metadata = Vec::with_capacity(loaded_nifti.slices.len());
+        for (idx, slice) in loaded_nifti.slices.into_iter().enumerate() {
+            let logical_index = idx as u32;
+            let frame_key = format!("nifti-0-{idx}#1");
+            frame_metadata.push(FrameMetadata {
+                logical_index,
+                frame_key: frame_key.clone(),
+                sop_instance_uid: None,
+                source_frame: 1,
+                instance_number: Some(slice.instance_number),
+                rows: slice.rows,
+                cols: slice.cols,
+                bits_allocated: slice.bits_allocated,
+                pixel_format: slice.pixel_format,
+                photometric_interpretation: slice.photometric_interpretation,
+                cine_rate_fps: None,
+                quantitative: QuantitativeInfo {
+                    unit: slice.pipeline.modality_lut.unit.map(str::to_owned),
+                    suvbw_factor: None,
+                    suvbw_status: None,
+                },
+                laterality: None,
+                view_position: None,
+                patient_orientation: Vec::new(),
+                position: Some(slice.position),
+                orientation: Some(slice.orientation),
+                window_presets: window_presets(&slice.pipeline),
+                spacing: spacing_info(slice.spacing),
+            });
+            let row_sp = physical_spacing(slice.spacing).map(|s| s.0);
+            let col_sp = physical_spacing(slice.spacing).map(|s| s.1);
+            frames.push(LoadedFrame {
+                frame_key,
+                sop_instance_uid: None,
+                path: path.to_path_buf(),
+                source_frame: 1,
+                memory_bytes: Some(slice.bytes),
+                pipeline: slice.pipeline,
+                rows: slice.rows,
+                cols: slice.cols,
+                bits_allocated: slice.bits_allocated,
+                pixel_format: slice.pixel_format,
+                quantitative: QuantitativeInfo {
+                    unit: None,
+                    suvbw_factor: None,
+                    suvbw_status: None,
+                },
+                position: Some(slice.position),
+                orientation: Some(slice.orientation),
+                row_spacing_mm: row_sp,
+                col_spacing_mm: col_sp,
+            });
+        }
+
+        let stack = LoadedImageStack {
+            summary: ImageStackMetadata {
+                index: 0,
+                label: format!("NIfTI 体积 · {slice_count} 层"),
+                frame_count: slice_count,
+                rows,
+                cols,
+            },
+            frames,
+            frame_metadata,
+            warnings: loaded_nifti.warnings,
+        };
+        let identity = SeriesIdentity {
+            patient: loaded_nifti.patient,
+            study_uid: None,
+            series_uid: None,
+        };
+
+        let mut inner = self.lock();
+        let handle = inner.next_handle;
+        inner.next_handle = inner
+            .next_handle
+            .checked_add(1)
+            .ok_or_else(|| ViewerError::Unsupported("打开的序列句柄已经耗尽".to_owned()))?;
+        let loaded = LoadedSeries {
+            identity,
+            image_stacks: vec![stack],
+            mpr: None,
+            is_nifti: true,
+            source_paths: vec![path.to_path_buf()],
+            _temporary_directory: temporary_directory,
+        };
+        let metadata = loaded.metadata(handle, 0)?;
+        inner.series.insert(handle, loaded);
+        Ok(metadata)
+    }
+
+    pub fn export_series_data(
+        &self,
+        handle: SeriesHandle,
+        stack_index: u32,
+    ) -> Result<ExportSeriesData, ViewerError> {
+        let (is_nifti, source_paths, frames) = {
+            let inner = self.lock();
+            let series = inner
+                .series
+                .get(&handle)
+                .ok_or(ViewerError::UnknownHandle(handle))?;
+            let stack = series
+                .image_stacks
+                .get(stack_index as usize)
+                .ok_or(ViewerError::UnknownImageStack { stack_index })?;
+            (
+                series.is_nifti,
+                series.source_paths.clone(),
+                stack.frames.clone(),
+            )
+        };
+
+        let mut export_frames = Vec::with_capacity(frames.len());
+        for (idx, frame) in frames.into_iter().enumerate() {
+            let bytes = self.get_frame_bytes(handle, stack_index, idx as u32)?;
+            export_frames.push(ExportFrameData {
+                bytes,
+                rows: frame.rows,
+                cols: frame.cols,
+                bits_allocated: frame.bits_allocated,
+                pixel_format: frame.pixel_format,
+                pipeline: frame.pipeline,
+                position: frame.position,
+                orientation: frame.orientation,
+                row_spacing_mm: frame.row_spacing_mm,
+                col_spacing_mm: frame.col_spacing_mm,
+            });
+        }
+        Ok(ExportSeriesData {
+            is_nifti,
+            source_paths,
+            frames: export_frames,
+        })
     }
 
     pub fn select_image_stack(
@@ -408,9 +600,12 @@ impl ViewerState {
                     "AI 分割要求所有切片尺寸一致".to_owned(),
                 ));
             }
-            if frame.source_frame != 1 || !paths.insert(frame.path.clone()) {
+            if frame.memory_bytes.is_some()
+                || frame.source_frame != 1
+                || !paths.insert(frame.path.clone())
+            {
                 return Err(ViewerError::Unsupported(
-                    "当前 AI Worker 暂不支持多帧 DICOM".to_owned(),
+                    "当前 AI Worker 仅支持单帧本地 DICOM 序列".to_owned(),
                 ));
             }
             if frame.position.is_none()
@@ -499,6 +694,10 @@ impl ViewerState {
                 .collect::<Vec<_>>();
             (requested, neighbours)
         };
+
+        if let Some(memory) = requested.memory_bytes {
+            return Ok(memory.as_ref().clone());
+        }
 
         let mut object =
             open_file(&requested.path).map_err(|e| ViewerError::Dicom(e.to_string()))?;
@@ -1217,6 +1416,7 @@ fn build_loaded_image_stack(
                 sop_instance_uid: file.sop_uid.clone(),
                 path: file.path.clone(),
                 source_frame,
+                memory_bytes: None,
                 pipeline: file.pipeline.clone(),
                 rows: file.rows,
                 cols: file.cols,
@@ -1270,6 +1470,64 @@ fn image_stack_label(normal: Option<Vec3>, frame_count: u32) -> String {
         }
     });
     format!("{plane} · {frame_count} 帧")
+}
+
+fn is_ignored_dir_entry(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+        return true;
+    };
+    if name.starts_with('.') || name.eq_ignore_ascii_case("DICOMDIR") {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".txt")
+        || lower.ends_with(".json")
+        || lower.ends_with(".xml")
+        || lower.ends_with(".md")
+        || lower.ends_with(".log")
+        || lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".zip")
+}
+
+fn collect_dir_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), ViewerError> {
+    let mut entries = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        if path.is_dir() {
+            let hidden = path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .is_some_and(|name| name.starts_with('.'));
+            if !hidden {
+                collect_dir_files(&path, out)?;
+            }
+        } else if path.is_file() && !is_ignored_dir_entry(&path) {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn expand_input_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, ViewerError> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for path in paths {
+        if path.is_dir() {
+            let mut nested = Vec::new();
+            collect_dir_files(&path, &mut nested)?;
+            for item in nested {
+                if seen.insert(item.clone()) {
+                    out.push(item);
+                }
+            }
+        } else if seen.insert(path.clone()) {
+            out.push(path);
+        }
+    }
+    Ok(out)
 }
 
 fn parse_file(path: PathBuf) -> Result<ParsedFile, ViewerError> {

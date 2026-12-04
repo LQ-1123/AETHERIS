@@ -9,9 +9,11 @@
 
 mod ai;
 mod commands;
+mod export;
 #[cfg(not(feature = "remote-only"))]
 mod local;
 mod mpr;
+mod nifti;
 mod protocol;
 mod remote;
 mod report_window;
@@ -111,6 +113,7 @@ fn main() {
             commands::list_admin_report_template_versions,
             commands::list_reports,
             commands::list_study_qc,
+            commands::get_study_qc,
             commands::update_study_qc,
             commands::create_report,
             commands::update_report_draft,
@@ -181,6 +184,7 @@ fn main() {
             commands::open_remote_series,
             commands::cancel_remote_download,
             commands::export_from_pacs,
+            commands::export_series_format,
             commands::cancel_transfer,
             commands::router_get,
             commands::router_write,

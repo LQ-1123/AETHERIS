@@ -24,10 +24,6 @@ try {
   assert.equal(await page.locator('#import-menu').count(), 0, '不应保留本地上传入库入口');
   assert.equal((await page.locator('#open-btn').innerText()).includes('本地打开'), true, '本地阅片入口应明确标注为本地打开');
   await page.fill('#server-url', 'https://127.0.0.1:8443');
-  // 浏览器部署使用标准 TLS 证书，CA 输入框为禁用态；仅 Tauri 运行时可填
-  if (await page.locator('#ca-cert-path').isEnabled()) {
-    await page.fill('#ca-cert-path', '/tmp/acceptance-ca.pem');
-  }
   await page.fill('#login-username', 'admin');
   await page.fill('#login-password', 'acceptance');
   await page.click('#login-btn');

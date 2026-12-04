@@ -7,7 +7,6 @@ import {
   cancelMprPrefetch,
   cancelRemoteDownload,
   cancelTransfer,
-  chooseCaCertificate,
   chooseAiPluginFolder,
   chooseDicomFiles,
   closeSeries,
@@ -57,13 +56,15 @@ import {
   updateSegmentationSegmentTags,
   upsertSegmentationMasks,
   localStackInfo,
-  openReportWindow,
-  openQcWindow,
-  updateReportContext,
+  exportSeriesFormat,
   savePng,
   getHotkeyPreferences,
   updateHotkeyPreferences,
+  type ExportAnnotationOverlayPayload,
+  type ExportExtrasPayload,
+  type ExportMaskSegmentPayload,
   type ReportWindowContext,
+  type SeriesExportFormat,
 } from './api';
 import { Download, Edit3, Share2, createIcons } from 'lucide';
 import {
@@ -86,6 +87,7 @@ import {
   createMaskVolume,
   decodeMaskRle,
   encodeMaskRle,
+  encodeMaskRleRuns,
   paintMaskSourcePlane,
   paintMaskVolumePlane,
   renderMaskPlane,
@@ -102,10 +104,24 @@ import {
   patientToPlaneMat4,
   planeToPatientMat4,
 } from './patient-space';
-import { imageGeometry, Renderer, type CrossReferenceLine } from './renderer';
+import {
+  formatAnnotationSummary,
+  imageGeometry,
+  Renderer,
+  renderAnnotationsOverlayPng,
+  type CrossReferenceLine,
+} from './renderer';
 import { RequestVersion } from './request-version';
 import { QueuePage } from './queue-page';
-import { ExamRequestPage } from './exam-request-page';
+import { ClinicalDock } from './clinical-dock';
+import {
+  inferLocalDisplayName,
+  inferLocalFormat,
+  loadLocalLibrary,
+  removeLocalLibraryItem,
+  upsertLocalLibraryItem,
+  type LocalLibraryItem,
+} from './local-library';
 import {
   HOTKEY_ACTIONS,
   detectConflicts,
@@ -118,6 +134,7 @@ import {
 } from './hotkeys';
 
 import { AdminConsole } from './admin-console';
+import { formatPersonName } from './dicom-name';
 import { serviceLoginError, validateServiceUrl } from './service-url';
 
 const REMOTE_ONLY_BUILD = import.meta.env.VITE_REMOTE_ONLY === '1';
@@ -513,10 +530,22 @@ export class App {
   private selectedRollbackRevision: DicomRevision | null = null;
   private rollbackPreview: TransformPreviewResponse | null = null;
   private queuePage: QueuePage;
-  private examRequestPage: ExamRequestPage;
+  private clinicalDock: ClinicalDock;
 
   private adminConsole: AdminConsole;
   private shareStudyUid: string | null = null;
+  private pendingSeriesExport: {
+    studyUid: string | null;
+    seriesUid: string | null;
+    handle: number | null;
+    stackIndex: number | null;
+    defaultStem: string;
+    isNifti: boolean;
+    windowCenter: number | null;
+    windowWidth: number | null;
+    voiFunction: string | null;
+    inverted: boolean;
+  } | null = null;
   private syncScrollEnabled = true;
   private syncMode: 'off' | 'position' | 'index' = 'position';
   private showLocalizationLines = true;
@@ -665,26 +694,58 @@ export class App {
   private hotkeysDialog = requiredElement<HTMLDialogElement>('hotkeys-dialog');
 
   constructor() {
-    requiredElement<HTMLButtonElement>('report-panel-btn').addEventListener('click', () => {
-      void this.openReportWindow();
-    });
     this.adminConsole = new AdminConsole((message) => this.showError(message));
+    this.clinicalDock = new ClinicalDock({
+      onLayoutChange: () => {
+        window.setTimeout(() => this.resizeViewport(), 0);
+      },
+      onStudyBound: async (_studyUid, request) => {
+        this.queuePage.markDirty();
+        if (this.state) {
+          this.state.metadata.patient.patient_id = request.patient_id;
+          this.state.metadata.patient.patient_name = request.patient_name;
+          this.state.metadata.patient.patient_sex = request.patient_sex;
+          this.state.metadata.patient.patient_birth_date = request.patient_birth_date;
+        }
+        if (this.patientContext) {
+          this.patientContext = {
+            ...this.patientContext,
+            patientId: request.patient_id,
+            name: request.patient_name,
+          };
+          await this.refreshPatientContext();
+        }
+        this.updateUi();
+      },
+      onStudyQcChanged: () => {
+        this.queuePage.markDirty();
+      },
+      onEditStudyTags: async (studyUid) => {
+        const studies = this.patientContext ? this.studies.get(this.patientContext.key) : undefined;
+        const study = studies?.find((entry) => entry.study_uid === studyUid);
+        await this.openTagEditor({
+          targetType: 'study',
+          targetKey: studyUid,
+          scope: 'study',
+          title: `${study?.description?.trim() || '未命名检查'} · ${studyUid}`,
+          values: {
+            AccessionNumber: study?.accession_number ?? null,
+            StudyID: study?.study_id ?? null,
+            StudyDescription: study?.description ?? null,
+            ReferringPhysicianName: study?.referring_physician ?? null,
+          },
+        });
+      },
+    });
     this.queuePage = new QueuePage({
       openStudy: (row, seriesUid, series) => this.openQueueStudy(row, seriesUid, series),
       recommendSeries: recommendMprSeries,
       canEditTags: () => this.canEditDicomTags(),
       editStudyTags: (row) => this.editQueueStudyTags(row),
-      canCreateExamRequestForStudy: () => this.canManageExamRequests(),
-      createExamRequestForStudy: (row) => this.examRequestPage.openForStudy(row),
-      canReturnToViewer: () => this.panes.some((pane) => pane.state != null),
-    });
-    this.examRequestPage = new ExamRequestPage({
-      canReturnToViewer: () => this.panes.some((pane) => pane.state != null),
-      canCreateForStudy: () => this.canManageExamRequests(),
-      beforeOpen: () => this.queuePage.close(),
-      onStudyRequestCreated: () => this.queuePage.refresh(),
-      onClose: () => {
-        if (this.remoteUser && !this.panes.some((pane) => pane.state != null)) this.queuePage.open();
+      getLocalEntries: () => loadLocalLibrary(),
+      openLocalEntry: (item) => this.openLocalPaths(item.paths),
+      removeLocalEntry: async (item) => {
+        await this.removeLocalLibraryEntry(item);
       },
     });
     this.initializePanes();
@@ -711,11 +772,11 @@ export class App {
     this.setupWorklistResizer();
     this.setupDetailsResizer();
     this.setupSeriesDropFallback();
+    this.setupLocalFileDrop();
     this.setupRemoteProgress();
     this.setupResizeObserver();
     this.restoreConnectionFields();
     this.updateUi();
-    void this.autoDiscoverCertificate();
     if (!REMOTE_ONLY_BUILD) void this.autoLoginLocal();
   }
 
@@ -1021,16 +1082,28 @@ export class App {
     };
   }
 
-  private async openReportWindow(): Promise<void> {
-    const context = this.reportContext();
-    if (!context) return;
-    await openReportWindow(context);
-  }
-
-  /** 序列切换/打开时把上下文推送给已打开的报告小窗。 */
+  /** 序列切换/打开时把上下文同步到右侧临床工作区（含已弹出的独立报告窗）。 */
   private pushReportContext(): void {
     const context = this.reportContext();
-    if (context) void updateReportContext(context);
+    if (!context) {
+      this.clinicalDock.hide();
+      return;
+    }
+    void this.clinicalDock.syncContext(context);
+  }
+
+  private setTopbarMode(mode: 'queue' | 'viewer'): void {
+    requiredElement<HTMLElement>('app-shell').dataset.topbarMode = mode;
+    requiredElement<HTMLElement>('toolbar').dataset.topbarMode = mode;
+    window.setTimeout(() => this.resizeViewport(), 0);
+  }
+
+  private returnToQueue(): void {
+    this.clinicalDock.hide();
+    this.hidePatientContext();
+    this.closeAllPanes();
+    this.setTopbarMode('queue');
+    this.queuePage.open();
   }
 
   private bindSyncControls(): void {    const scrollButton = requiredElement<HTMLButtonElement>('sync-scroll-button');
@@ -1512,12 +1585,77 @@ export class App {
     try {
       const paths = await chooseDicomFiles();
       if (!paths?.length) return;
-      await this.activateSeries(() => openSeries(paths), '正在解析序列...');
-      this.hidePatientContext();
-      if (this.queuePage.isOpen()) this.queuePage.close();
+      await this.openLocalPaths(paths);
     } catch (error) {
       this.showError(errorMessage(error));
     }
+  }
+
+  private async openLocalPaths(paths: string[]): Promise<boolean> {
+    if (!paths.length) return false;
+    try {
+      await this.activateSeries(() => openSeries(paths), '正在解析本地影像...', false);
+      const metadata = this.state?.metadata;
+      if (metadata) {
+        const frame0 = metadata.frames[0];
+        const dims = frame0
+          ? (metadata.frames.length > 1
+              ? `${frame0.cols} x ${frame0.rows} x ${metadata.frames.length}`
+              : `${frame0.cols} x ${frame0.rows}`)
+          : '--';
+        upsertLocalLibraryItem({
+          displayName: inferLocalDisplayName(
+            paths,
+            metadata.patient.patient_name,
+            metadata.patient.series_description,
+          ),
+          format: inferLocalFormat(paths),
+          paths,
+          modality: metadata.patient.modality,
+          frameCount: metadata.frames.length,
+          dimensions: dims,
+        });
+      }
+      this.clinicalDock.hide();
+      this.hidePatientContext();
+      if (this.queuePage.isOpen()) this.queuePage.close();
+      if (this.remoteUser) this.queuePage.setSourceTab('local');
+      this.setTopbarMode('viewer');
+      return true;
+    } catch (error) {
+      this.showError(errorMessage(error));
+      return false;
+    }
+  }
+
+  private async removeLocalLibraryEntry(item: LocalLibraryItem): Promise<void> {
+    removeLocalLibraryItem(item.id);
+    if (this.queuePage.isOpen()) this.queuePage.renderLocal();
+  }
+
+  private setupLocalFileDrop(): void {
+    const overlay = requiredElement<HTMLElement>('queue-drop-overlay');
+    const isTauri = typeof window !== 'undefined'
+      && Boolean((window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
+    if (!isTauri) return;
+    void import('@tauri-apps/api/webview').then(({ getCurrentWebview }) =>
+      getCurrentWebview().onDragDropEvent((event) => {
+        if (!this.remoteUser && !requiredElement<HTMLElement>('login-screen').hidden) return;
+        const payload = event.payload;
+        if (payload.type === 'enter' || payload.type === 'over') {
+          overlay.hidden = false;
+        } else if (payload.type === 'leave') {
+          overlay.hidden = true;
+        } else if (payload.type === 'drop') {
+          overlay.hidden = true;
+          if (payload.paths.length > 0) {
+            void this.openLocalPaths(payload.paths);
+          }
+        }
+      }),
+    ).catch((error) => {
+      console.warn('注册本地文件拖放监听失败', error);
+    });
   }
 
   private async activateSeries(
@@ -2157,12 +2295,24 @@ export class App {
     void this.refreshMprSlices().then(() => this.scheduleMprPrefetch(0));
   }
 
+  private syncMprSliceIndicesToCrosshair(): void {
+    if (!this.mpr) return;
+    for (const plane of MPR_PLANES) {
+      this.mpr.viewports[plane].sliceIndex = sliceForPatientPoint(
+        this.mpr.crosshair,
+        this.mprPlaneMetadata(plane),
+      );
+    }
+  }
+
   /** 进入 MPR 后自动尝试启用 GPU 三视图基准线 MPR；失败则回退到标准 CPU MPR。 */
   private async enableGpuMprIfAvailable(): Promise<void> {
     if (!this.state || !this.mpr || this.viewerMode !== 'mpr') return;
     if (this.gpuMprRenderer) {
       this.mprObliqueMode = true;
+      this.syncMprSliceIndicesToCrosshair();
       this.updateUi();
+      this.updateMprPositionUi();
       this.resizeViewport();
       this.scheduleMprResize();
       this.renderAllMprPlanes();
@@ -2173,7 +2323,9 @@ export class App {
       if (!this.state || !this.mpr || this.viewerMode !== 'mpr') return;
       if (!this.gpuMprRenderer) return;
       this.mprObliqueMode = true;
+      this.syncMprSliceIndicesToCrosshair();
       this.updateUi();
+      this.updateMprPositionUi();
       this.resizeViewport();
       this.scheduleMprResize();
       this.renderAllMprPlanes();
@@ -2235,12 +2387,7 @@ export class App {
         yAxis: standard.y_axis,
       };
     }
-    for (const plane of MPR_PLANES) {
-      this.mpr.viewports[plane].sliceIndex = sliceForPatientPoint(
-        this.mpr.crosshair,
-        this.mprPlaneMetadata(plane),
-      );
-    }
+    this.syncMprSliceIndicesToCrosshair();
     this.updateUi();
     this.updateMprPositionUi();
     this.renderAllMprPlanes();
@@ -3939,9 +4086,6 @@ export class App {
       event.preventDefault();
       void this.submitPasswordReset();
     });
-    requiredElement<HTMLButtonElement>('choose-ca-btn').addEventListener('click', () => {
-      void this.chooseCertificate();
-    });
     requiredElement<HTMLButtonElement>('logout-btn').addEventListener('click', () => {
       void this.logout();
     });
@@ -3970,13 +4114,25 @@ export class App {
     for (const id of ['study-share-close', 'study-share-cancel']) {
       requiredElement<HTMLButtonElement>(id).addEventListener('click', () => this.closeStudyShare());
     }
-    requiredElement<HTMLButtonElement>('queue-btn').addEventListener('click', () => {
-      if (this.examRequestPage.isOpen()) this.examRequestPage.close();
-      this.queuePage.open();
+    requiredElement<HTMLButtonElement>('viewer-back-btn').addEventListener('click', () => {
+      this.returnToQueue();
     });
-    requiredElement<HTMLButtonElement>('qc-btn').addEventListener('click', () => {
-      void openQcWindow();
+    requiredElement<HTMLButtonElement>('viewer-export-btn').addEventListener('click', () => {
+      if (this.state) this.openExportDialogForActiveSeries();
     });
+    requiredElement<HTMLFormElement>('export-format-form').addEventListener('submit', (event) => {
+      event.preventDefault();
+      void this.submitSeriesExport();
+    });
+    for (const radio of document.querySelectorAll<HTMLInputElement>('input[name="exportFormat"]')) {
+      radio.addEventListener('change', () => this.updateExportExtrasNote());
+    }
+    for (const id of ['export-include-annotations', 'export-include-masks']) {
+      requiredElement<HTMLInputElement>(id).addEventListener('change', () => this.updateExportExtrasNote());
+    }
+    for (const id of ['export-format-close', 'export-format-cancel']) {
+      requiredElement<HTMLButtonElement>(id).addEventListener('click', () => this.closeExportDialog());
+    }
     requiredElement<HTMLButtonElement>('refresh-worklist').addEventListener('click', () => {
       void this.refreshPatientContext();
     });
@@ -4286,47 +4442,19 @@ export class App {
   }
 
   private restoreConnectionFields(): void {
-    const savedUrl = localStorage.getItem('remote-pacs.server-url');
-    const savedCa = localStorage.getItem('remote-pacs.ca-cert-path');
-    const serverField = requiredElement<HTMLInputElement>('server-url');
-    const caField = requiredElement<HTMLInputElement>('ca-cert-path');
-    const configuredUrl = (import.meta.env.VITE_PACS_SERVER_URL ?? '').trim();
-    if (savedUrl) serverField.value = savedUrl;
-    else if (configuredUrl) serverField.value = configuredUrl;
-    if (savedCa) caField.value = savedCa;
-    // A public HTTPS certificate needs no user-supplied CA file.  Private
-    // deployments can still opt into a custom CA through the picker.
-    caField.required = false;
-    // In a normal web deployment the PACS API and the Viewer are served from
-    // the same origin.  Avoid sending a browser user to the desktop-only
-    // localhost default; an explicit saved URL still wins.
-    if (!savedUrl && typeof window !== 'undefined' && !(window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
-      // A standalone Vite page is not a PACS Service.  Leave the field empty
-      // unless deployment supplied an explicit VITE_PACS_SERVER_URL; the user
-      // must choose the actual API endpoint (or same-origin reverse proxy).
-      if (!configuredUrl) serverField.value = '';
-      caField.required = false;
-      caField.disabled = true;
-      caField.placeholder = '浏览器使用服务器标准 TLS 证书';
-      requiredElement<HTMLButtonElement>('choose-ca-btn').hidden = true;
-    }
+    requiredElement<HTMLInputElement>('server-url').value =
+      localStorage.getItem('remote-pacs.server-url') ||
+      (import.meta.env.VITE_PACS_SERVER_URL ?? '').trim();
   }
 
-  /** 桌面端自动填入本地 PACS CA；外部服务器找不到时仍可手动选择。 */
-  private async autoDiscoverCertificate(): Promise<void> {
-    if (REMOTE_ONLY_BUILD) return;
-    const field = requiredElement<HTMLInputElement>('ca-cert-path');
-    if (field.value.trim()) return;
-    try {
-      const serverUrl = requiredElement<HTMLInputElement>('server-url').value.trim();
-      const discovered = await discoverCaCertificate(serverUrl);
-      if (discovered && !field.value.trim()) {
-        field.value = discovered;
-        localStorage.setItem('remote-pacs.ca-cert-path', discovered);
-      }
-    } catch {
-      // 普通浏览器没有 Tauri IPC，静默跳过并保留手动选择能力。
+  private async certificatePathFor(service: URL): Promise<string | null> {
+    if (localStorage.getItem('remote-pacs.server-url') === service.origin) {
+      const savedPath = localStorage.getItem('remote-pacs.ca-cert-path');
+      if (savedPath) return savedPath;
     }
+    const isLoopback = ['localhost', '127.0.0.1', '[::1]'].includes(service.hostname);
+    if (REMOTE_ONLY_BUILD || !isLoopback) return null;
+    return discoverCaCertificate(service.origin).catch(() => null);
   }
 
   /** 打包版（内嵌本地服务）自动登录；非打包版静默跳过。 */
@@ -4335,20 +4463,14 @@ export class App {
       const info = await localStackInfo();
       if (!info) return;
       requiredElement<HTMLInputElement>('server-url').value = info.server_url;
-      requiredElement<HTMLInputElement>('ca-cert-path').value = info.ca_cert_path;
       requiredElement<HTMLInputElement>('login-username').value = info.username;
       requiredElement<HTMLInputElement>('login-password').value = info.password;
-      await this.login();
+      await this.login(info.ca_cert_path);
     } catch (error) {
       const loginError = requiredElement<HTMLElement>('login-error');
       loginError.textContent = `本地服务启动失败: ${errorMessage(error)}`;
       loginError.hidden = false;
     }
-  }
-
-  private async chooseCertificate(): Promise<void> {
-    const selected = await chooseCaCertificate();
-    if (selected) requiredElement<HTMLInputElement>('ca-cert-path').value = selected;
   }
 
   private openPasswordReset(): void {
@@ -4364,7 +4486,6 @@ export class App {
 
   private async submitPasswordReset(): Promise<void> {
     const serverUrl = requiredElement<HTMLInputElement>('server-url').value.trim();
-    const caCertPath = requiredElement<HTMLInputElement>('ca-cert-path').value.trim();
     const username = requiredElement<HTMLInputElement>('password-reset-username').value.trim();
     const password = requiredElement<HTMLInputElement>('password-reset-password').value;
     const confirmation = requiredElement<HTMLInputElement>('password-reset-confirm').value;
@@ -4378,8 +4499,8 @@ export class App {
     }
     submit.disabled = true;
     try {
-      const serviceUrl = validateServiceUrl(serverUrl).origin;
-      await requestPasswordReset(serviceUrl, caCertPath || null, username, password);
+      const service = validateServiceUrl(serverUrl);
+      await requestPasswordReset(service.origin, await this.certificatePathFor(service), username, password);
       requiredElement<HTMLDialogElement>('password-reset-dialog').close();
       const notice = requiredElement<HTMLElement>('login-notice');
       notice.textContent = '申请已提交。管理员审核通过后，即可使用新密码登录。';
@@ -4393,9 +4514,8 @@ export class App {
     }
   }
 
-  private async login(): Promise<void> {
+  private async login(localCaCertPath?: string): Promise<void> {
     const serverUrl = requiredElement<HTMLInputElement>('server-url').value.trim();
-    const caCertPath = requiredElement<HTMLInputElement>('ca-cert-path').value.trim();
     const username = requiredElement<HTMLInputElement>('login-username').value.trim();
     const passwordInput = requiredElement<HTMLInputElement>('login-password');
     const loginButton = requiredElement<HTMLButtonElement>('login-btn');
@@ -4404,12 +4524,14 @@ export class App {
     loginError.hidden = true;
     requiredElement<HTMLElement>('login-notice').hidden = true;
     try {
-      const serviceUrl = validateServiceUrl(serverUrl).origin;
-      const user = await remoteLogin(serviceUrl, caCertPath || null, username, passwordInput.value);
+      const service = validateServiceUrl(serverUrl);
+      const caCertPath = localCaCertPath || await this.certificatePathFor(service);
+      const user = await remoteLogin(service.origin, caCertPath, username, passwordInput.value);
       this.remoteUser = user;
       passwordInput.value = '';
-      localStorage.setItem('remote-pacs.server-url', serviceUrl);
-      localStorage.setItem('remote-pacs.ca-cert-path', caCertPath);
+      localStorage.setItem('remote-pacs.server-url', service.origin);
+      if (caCertPath) localStorage.setItem('remote-pacs.ca-cert-path', caCertPath);
+      else localStorage.removeItem('remote-pacs.ca-cert-path');
       setText('current-user', user.display_name?.trim() || user.username);
       // 角色相关入口不能等到打开检查后才刷新；首次登录成功时立即同步。
       this.updateUi();
@@ -4418,8 +4540,13 @@ export class App {
       await this.loadUserWindowPresets();
       await this.syncHotkeysFromAccount();
       await this.initializeTransformTools();
+      this.queuePage.setRoleCapabilities({
+        canManageRequests: this.canManageExamRequests(),
+        isLoggedIn: true,
+      });
+      this.setTopbarMode('queue');
       this.resizeViewport();
-      this.queuePage.open();
+      this.queuePage.open('hospital');
     } catch (validationError) {
       loginError.textContent = serviceLoginError(validationError);
       loginError.hidden = false;
@@ -4454,7 +4581,10 @@ export class App {
       this.showError(errorMessage(error));
     } finally {
       this.queuePage.close();
+      this.clinicalDock.hide();
       this.remoteUser = null;
+      this.queuePage.setRoleCapabilities({ canManageRequests: false, isLoggedIn: false });
+      this.setTopbarMode('queue');
       this.userWindowPresets = [];
       this.closeWindowPresetDialog();
       this.stopAnnotationSync();
@@ -4513,7 +4643,444 @@ export class App {
     );
   }
 
+  private openExportDialogForActiveSeries(): void {
+    const state = this.state;
+    if (!state) return;
+    const isNifti = state.metadata.patient.modality === 'NIFTI';
+    const desc = state.metadata.patient.series_description?.trim()
+      || state.metadata.series_uid
+      || 'local-series';
+    this.openSeriesExportDialog({
+      studyUid: state.metadata.study_uid,
+      seriesUid: state.metadata.series_uid,
+      handle: state.metadata.handle,
+      stackIndex: state.metadata.active_stack,
+      defaultStem: desc.replace(/\.nii(\.gz)?$/i, ''),
+      isNifti,
+      windowCenter: state.windowCenter,
+      windowWidth: state.windowWidth,
+      voiFunction: state.voiFunction,
+      inverted: state.inverted,
+    });
+  }
+
+  private openSeriesExportDialog(target: NonNullable<App['pendingSeriesExport']>): void {
+    this.pendingSeriesExport = target;
+    const dialog = requiredElement<HTMLDialogElement>('export-format-dialog');
+    const error = requiredElement<HTMLElement>('export-format-error');
+    const hint = requiredElement<HTMLElement>('export-format-hint');
+    error.hidden = true;
+    const dicomRadio = dialog.querySelector<HTMLInputElement>('input[name="exportFormat"][value="dicom"]');
+    const niftiRadio = dialog.querySelector<HTMLInputElement>('input[name="exportFormat"][value="nifti"]');
+    if (dicomRadio) {
+      dicomRadio.disabled = target.isNifti;
+      if (target.isNifti) {
+        if (niftiRadio) niftiRadio.checked = true;
+        hint.textContent = '当前为本地 NIfTI 文件，不支持导出为 DICOM；可选择 NIfTI 或 PNG 格式。';
+        hint.hidden = false;
+      } else {
+        dicomRadio.checked = true;
+        hint.hidden = true;
+      }
+    }
+
+    const annCheckbox = requiredElement<HTMLInputElement>('export-include-annotations');
+    const maskCheckbox = requiredElement<HTMLInputElement>('export-include-masks');
+    const annCountEl = requiredElement<HTMLElement>('export-annotations-count');
+    const maskCountEl = requiredElement<HTMLElement>('export-masks-count');
+    annCheckbox.checked = false;
+    maskCheckbox.checked = false;
+
+    const matchingPane = target.handle != null
+      ? this.panes.find((pane) => pane.state?.metadata.handle === target.handle)
+      : undefined;
+    const isActivePane = matchingPane != null && matchingPane === this.activePane;
+    if (matchingPane?.state) {
+      let annCount = 0;
+      for (const list of matchingPane.measurements.values()) annCount += list.length;
+      if (isActivePane) {
+        for (const list of this.mprMeasurements.values()) annCount += list.length;
+      }
+      let maskSegments = 0;
+      let maskSlices = 0;
+      if (isActivePane) {
+        for (const vol of this.maskVolumes.values()) {
+          if (vol.sourceSlices.size > 0) {
+            maskSegments += 1;
+            maskSlices += vol.sourceSlices.size;
+          }
+        }
+      }
+      annCheckbox.disabled = annCount === 0;
+      maskCheckbox.disabled = maskSlices === 0;
+      annCountEl.textContent = annCount > 0 ? `${annCount} 项可用` : '无标注';
+      maskCountEl.textContent = maskSlices > 0 ? `${maskSegments} 段 · ${maskSlices} 帧` : '无 Mask';
+    } else if (target.studyUid && target.seriesUid) {
+      annCheckbox.disabled = true;
+      maskCheckbox.disabled = true;
+      annCountEl.textContent = '检测云端...';
+      maskCountEl.textContent = '检测云端...';
+      void this.probeRemoteSeriesExportExtras(target);
+    } else {
+      annCheckbox.disabled = true;
+      maskCheckbox.disabled = true;
+      annCountEl.textContent = '无标注';
+      maskCountEl.textContent = '无 Mask';
+    }
+
+    this.updateExportExtrasNote();
+    if (!dialog.open) dialog.showModal();
+  }
+
+  private async probeRemoteSeriesExportExtras(
+    target: NonNullable<App['pendingSeriesExport']>,
+  ): Promise<void> {
+    if (!target.studyUid || !target.seriesUid) return;
+    const annCheckbox = requiredElement<HTMLInputElement>('export-include-annotations');
+    const maskCheckbox = requiredElement<HTMLInputElement>('export-include-masks');
+    const annCountEl = requiredElement<HTMLElement>('export-annotations-count');
+    const maskCountEl = requiredElement<HTMLElement>('export-masks-count');
+
+    const [annResult, projectResult] = await Promise.allSettled([
+      listSharedAnnotations(target.studyUid, target.seriesUid),
+      listSegmentationProjects(target.studyUid, target.seriesUid),
+    ]);
+    if (this.pendingSeriesExport !== target) return;
+
+    const activeAnns = annResult.status === 'fulfilled'
+      ? annResult.value.filter((item) => !item.deleted_at).length
+      : 0;
+    annCheckbox.disabled = activeAnns === 0;
+    annCountEl.textContent = activeAnns > 0 ? `${activeAnns} 项云端标注` : '无标注';
+
+    let maskSegmentsCount = 0;
+    let maskSlicesCount = 0;
+    if (projectResult.status === 'fulfilled' && projectResult.value.length > 0) {
+      const segLists = await Promise.all(
+        projectResult.value.map((p) => listSegmentationSegments(target.studyUid!, target.seriesUid!, p.id).catch(() => [])),
+      );
+      const allSegs = segLists.flat();
+      const vols = await Promise.all(
+        allSegs.map((s) => listSegmentationVolume(target.studyUid!, target.seriesUid!, s.project_id, s.id).catch(() => [])),
+      );
+      if (this.pendingSeriesExport !== target) return;
+      for (const vol of vols) {
+        if (vol.length > 0) {
+          maskSegmentsCount += 1;
+          maskSlicesCount += vol.length;
+        }
+      }
+    }
+    maskCheckbox.disabled = maskSlicesCount === 0;
+    maskCountEl.textContent = maskSlicesCount > 0 ? `${maskSegmentsCount} 段 · ${maskSlicesCount} 帧` : '无 Mask';
+    this.updateExportExtrasNote();
+  }
+
+  private updateExportExtrasNote(): void {
+    const dialog = requiredElement<HTMLDialogElement>('export-format-dialog');
+    const selected = dialog.querySelector<HTMLInputElement>('input[name="exportFormat"]:checked')?.value as SeriesExportFormat | undefined;
+    const format: SeriesExportFormat = selected ?? 'dicom';
+    const includeAnn = requiredElement<HTMLInputElement>('export-include-annotations').checked;
+    const includeMask = requiredElement<HTMLInputElement>('export-include-masks').checked;
+    const note = requiredElement<HTMLElement>('export-extras-note');
+
+    if (!includeAnn && !includeMask) {
+      note.textContent = '当前选择：导出纯净影像（不包含测量标注与分割 Mask）。';
+      return;
+    }
+    if (format === 'png') {
+      note.textContent = 'PNG 序列将把勾选的标注或半透明 Mask 渲染叠加到图像上，效果与阅片器所见一致。';
+    } else if (format === 'nifti') {
+      note.textContent = 'NIfTI 将导出科研压缩包 (.zip)，包含纯净 image.nii.gz 及空间对齐的 mask.nii.gz / annotations.json。';
+    } else {
+      note.textContent = 'DICOM (.zip) 将保持原始 .dcm 文件完全无损，并在同包附带 annotations.json / masks/mask.nii.gz。';
+    }
+  }
+
+  private closeExportDialog(): void {
+    this.pendingSeriesExport = null;
+    const dialog = requiredElement<HTMLDialogElement>('export-format-dialog');
+    if (dialog.open) dialog.close();
+  }
+
+  private async buildExtrasFromOpenPane(
+    pane: SeriesPane,
+    format: SeriesExportFormat,
+    includeAnn: boolean,
+    includeMask: boolean,
+  ): Promise<ExportExtrasPayload | null> {
+    const st = pane.state;
+    if (!st || (!includeAnn && !includeMask)) return null;
+    const frames = st.metadata.frames;
+    const payload: ExportExtrasPayload = {};
+
+    if (includeAnn) {
+      const imageAnnotations: unknown[] = [];
+      const overlays: ExportAnnotationOverlayPayload[] = [];
+      for (const frame of frames) {
+        const list = pane.measurements.get(frame.frame_key) ?? [];
+        if (!list.length) continue;
+        for (const ann of list) {
+          imageAnnotations.push({
+            slice_index: frame.logical_index,
+            sop_instance_uid: frame.sop_instance_uid,
+            source_frame: frame.source_frame,
+            id: ann.id,
+            kind: ann.kind,
+            geometry: annotationGeometry(ann),
+            summary: formatAnnotationSummary(ann, frame),
+          });
+        }
+        if (format === 'png') {
+          const pngBytes = await renderAnnotationsOverlayPng(frame, list);
+          if (pngBytes) overlays.push({ slice_index: frame.logical_index, png_bytes: pngBytes });
+        }
+      }
+      const mprAnnotations: unknown[] = [];
+      if (pane === this.activePane) {
+        for (const [key, list] of this.mprMeasurements.entries()) {
+          for (const ann of list) {
+            mprAnnotations.push({ key, id: ann.id, kind: ann.kind, geometry: annotationGeometry(ann) });
+          }
+        }
+      }
+      if (imageAnnotations.length > 0 || mprAnnotations.length > 0) {
+        payload.annotations_json = {
+          study_uid: st.metadata.study_uid,
+          series_uid: st.metadata.series_uid,
+          image_annotations: imageAnnotations,
+          mpr_annotations: mprAnnotations,
+        };
+      }
+      if (overlays.length > 0) payload.annotation_overlays = overlays;
+    }
+
+    if (includeMask && pane === this.activePane) {
+      const knownSegments = this.segmentationSegments.length
+        ? this.segmentationSegments
+        : [localSegmentationSegment()];
+      const maskSegments: ExportMaskSegmentPayload[] = [];
+      for (const seg of knownSegments) {
+        const vol = this.maskVolumes.get(seg.id);
+        if (!vol || vol.sourceSlices.size === 0) continue;
+        const slices = [...vol.sourceSlices.entries()]
+          .sort((a, b) => a[0] - b[0])
+          .filter(([, data]) => data.some((v) => v !== 0))
+          .map(([sliceIndex, data]) => ({
+            slice_index: sliceIndex,
+            rle_runs: encodeMaskRleRuns(data),
+          }));
+        if (!slices.length) continue;
+        maskSegments.push({
+          segment_number: Math.max(1, Math.min(255, seg.segment_number || 1)),
+          label: seg.label,
+          description: seg.description,
+          color: [seg.color_r, seg.color_g, seg.color_b],
+          opacity: this.maskOpacity,
+          tags: seg.tags,
+          slices,
+        });
+      }
+      if (maskSegments.length > 0) payload.mask_segments = maskSegments;
+    }
+
+    return payload.annotations_json != null || payload.annotation_overlays?.length || payload.mask_segments?.length
+      ? payload
+      : null;
+  }
+
+  private async buildExtrasFromRemoteSeries(
+    studyUid: string,
+    seriesUid: string,
+    meta: SeriesMetadata,
+    format: SeriesExportFormat,
+    includeAnn: boolean,
+    includeMask: boolean,
+  ): Promise<ExportExtrasPayload | null> {
+    if (!includeAnn && !includeMask) return null;
+    const payload: ExportExtrasPayload = {};
+    const frames = meta.frames;
+
+    if (includeAnn) {
+      const records = (await listSharedAnnotations(studyUid, seriesUid)).filter((item) => !item.deleted_at);
+      const imageAnnotations: unknown[] = [];
+      const mprAnnotations: unknown[] = [];
+      const bySlice = new Map<number, { frame: FrameMetadata; list: Annotation[] }>();
+      for (const record of records) {
+        if (record.coordinate_space === 'image') {
+          const frame = frames.find(
+            (candidate) => candidate.sop_instance_uid === record.sop_instance_uid
+              && candidate.source_frame + 1 === record.frame_number,
+          );
+          if (!frame) continue;
+          const ann = annotationFromGeometry(record.id, record.kind, record.geometry, pointFromUnknown);
+          if (!ann) continue;
+          imageAnnotations.push({
+            slice_index: frame.logical_index,
+            sop_instance_uid: frame.sop_instance_uid,
+            source_frame: frame.source_frame,
+            id: ann.id,
+            kind: ann.kind,
+            geometry: annotationGeometry(ann),
+            summary: formatAnnotationSummary(ann, frame),
+          });
+          const bucket = bySlice.get(frame.logical_index) ?? { frame, list: [] };
+          bucket.list.push(ann);
+          bySlice.set(frame.logical_index, bucket);
+        } else {
+          mprAnnotations.push({
+            mpr_plane: record.mpr_plane,
+            id: record.id,
+            kind: record.kind,
+            geometry: record.geometry,
+          });
+        }
+      }
+      if (imageAnnotations.length > 0 || mprAnnotations.length > 0) {
+        payload.annotations_json = {
+          study_uid: studyUid,
+          series_uid: seriesUid,
+          image_annotations: imageAnnotations,
+          mpr_annotations: mprAnnotations,
+        };
+      }
+      if (format === 'png' && bySlice.size > 0) {
+        const overlays: ExportAnnotationOverlayPayload[] = [];
+        for (const [sliceIndex, { frame, list }] of bySlice.entries()) {
+          const pngBytes = await renderAnnotationsOverlayPng(frame, list);
+          if (pngBytes) overlays.push({ slice_index: sliceIndex, png_bytes: pngBytes });
+        }
+        if (overlays.length > 0) payload.annotation_overlays = overlays;
+      }
+    }
+
+    if (includeMask) {
+      const projects = await listSegmentationProjects(studyUid, seriesUid);
+      const maskSegments: ExportMaskSegmentPayload[] = [];
+      for (const project of projects) {
+        const segments = await listSegmentationSegments(studyUid, seriesUid, project.id);
+        for (const seg of segments) {
+          const records = await listSegmentationVolume(studyUid, seriesUid, project.id, seg.id);
+          const slices: Array<{ slice_index: number; rle_runs: number[] }> = [];
+          for (const rec of records) {
+            const frame = frames.find(
+              (candidate) => candidate.sop_instance_uid === rec.sop_instance_uid
+                && candidate.source_frame === rec.frame_number,
+            );
+            if (!frame) continue;
+            const decoded = decodeMaskRle(base64ToBytes(rec.data_base64), rec.rows * rec.cols);
+            if (!decoded.some((v) => v !== 0)) continue;
+            slices.push({
+              slice_index: frame.logical_index,
+              rle_runs: encodeMaskRleRuns(decoded),
+            });
+          }
+          if (!slices.length) continue;
+          maskSegments.push({
+            segment_number: Math.max(1, Math.min(255, seg.segment_number || 1)),
+            label: seg.label,
+            description: seg.description,
+            color: [seg.color_r, seg.color_g, seg.color_b],
+            opacity: this.maskOpacity,
+            tags: seg.tags,
+            slices,
+          });
+        }
+      }
+      if (maskSegments.length > 0) payload.mask_segments = maskSegments;
+    }
+
+    return payload.annotations_json != null || payload.annotation_overlays?.length || payload.mask_segments?.length
+      ? payload
+      : null;
+  }
+
+  private async submitSeriesExport(): Promise<void> {
+    const target = this.pendingSeriesExport;
+    if (!target) return;
+    const dialog = requiredElement<HTMLDialogElement>('export-format-dialog');
+    const selected = dialog.querySelector<HTMLInputElement>('input[name="exportFormat"]:checked')?.value as SeriesExportFormat | undefined;
+    const format: SeriesExportFormat = selected ?? 'dicom';
+    const includeAnn = requiredElement<HTMLInputElement>('export-include-annotations').checked;
+    const includeMask = requiredElement<HTMLInputElement>('export-include-masks').checked;
+    const submit = requiredElement<HTMLButtonElement>('export-format-submit');
+    const error = requiredElement<HTMLElement>('export-format-error');
+    submit.disabled = true;
+    error.hidden = true;
+    let tempHandle: number | null = null;
+    try {
+      let handle = target.handle;
+      let stackIndex = target.stackIndex;
+      let extras: ExportExtrasPayload | null = null;
+
+      const openPane = handle != null
+        ? this.panes.find((pane) => pane.state?.metadata.handle === handle)
+        : undefined;
+      if (openPane) {
+        extras = await this.buildExtrasFromOpenPane(openPane, format, includeAnn, includeMask);
+      } else if ((includeAnn || includeMask) && target.studyUid && target.seriesUid) {
+        const tempMeta = await openRemoteSeries(target.studyUid, target.seriesUid);
+        tempHandle = tempMeta.handle;
+        handle = tempHandle;
+        stackIndex = tempMeta.active_stack;
+        extras = await this.buildExtrasFromRemoteSeries(
+          target.studyUid,
+          target.seriesUid,
+          tempMeta,
+          format,
+          includeAnn,
+          includeMask,
+        );
+      }
+
+      const result = await exportSeriesFormat({
+        format,
+        handle,
+        stackIndex,
+        studyUid: target.studyUid,
+        seriesUid: target.seriesUid,
+        defaultStem: target.defaultStem,
+        windowCenter: target.windowCenter,
+        windowWidth: target.windowWidth,
+        voiFunction: target.voiFunction,
+        inverted: target.inverted,
+        extras,
+      });
+      if (result) {
+        setText('worklist-status', `${format.toUpperCase()} 已导出`);
+        this.closeExportDialog();
+      }
+    } catch (reason) {
+      error.textContent = errorMessage(reason);
+      error.hidden = false;
+    } finally {
+      if (tempHandle != null) {
+        await closeSeries(tempHandle).catch(() => undefined);
+      }
+      submit.disabled = false;
+    }
+  }
+
   private async exportSelection(studyUid: string, seriesUid?: string): Promise<void> {
+    if (seriesUid) {
+      const matchingPane = this.panes.find(
+        (pane) => pane.state?.metadata.series_uid === seriesUid,
+      );
+      const st = matchingPane?.state;
+      this.openSeriesExportDialog({
+        studyUid,
+        seriesUid,
+        handle: st?.metadata.handle ?? null,
+        stackIndex: st?.metadata.active_stack ?? null,
+        defaultStem: `series-${seriesUid}`,
+        isNifti: false,
+        windowCenter: st?.windowCenter ?? null,
+        windowWidth: st?.windowWidth ?? null,
+        voiFunction: st?.voiFunction ?? null,
+        inverted: st?.inverted ?? false,
+      });
+      return;
+    }
     if (this.transferActive) return;
     this.transferActive = true; this.transferKind = 'exports'; this.setWorklistBusy(true, '正在生成 ZIP...');
     try { const result = await exportFromPacs(studyUid, seriesUid); if (result) setText('worklist-status', 'ZIP 已保存'); }
@@ -4609,18 +5176,32 @@ export class App {
     const opened = await this.openRemote(row.study_uid, seriesUid);
     if (!opened) return false;
 
-    this.patientContext = {
-      key: row.patient_key,
-      patientId: row.patient_id,
-      name: row.patient_name,
-    };
-    this.expandedPatientId = row.patient_key;
-    this.expandedStudyUid = row.study_uid;
-    this.studies.delete(row.patient_key);
-    this.series.set(row.study_uid, series);
-    this.showPatientContext();
-    this.renderPatientContext();
-    await this.refreshPatientContext();
+    this.setTopbarMode('viewer');
+    let patientKey = row.patient_key;
+    if (patientKey <= 0 && row.patient_id) {
+      const matched = await listPatients(row.patient_id, 5, 0).catch(() => []);
+      patientKey = matched.find((item) => item.patient_id === row.patient_id)?.id ?? 0;
+    }
+    if (patientKey > 0) {
+      this.patientContext = {
+        key: patientKey,
+        patientId: row.patient_id,
+        name: row.patient_name,
+      };
+      this.expandedPatientId = patientKey;
+      this.expandedStudyUid = row.study_uid;
+      this.studies.delete(patientKey);
+      this.series.set(row.study_uid, series);
+      this.showPatientContext();
+      this.renderPatientContext();
+      await this.refreshPatientContext();
+    } else {
+      this.hidePatientContext();
+    }
+    const context = this.reportContext();
+    if (context) {
+      await this.clinicalDock.openStudy(context);
+    }
     return true;
   }
 
@@ -4885,6 +5466,8 @@ export class App {
     try {
       await confirmTransform(preview.job_id, preview.confirmation_token);
       this.closeTagEditor();
+      this.queuePage.markDirty();
+      if (this.patientContext) await this.refreshPatientContext();
       if (this.remoteUser?.role === 'admin') await this.adminConsole.openWorkspace('transform-tasks');
     } catch (error) {
       errorElement.textContent = errorMessage(error);
@@ -5324,7 +5907,7 @@ export class App {
 
   private appendExportButton(container: HTMLElement, studyUid: string, seriesUid?: string): void {
     const button = document.createElement('button'); button.type = 'button'; button.className = 'worklist-export-button';
-    button.title = seriesUid ? '导出序列 ZIP' : '导出检查 ZIP'; button.setAttribute('aria-label', button.title);
+    button.title = seriesUid ? '导出序列 (DICOM / NIfTI / PNG)' : '导出检查 ZIP'; button.setAttribute('aria-label', button.title);
     button.innerHTML = `<i data-lucide="download"></i><span>${seriesUid ? '导出序列' : '导出检查'}</span>`;
     button.addEventListener('click', (event) => { event.stopPropagation(); void this.exportSelection(studyUid, seriesUid); });
     container.append(button);
@@ -7164,10 +7747,6 @@ export class App {
     this.refreshSyncBadges();
     const hasSeries = this.state != null;
     requiredElement<HTMLButtonElement>('admin-console-btn').hidden = this.remoteUser?.role !== 'admin';
-    const canManageExamRequests = this.canManageExamRequests();
-    requiredElement<HTMLButtonElement>('exam-request-btn').hidden = !canManageExamRequests;
-    requiredElement<HTMLButtonElement>('qc-btn').hidden = !matchesQcRole(this.remoteUser?.role);
-    if (!canManageExamRequests && this.examRequestPage.isOpen()) this.examRequestPage.close();
     if (this.remoteUser?.role !== 'admin') this.adminConsole.close();
     const workspaceHasSeries = this.panes.some((pane) => pane.state != null);
     const frameCount = this.state?.metadata.frames.length ?? 0;
@@ -7197,11 +7776,8 @@ export class App {
     )) {
       control.disabled = !hasSeries;
     }
-    const reportButton = requiredElement<HTMLButtonElement>('report-panel-btn');
-    reportButton.disabled = !hasSeries || !this.remoteSeriesOpen;
-    reportButton.title = this.remoteSeriesOpen
-      ? '诊断报告：结构化撰写、签发与修订'
-      : '本地序列仅供阅片，不提供报告服务';
+    const localOnly = hasSeries && !this.remoteSeriesOpen;
+    requiredElement<HTMLElement>('retry-annotation-sync').hidden = localOnly;
     for (const button of document.querySelectorAll<HTMLButtonElement>('[data-tool]')) {
       button.classList.toggle('active', button.dataset.tool === this.state?.tool);
       button.setAttribute('aria-pressed', String(button.dataset.tool === this.state?.tool));
@@ -7282,9 +7858,11 @@ export class App {
     const maskPanel = requiredElement<HTMLElement>('mask-menu-panel');
     if (!hasSeries) maskPanel.hidden = true;
     maskButton.classList.toggle('active', maskMode);
-    maskButton.disabled = !hasSeries || this.viewerMode === 'vr' || this.multiPane;
-    if (this.multiPane) maskPanel.hidden = true;
-    maskButton.title = this.multiPane ? '多窗格对比模式下暂不可用' : 'Mask 标注';
+    maskButton.disabled = !hasSeries || !this.remoteSeriesOpen || this.viewerMode === 'vr' || this.multiPane;
+    if (this.multiPane || !this.remoteSeriesOpen) maskPanel.hidden = true;
+    maskButton.title = !this.remoteSeriesOpen
+      ? '本地临时阅片模式仅提供看图、窗宽窗位、测量与导出功能'
+      : this.multiPane ? '多窗格对比模式下暂不可用' : 'Mask 标注';
     maskButton.setAttribute('aria-expanded', String(!maskPanel.hidden));
     requiredElement<HTMLButtonElement>('revision-history-btn').hidden = !(
       hasSeries && this.remoteSeriesOpen && this.canViewDicomRevisions()
@@ -7768,10 +8346,6 @@ function clampDetailsWidth(width: number): number {
   return Math.min(DETAILS_MAX_WIDTH, Math.max(DETAILS_MIN_WIDTH, Math.round(width)));
 }
 
-function formatPersonName(value: string | null): string {
-  return value?.split('=')[0].split('^').filter(Boolean).join(' ') ?? '';
-}
-
 function formatDicomDate(value: string | null): string {
   if (!value || !/^\d{8}$/.test(value)) return value ?? '';
   return `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}`;
@@ -8037,10 +8611,6 @@ function mprSeriesScore(entry: RemoteSeriesSummary): number {
 
 function isMaskTool(tool: ToolMode | null | undefined): tool is MaskTool {
     return tool === 'mask_brush' || tool === 'mask_eraser';
-}
-
-function matchesQcRole(role: string | null | undefined): boolean {
-  return role === 'admin' || role === 'technician';
 }
 
 function localSegmentationSegment(): SegmentationSegment {

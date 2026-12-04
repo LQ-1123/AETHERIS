@@ -42,9 +42,6 @@ try {
   await page.screenshot({ path: `${outputDirectory}/password-reset-submitted.png` });
 
   // 管理员首次登录、不打开任何检查时，管理控制台入口必须立即出现。
-  if (await page.locator('#ca-cert-path').isEnabled()) {
-    await page.fill('#ca-cert-path', '/tmp/acceptance-ca.pem');
-  }
   await page.fill('#login-username', 'admin.wang');
   await page.fill('#login-password', 'admin-password-secure-2026');
   await page.click('#login-btn');

@@ -1,6 +1,9 @@
 //! Tauri IPC commands used by the viewer frontend.
 
 use crate::ai::AiState;
+use crate::export::{
+    ExportExtras, ExportFormat, LocalExportResult, PngRenderOptions, export_series_to_path,
+};
 use crate::mpr::{MprMetadata, MprRenderOptions, PixelStatistics, Plane, ProjectionMode, RoiShape};
 use crate::remote::{
     AdminUser, ClinicalWorkItem, DiagnosticReport, DicomDevice, DownloadProgress, ExamRequest,
@@ -664,6 +667,17 @@ pub async fn list_study_qc(
 }
 
 #[tauri::command]
+pub async fn get_study_qc(
+    study_uid: String,
+    state: State<'_, RemoteState>,
+) -> Result<StudyQcQueueRow, String> {
+    state
+        .get_study_qc(&study_uid)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 pub async fn update_study_qc(
     study_uid: String,
     revision: i32,
@@ -915,6 +929,7 @@ pub async fn create_exam_request(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn create_exam_request_for_study(
     study_uid: String,
     modality: String,
@@ -922,6 +937,10 @@ pub async fn create_exam_request_for_study(
     request_type: String,
     clinical_indication: String,
     scheduled_at: Option<String>,
+    patient_id: Option<String>,
+    patient_name: Option<String>,
+    patient_sex: Option<String>,
+    patient_birth_date: Option<String>,
     state: State<'_, RemoteState>,
 ) -> Result<ExamRequest, String> {
     state
@@ -932,6 +951,10 @@ pub async fn create_exam_request_for_study(
             &request_type,
             &clinical_indication,
             scheduled_at.as_deref(),
+            patient_id.as_deref(),
+            patient_name.as_deref(),
+            patient_sex.as_deref(),
+            patient_birth_date.as_deref(),
         )
         .await
         .map_err(|error| error.to_string())
@@ -1723,6 +1746,80 @@ pub async fn export_from_pacs(
     .await;
     state.end_transfer().await;
     result
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn export_series_format(
+    handle: Option<u64>,
+    stack_index: Option<u32>,
+    study_uid: Option<String>,
+    series_uid: Option<String>,
+    format: String,
+    destination: String,
+    window_center: Option<f64>,
+    window_width: Option<f64>,
+    voi_function: Option<String>,
+    inverted: Option<bool>,
+    extras: Option<ExportExtras>,
+    app: AppHandle,
+    viewer: State<'_, ViewerState>,
+    remote: State<'_, RemoteState>,
+) -> Result<LocalExportResult, String> {
+    let parsed_format = ExportFormat::parse(&format).map_err(|e| e.to_string())?;
+    let dest_path = PathBuf::from(&destination);
+    let export_extras = extras.unwrap_or_default();
+
+    let (active_handle, active_stack, temp_handle) = if let Some(h) = handle {
+        (h, stack_index.unwrap_or(0), None)
+    } else {
+        let Some(study) = study_uid.filter(|v| !v.trim().is_empty()) else {
+            return Err("缺少可导出的序列或检查标识".to_owned());
+        };
+        if parsed_format == ExportFormat::Dicom && !export_extras.has_any() {
+            export_from_pacs(study, series_uid, destination.clone(), app, remote).await?;
+            let bytes_written = std::fs::metadata(&dest_path).map(|m| m.len()).unwrap_or(0);
+            return Ok(LocalExportResult {
+                destination,
+                format: "dicom".to_owned(),
+                slice_count: 0,
+                bytes_written,
+            });
+        }
+        let Some(series) = series_uid.filter(|v| !v.trim().is_empty()) else {
+            return Err("该导出模式仅支持单个序列，请在序列行点击导出".to_owned());
+        };
+        let meta = open_remote_series(study, series, app, remote, viewer.clone()).await?;
+        (meta.handle, meta.active_stack, Some(meta.handle))
+    };
+
+    let viewer_ref = viewer.inner().clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let data = viewer_ref
+            .export_series_data(active_handle, active_stack)
+            .map_err(|e| e.to_string())?;
+        export_series_to_path(
+            &data,
+            parsed_format,
+            &dest_path,
+            PngRenderOptions {
+                window_center,
+                window_width,
+                voi_function: voi_function.as_deref(),
+                inverted: inverted.unwrap_or(false),
+            },
+            &export_extras,
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|error| format!("导出任务失败: {error}"));
+
+    if let Some(temp) = temp_handle {
+        let _ = viewer.close(temp);
+    }
+
+    result?
 }
 
 #[tauri::command]

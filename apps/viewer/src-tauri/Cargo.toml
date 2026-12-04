@@ -51,6 +51,10 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 tempfile = "3"
 rayon = "1.10"
 uuid = "1"
+flate2 = "1.1"
+byteorder = "1.5"
+png = "0.17"
+zip = { version = "4", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 pacs-core = { path = "../../../crates/pacs-core", features = ["fixtures"] }

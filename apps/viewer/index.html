@@ -21,15 +21,6 @@
           <input id="server-url" name="server" type="url" value="" required spellcheck="false" placeholder="https://pacs.example.com:8443" />
         </label>
         <label>
-          <span>CA 证书</span>
-          <span class="path-control">
-          <input id="ca-cert-path" name="certificate" type="text" spellcheck="false" placeholder="公共 HTTPS 证书可留空；私有 CA 可手动选择" />
-            <button id="choose-ca-btn" class="icon-button" type="button" title="选择 CA 证书" aria-label="选择 CA 证书">
-              <i data-lucide="folder-open"></i>
-            </button>
-          </span>
-        </label>
-        <label>
           <span>用户名</span>
           <input id="login-username" name="username" autocomplete="username" required />
         </label>
@@ -76,8 +67,8 @@
       </form>
     </dialog>
 
-    <main id="app-shell">
-      <header id="toolbar">
+    <main id="app-shell" data-topbar-mode="queue">
+      <header id="toolbar" data-topbar-mode="queue">
         <div class="toolbar-row toolbar-primary-row">
           <div class="tgroup toolbar-navigation-group">
             <div class="brand" aria-label="AETHERIS Medical Imaging Cloud">
@@ -85,21 +76,61 @@
               <span class="brand-name">AETHERIS</span>
             </div>
             <div class="toolbar-divider"></div>
-            <button id="queue-btn" class="icon-button toolbar-labeled-button" type="button" title="工作队列" aria-label="打开工作队列">
-              <i data-lucide="clipboard-list"></i><span>队列</span>
+            <button id="viewer-back-btn" class="icon-button toolbar-labeled-button toolbar-back-button" data-viewer-only type="button" title="返回工作队列" aria-label="返回工作队列">
+              <i data-lucide="arrow-left"></i><span>返回</span>
             </button>
-            <button id="exam-request-btn" class="icon-button toolbar-labeled-button" type="button" title="检查申请单" aria-label="打开检查申请单" hidden>
-              <i data-lucide="list-checks"></i><span>申请</span>
-            </button>
-            <button id="qc-btn" class="icon-button toolbar-labeled-button" type="button" title="影像质控工作台" aria-label="打开影像质控工作台" hidden>
-              <i data-lucide="shield-check"></i><span>质控</span>
-            </button>
-            <button id="open-btn" class="command-button" type="button" title="打开本地 DICOM 文件，仅用于阅片且不会上传服务器">
+            <button id="open-btn" class="command-button" type="button" title="打开本地 DICOM / NIfTI 文件，仅用于本地阅片且不会上传服务器">
               <i data-lucide="folder-open"></i><span>本地打开</span>
             </button>
           </div>
 
-          <div class="tgroup toolbar-mode-group">
+          <div id="toolbar-queue-controls" class="toolbar-queue-controls" data-queue-only>
+            <div class="segmented queue-source-tabs" role="tablist" aria-label="影像来源">
+              <button id="queue-source-hospital" class="active" type="button" role="tab" aria-selected="true" title="医院服务端患者队列">医院队列</button>
+              <button id="queue-source-local" type="button" role="tab" aria-selected="false" title="本地临时打开的 DICOM / NIfTI 影像（不入库）">本地影像</button>
+            </div>
+            <form id="queue-filters" class="topbar-queue-filters" role="search">
+              <div class="topbar-search-box">
+                <i data-lucide="search" aria-hidden="true"></i>
+                <input id="queue-query" type="search" placeholder="搜索患者姓名或 ID" autocomplete="off" aria-label="姓名或 Patient ID" />
+              </div>
+              <select id="queue-modality" aria-label="模态筛选" title="模态">
+                <option value="">全部模态</option>
+                <option value="CT">CT</option>
+                <option value="MR">MR</option>
+                <option value="CR">CR</option>
+                <option value="DX">DX</option>
+                <option value="US">US</option>
+                <option value="XA">XA</option>
+                <option value="MG">MG</option>
+              </select>
+              <select id="queue-report-status" aria-label="报告状态筛选" title="报告状态">
+                <option value="">全部状态</option>
+                <option value="pending">待书写</option>
+                <option value="writing">书写中</option>
+                <option value="locked">已锁定</option>
+                <option value="submitted">待审核</option>
+                <option value="under_review">审核中</option>
+                <option value="signed">已签发</option>
+              </select>
+              <select id="queue-tech-scope" aria-label="队列范围" title="技师队列视图" hidden>
+                <option value="all">全部检查</option>
+                <option value="unbound">待建档</option>
+                <option value="discarded">已弃用</option>
+              </select>
+              <button id="queue-more-filters-btn" class="toolbar-menu-trigger" data-toolbar-menu-button type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="queue-more-filters-panel" title="日期、部位与来源医院筛选">
+                <i data-lucide="sliders-horizontal"></i><span>筛选</span>
+              </button>
+              <button class="command-button topbar-queue-submit" type="submit" title="查询">
+                <i data-lucide="search"></i><span>查询</span>
+              </button>
+            </form>
+            <button id="queue-refresh" class="icon-button" type="button" title="刷新队列" aria-label="刷新队列">
+              <i data-lucide="refresh-cw"></i>
+            </button>
+          </div>
+
+          <div class="tgroup toolbar-mode-group" data-viewer-only>
             <span class="toolbar-group-label">显示</span>
             <div class="segmented view-mode-control" role="group" aria-label="显示模式">
               <button data-view-mode="2d" data-requires-series type="button" title="二维阅片" aria-label="二维阅片">2D</button>
@@ -108,7 +139,7 @@
             </div>
           </div>
 
-          <div class="tgroup toolbar-reading-group">
+          <div class="tgroup toolbar-reading-group" data-viewer-only>
             <span class="toolbar-group-label">阅片</span>
             <div class="segmented primary-tool-control" role="group" aria-label="常用阅片工具">
               <button data-tool="window" data-requires-series type="button" title="窗宽窗位" aria-label="窗宽窗位"><i data-lucide="sliders-horizontal"></i></button>
@@ -117,7 +148,7 @@
             </div>
           </div>
 
-          <div class="tgroup toolbar-analysis-group">
+          <div class="tgroup toolbar-analysis-group" data-viewer-only>
             <span class="toolbar-group-label">分析</span>
             <button id="measurement-menu-button" class="toolbar-menu-trigger" data-toolbar-menu-button data-menu-active-selector="[data-tool].active:not(:disabled)" data-requires-series type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="measurement-menu-panel" title="测量工具">
               <i data-lucide="ruler"></i><span>测量</span><i class="menu-chevron" data-lucide="chevron-down"></i>
@@ -130,9 +161,9 @@
             </button>
           </div>
 
-          <div class="tgroup toolbar-workflow-group">
-            <button id="report-panel-btn" class="icon-button toolbar-labeled-button toolbar-report-button" data-requires-series type="button" title="诊断报告：结构化撰写、签发与修订" aria-label="诊断报告">
-              <i data-lucide="file-text"></i><span>报告</span>
+          <div class="tgroup toolbar-export-group" data-viewer-only>
+            <button id="viewer-export-btn" class="icon-button toolbar-labeled-button" data-requires-series type="button" title="导出当前序列（DICOM / NIfTI / PNG）" aria-label="导出当前序列">
+              <i data-lucide="download"></i><span>导出</span>
             </button>
           </div>
 
@@ -144,7 +175,7 @@
           </div>
         </div>
 
-        <div class="toolbar-row toolbar-context-row">
+        <div class="toolbar-row toolbar-context-row" data-viewer-only>
           <div class="toolbar-context-section toolbar-mode-context">
             <span class="toolbar-context-label">模式参数</span>
             <label id="mpr-source-control" title="MPR 数据源" hidden>
@@ -202,6 +233,20 @@
           </div>
         </div>
       </header>
+
+      <section id="queue-more-filters-panel" class="toolbar-menu-panel queue-more-filters-panel" role="dialog" aria-label="高级筛选" hidden>
+        <span class="toolbar-menu-heading">更多筛选条件</span>
+        <div class="queue-more-filters-grid">
+          <label><span>起始日期</span><input id="queue-date-from" type="date" /></label>
+          <label><span>结束日期</span><input id="queue-date-to" type="date" /></label>
+          <label><span>检查部位</span><input id="queue-body-part" type="search" placeholder="如：胸部" /></label>
+          <label><span>来源医院</span><input id="queue-institution" type="search" placeholder="机构名称" /></label>
+        </div>
+        <footer class="queue-more-filters-actions">
+          <button id="queue-filters-reset" type="button">重置</button>
+          <button id="queue-filters-apply" class="command-button" type="button">应用筛选</button>
+        </footer>
+      </section>
 
       <section id="measurement-menu-panel" class="toolbar-menu-panel" role="menu" aria-label="测量工具" hidden>
         <span class="toolbar-menu-heading">测量工具</span>
@@ -502,6 +547,93 @@
           <div class="panel-footer" id="annotation-count">0 项标注</div>
         </aside>
 
+        <aside id="clinical-dock" class="clinical-dock" aria-label="临床工作区" hidden>
+          <header class="clinical-dock-header">
+            <div class="clinical-dock-tabs" role="tablist" aria-label="临床面板切换">
+              <button id="dock-tab-request" class="clinical-dock-tab" type="button" role="tab" aria-selected="false" hidden>申请建档</button>
+              <button id="dock-tab-report" class="clinical-dock-tab" type="button" role="tab" aria-selected="false" hidden>诊断报告</button>
+            </div>
+            <span id="dock-single-title" class="clinical-dock-single-title" hidden>临床信息</span>
+            <div class="clinical-dock-header-actions">
+              <button id="dock-popout-report" class="icon-button" type="button" title="弹出独立报告窗口" aria-label="弹出独立报告窗口" hidden>
+                <i data-lucide="external-link"></i>
+              </button>
+              <button id="dock-collapse-btn" class="icon-button" type="button" title="收起为右侧小条" aria-label="收起为右侧小条">
+                <i data-lucide="panel-right-close"></i>
+              </button>
+            </div>
+          </header>
+
+          <section id="dock-request-pane" class="dock-request-pane" hidden>
+            <div class="dock-section-head">
+              <strong>患者建档与检查申请</strong>
+              <span id="dock-request-status" class="dock-status-pill" data-state="unbound">待建档</span>
+            </div>
+            <div id="dock-request-summary" class="dock-request-summary" hidden></div>
+            <form id="dock-request-form" class="dock-request-form">
+              <div class="dock-form-grid">
+                <label><span>Patient ID *</span><input id="dock-req-patient-id" maxlength="64" required /></label>
+                <label><span>患者姓名 *</span><input id="dock-req-patient-name" maxlength="256" required /></label>
+                <label><span>出生日期</span><input id="dock-req-birth-date" type="date" /></label>
+                <label><span>性别</span><select id="dock-req-sex"><option value="">未提供</option><option value="M">男</option><option value="F">女</option><option value="O">其他</option></select></label>
+                <label><span>模态 *</span><select id="dock-req-modality" required><option value="CT">CT</option><option value="MR">MR</option><option value="CR">CR</option><option value="DX">DX</option><option value="US">US</option><option value="XA">XA</option><option value="MG">MG</option></select></label>
+                <label><span>检查部位 *</span><input id="dock-req-body-part" maxlength="128" placeholder="如：胸部" required /></label>
+                <label><span>检查类型 *</span><select id="dock-req-type" required><option value="平扫">平扫</option><option value="增强">增强</option><option value="平扫+增强">平扫+增强</option><option value="其他">其他</option></select></label>
+                <label><span>预约时间</span><input id="dock-req-scheduled-at" type="datetime-local" /></label>
+              </div>
+              <label class="dock-indication-field"><span>临床指征 / 主诉 *</span><textarea id="dock-req-indication" rows="3" maxlength="4096" required placeholder="填写症状或检查目的…"></textarea></label>
+              <p id="dock-req-error" class="dialog-error" role="alert" hidden></p>
+              <p id="dock-req-notice" class="dock-notice" role="status" hidden></p>
+              <button id="dock-req-submit" class="command-button dock-submit-btn" type="submit">保存申请单并绑定患者</button>
+            </form>
+
+            <div class="dock-tech-tools">
+              <div class="dock-section-head">
+                <strong>影像管理</strong>
+                <span id="dock-qc-badge" class="dock-qc-pill" data-status="qc_passed">可用</span>
+              </div>
+              <div class="dock-tool-buttons">
+                <button id="dock-edit-tags-btn" type="button"><i data-lucide="edit-3"></i><span>编辑标签</span></button>
+                <button id="dock-discard-toggle-btn" class="danger-outline" type="button"><i data-lucide="ban"></i><span>弃用影像</span></button>
+              </div>
+              <form id="dock-discard-box" class="dock-discard-box" hidden>
+                <label>
+                  <span>不合格原因 *</span>
+                  <select id="dock-discard-reason">
+                    <option value="伪影严重">伪影严重</option>
+                    <option value="扫描部位错误">扫描部位错误</option>
+                    <option value="图像缺帧/不完整">图像缺帧 / 不完整</option>
+                    <option value="患者信息错配">患者信息错配</option>
+                    <option value="其他不合格">其他不合格</option>
+                  </select>
+                </label>
+                <label>
+                  <span>备注说明 *</span>
+                  <textarea id="dock-discard-comment" rows="2" maxlength="1024" required placeholder="说明弃用原因（提交后常规医生队列将隐藏该检查）"></textarea>
+                </label>
+                <footer class="dock-discard-actions">
+                  <button id="dock-discard-cancel" type="button">取消</button>
+                  <button id="dock-discard-confirm" class="danger-solid" type="submit">确认弃用</button>
+                </footer>
+              </form>
+            </div>
+          </section>
+
+          <section id="dock-report-pane" class="dock-report-pane" hidden>
+            <div id="dock-report-popped-note" class="dock-report-popped-note" hidden>
+              <p>诊断报告已弹出到独立窗口。关闭独立窗口后，此处将自动恢复。</p>
+              <button id="dock-focus-popout-btn" class="command-button" type="button">聚焦报告窗口</button>
+            </div>
+            <div id="clinical-dock-report-host" class="clinical-dock-report-host"></div>
+          </section>
+        </aside>
+
+        <button id="clinical-dock-bar" class="clinical-dock-bar" type="button" title="展开临床工作区" aria-label="展开临床工作区" hidden>
+          <i data-lucide="panel-right-open"></i>
+          <span id="dock-bar-label">诊断报告</span>
+          <span id="dock-bar-badge" class="dock-bar-badge" hidden></span>
+        </button>
+
         <section id="report-workspace" hidden aria-label="报告工作台">
           <header class="report-nav">
             <div class="report-nav-left">
@@ -616,99 +748,79 @@
       </section>
 
       <section id="queue-page" hidden aria-label="患者队列">
-        <header class="queue-nav">
+        <header class="queue-nav queue-subbar">
           <div class="queue-nav-left">
-            <button id="queue-back" class="icon-button" type="button" title="返回阅片" aria-label="返回阅片">
-              <i data-lucide="arrow-left"></i>
-            </button>
             <div>
-              <strong>患者队列</strong>
+              <strong id="queue-view-heading">医院患者队列</strong>
               <span id="queue-count">本页 0 项</span>
             </div>
           </div>
-          <button id="queue-refresh" class="icon-button" type="button" title="刷新" aria-label="刷新队列">
-            <i data-lucide="refresh-cw"></i>
-          </button>
+          <div class="queue-drop-hint-pill">
+            <i data-lucide="upload"></i>
+            <span>支持拖入 DICOM / NIfTI (.nii / .nii.gz) 直接本地阅片</span>
+          </div>
         </header>
 
-        <form id="queue-filters" class="queue-filters" role="search">
-          <label class="queue-query-field">
-            <span>姓名 / Patient ID</span>
-            <input id="queue-query" type="search" placeholder="搜索姓名或 ID" autocomplete="off" />
-          </label>
-          <label>
-            <span>起始日期</span>
-            <input id="queue-date-from" type="date" />
-          </label>
-          <label>
-            <span>结束日期</span>
-            <input id="queue-date-to" type="date" />
-          </label>
-          <label>
-            <span>模态</span>
-            <select id="queue-modality">
-              <option value="">全部</option>
-              <option value="CT">CT</option>
-              <option value="MR">MR</option>
-              <option value="CR">CR</option>
-              <option value="DX">DX</option>
-              <option value="US">US</option>
-              <option value="XA">XA</option>
-              <option value="MG">MG</option>
-            </select>
-          </label>
-          <label>
-            <span>部位</span>
-            <input id="queue-body-part" type="search" placeholder="检查部位" />
-          </label>
-          <label>
-            <span>报告状态</span>
-            <select id="queue-report-status">
-              <option value="">全部</option>
-              <option value="pending">待书写</option>
-              <option value="writing">书写中</option>
-              <option value="locked">已锁定</option>
-              <option value="submitted">待审核</option>
-              <option value="under_review">审核中</option>
-              <option value="signed">已签发</option>
-            </select>
-          </label>
-          <label class="queue-institution-field">
-            <span>来源医院</span>
-            <input id="queue-institution" type="search" placeholder="机构名称" />
-          </label>
-          <button class="command-button queue-filter-submit" type="submit">
-            <i data-lucide="search"></i><span>查询</span>
-          </button>
-        </form>
-
-        <div class="queue-table-wrap">
-          <table class="queue-table">
-            <thead>
-              <tr>
-                <th scope="col"><button type="button" data-queue-sort="patient_name">患者 <span class="queue-sort-indicator"></span></button></th>
-                <th scope="col"><button type="button" data-queue-sort="study_date">检查日期 <span class="queue-sort-indicator"></span></button></th>
-                <th scope="col"><button type="button" data-queue-sort="modality">模态 <span class="queue-sort-indicator"></span></button></th>
-                <th scope="col">部位 / 描述</th>
-                <th scope="col"><button type="button" data-queue-sort="report_status">报告状态 <span class="queue-sort-indicator"></span></button></th>
-                <th scope="col"><button type="button" data-queue-sort="institution">来源医院 <span class="queue-sort-indicator"></span></button></th>
-                <th scope="col">序列</th>
-                <th scope="col" class="queue-actions-heading">操作</th>
-              </tr>
-            </thead>
-            <tbody id="queue-body"></tbody>
-          </table>
-          <div id="queue-status" class="worklist-status" aria-live="polite"></div>
+        <div id="queue-hospital-view" class="queue-view-container">
+          <div class="queue-table-wrap">
+            <table class="queue-table">
+              <thead>
+                <tr>
+                  <th scope="col"><button type="button" data-queue-sort="patient_name">患者 <span class="queue-sort-indicator"></span></button></th>
+                  <th scope="col"><button type="button" data-queue-sort="study_date">检查日期 <span class="queue-sort-indicator"></span></button></th>
+                  <th scope="col"><button type="button" data-queue-sort="modality">模态 <span class="queue-sort-indicator"></span></button></th>
+                  <th scope="col">部位 / 描述</th>
+                  <th scope="col"><button type="button" data-queue-sort="report_status">报告状态 <span class="queue-sort-indicator"></span></button></th>
+                  <th scope="col"><button type="button" data-queue-sort="institution">来源医院 <span class="queue-sort-indicator"></span></button></th>
+                  <th scope="col">序列</th>
+                  <th scope="col" class="queue-actions-heading">操作</th>
+                </tr>
+              </thead>
+              <tbody id="queue-body"></tbody>
+            </table>
+            <div id="queue-status" class="worklist-status" aria-live="polite"></div>
+          </div>
+          <footer class="queue-pagination">
+            <button id="queue-previous" class="icon-button" type="button" title="上一页" aria-label="上一页">
+              <i data-lucide="chevron-left"></i>
+            </button>
+            <span id="queue-page-label">第 1 页</span>
+            <button id="queue-next" class="icon-button" type="button" title="下一页" aria-label="下一页">
+              <i data-lucide="chevron-right"></i>
+            </button>
+          </footer>
         </div>
-        <footer class="queue-pagination">
-          <button id="queue-previous" class="icon-button" type="button" title="上一页" aria-label="上一页">
-            <i data-lucide="chevron-left"></i>
-          </button>
-          <span id="queue-page-label">第 1 页</span>
-          <button id="queue-next" class="icon-button" type="button" title="下一页" aria-label="下一页">
-            <i data-lucide="chevron-right"></i>
-          </button>
-        </footer>
+
+        <div id="queue-local-view" class="queue-view-container" hidden>
+          <div class="queue-table-wrap">
+            <table class="queue-table queue-local-table">
+              <thead>
+                <tr>
+                  <th scope="col">影像名称 / 患者</th>
+                  <th scope="col">格式</th>
+                  <th scope="col">模态 / 尺寸</th>
+                  <th scope="col">层数 / 帧数</th>
+                  <th scope="col">最近打开</th>
+                  <th scope="col" class="queue-actions-heading">操作</th>
+                </tr>
+              </thead>
+              <tbody id="queue-local-body"></tbody>
+            </table>
+            <div id="queue-local-empty" class="queue-local-empty" hidden>
+              <i data-lucide="folder-open"></i>
+              <strong>暂无本地影像</strong>
+              <span>点击左上角“本地打开”，或将 DICOM 文件 / 文件夹、NIfTI（.nii / .nii.gz）文件直接拖入此窗口</span>
+            </div>
+          </div>
+        </div>
+
+        <div id="queue-drop-overlay" class="queue-drop-overlay" hidden>
+          <div class="queue-drop-overlay-card">
+            <i data-lucide="upload"></i>
+            <strong>释放即可本地打开</strong>
+            <span>支持 DICOM 文件 / 文件夹与 NIfTI (.nii / .nii.gz)，仅保留在本地，不上传服务器</span>
+          </div>
+        </div>
       </section>
 
       <section id="exam-request-page" hidden aria-label="检查申请单">
@@ -940,6 +1052,59 @@
         <footer class="dialog-actions">
           <button id="lifecycle-action-cancel" type="button">取消</button>
           <button id="lifecycle-action-submit" class="command-button" type="submit"><i data-lucide="check"></i><span id="lifecycle-action-submit-label">确认</span></button>
+        </footer>
+      </form>
+    </dialog>
+
+    <dialog id="export-format-dialog" class="operational-dialog export-format-dialog" aria-labelledby="export-format-title">
+      <header class="dialog-heading">
+        <div>
+          <h2 id="export-format-title">导出影像序列</h2>
+          <span id="export-format-subtitle">选择导出格式用于科研分析或格式转换</span>
+        </div>
+        <button id="export-format-close" class="icon-button" type="button" title="关闭" aria-label="关闭"><i data-lucide="x"></i></button>
+      </header>
+      <form id="export-format-form" class="export-format-form">
+        <label class="export-format-option">
+          <input type="radio" name="exportFormat" value="dicom" checked />
+          <div>
+            <strong>DICOM (.zip)</strong>
+            <small>保留原始 DICOM 标签与无损像素切片（适合 PACS 归档与临床互通）</small>
+          </div>
+        </label>
+        <label class="export-format-option">
+          <input type="radio" name="exportFormat" value="nifti" />
+          <div>
+            <strong>NIfTI-1 (.nii.gz)</strong>
+            <small>导出 3D 体数据 + RAS 空间仿射矩阵，物理值已应用 Rescale（适合科研与 AI 训练）</small>
+          </div>
+        </label>
+        <label class="export-format-option">
+          <input type="radio" name="exportFormat" value="png" />
+          <div>
+            <strong>PNG 切片集 (.zip)</strong>
+            <small>按当前/默认窗宽窗位渲染为 8-bit PNG 图像序列（适合汇报、演示与预览）</small>
+          </div>
+        </label>
+        <section class="export-extras-section" aria-label="附加临床标注导出选项">
+          <div class="export-extras-heading">标注与分割 Mask（可选）</div>
+          <label class="export-extra-checkbox">
+            <input id="export-include-annotations" type="checkbox" />
+            <span>包含测量与矢量标注</span>
+            <small id="export-annotations-count" class="export-extra-count">无标注</small>
+          </label>
+          <label class="export-extra-checkbox">
+            <input id="export-include-masks" type="checkbox" />
+            <span>包含分割 Mask</span>
+            <small id="export-masks-count" class="export-extra-count">无 Mask</small>
+          </label>
+          <p id="export-extras-note" class="export-extras-note"></p>
+        </section>
+        <p id="export-format-hint" class="export-format-hint" hidden></p>
+        <p id="export-format-error" class="dialog-error" role="alert" hidden></p>
+        <footer>
+          <button id="export-format-cancel" type="button">取消</button>
+          <button id="export-format-submit" class="command-button" type="submit"><i data-lucide="download"></i><span>选择位置并导出</span></button>
         </footer>
       </form>
     </dialog>

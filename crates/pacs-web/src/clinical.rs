@@ -785,7 +785,7 @@ async fn claim_study(
     Extension(identity): Extension<Identity>,
     Path(study_uid): Path<String>,
 ) -> Result<Json<usize>, ApiError> {
-    if identity.role != Role::Radiologist {
+    if !matches!(identity.role, Role::Radiologist | Role::Admin) {
         return Err(ApiError::forbidden("radiologist_required"));
     }
     pacs_core::Uid::parse(&study_uid)
@@ -814,7 +814,7 @@ async fn release_study(
     Extension(identity): Extension<Identity>,
     Path(study_uid): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    if identity.role != Role::Radiologist {
+    if !matches!(identity.role, Role::Radiologist | Role::Admin) {
         return Err(ApiError::forbidden("radiologist_required"));
     }
     pacs_core::Uid::parse(&study_uid)
@@ -925,7 +925,7 @@ async fn claim(
     Path(work_id): Path<Uuid>,
     Json(req): Json<RevisionRequest>,
 ) -> Result<StatusCode, ApiError> {
-    if identity.role != Role::Radiologist {
+    if !matches!(identity.role, Role::Radiologist | Role::Admin) {
         return Err(ApiError::forbidden("radiologist_required"));
     }
     pacs_db::claim_work_item(
@@ -1101,6 +1101,14 @@ struct ExistingStudyExamRequestPayload {
     request_type: String,
     clinical_indication: String,
     scheduled_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    patient_id: Option<String>,
+    #[serde(default)]
+    patient_name: Option<String>,
+    #[serde(default)]
+    patient_sex: Option<String>,
+    #[serde(default)]
+    patient_birth_date: Option<NaiveDate>,
 }
 
 async fn create_exam_request_for_study(
@@ -1123,6 +1131,10 @@ async fn create_exam_request_for_study(
             request_type: &req.request_type,
             clinical_indication: &req.clinical_indication,
             scheduled_at: req.scheduled_at,
+            patient_id: req.patient_id.as_deref(),
+            patient_name: req.patient_name.as_deref(),
+            patient_sex: req.patient_sex.as_deref(),
+            patient_birth_date: req.patient_birth_date,
         },
     )
     .await
@@ -2102,7 +2114,7 @@ async fn create_report(
     Extension(identity): Extension<Identity>,
     Json(req): Json<CreateReportRequest>,
 ) -> Result<(StatusCode, Json<pacs_db::DiagnosticReport>), ApiError> {
-    if identity.role != Role::Radiologist {
+    if !matches!(identity.role, Role::Radiologist | Role::Admin) {
         return Err(ApiError::forbidden("radiologist_required"));
     }
     if !pacs_db::can_diagnose_study(
@@ -2149,7 +2161,7 @@ async fn begin_amendment(
     Path(report_id): Path<Uuid>,
     Json(req): Json<AmendmentRequest>,
 ) -> Result<Json<pacs_db::DiagnosticReport>, ApiError> {
-    if identity.role != Role::Radiologist {
+    if !matches!(identity.role, Role::Radiologist | Role::Admin) {
         return Err(ApiError::forbidden("radiologist_required"));
     }
     require_report_access(&state, &identity, report_id).await?;
@@ -2227,7 +2239,7 @@ async fn generate_ai_draft(
     Path(report_id): Path<Uuid>,
     Json(req): Json<AiDraftRequest>,
 ) -> Result<Json<AiDraftResponse>, ApiError> {
-    if identity.role != Role::Radiologist {
+    if !matches!(identity.role, Role::Radiologist | Role::Admin) {
         return Err(ApiError::forbidden("radiologist_required"));
     }
     require_report_access(&state, &identity, report_id).await?;
@@ -2358,7 +2370,7 @@ async fn apply_ai_draft(
     Extension(identity): Extension<Identity>,
     Path((report_id, run_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
-    if identity.role != Role::Radiologist {
+    if !matches!(identity.role, Role::Radiologist | Role::Admin) {
         return Err(ApiError::forbidden("radiologist_required"));
     }
     require_report_access(&state, &identity, report_id).await?;
@@ -2409,7 +2421,7 @@ async fn update_draft(
     Path(report_id): Path<Uuid>,
     Json(req): Json<DraftRequest>,
 ) -> Result<Json<pacs_db::DiagnosticReport>, ApiError> {
-    if identity.role != Role::Radiologist {
+    if !matches!(identity.role, Role::Radiologist | Role::Admin) {
         return Err(ApiError::forbidden("radiologist_required"));
     }
     require_report_access(&state, &identity, report_id).await?;
@@ -2439,7 +2451,7 @@ async fn sign_report(
     Path(report_id): Path<Uuid>,
     Json(req): Json<RevisionRequest>,
 ) -> Result<StatusCode, ApiError> {
-    if identity.role != Role::Radiologist {
+    if !matches!(identity.role, Role::Radiologist | Role::Admin) {
         return Err(ApiError::forbidden("radiologist_required"));
     }
     require_report_access(&state, &identity, report_id).await?;
@@ -2463,7 +2475,7 @@ async fn submit_report(
     Path(report_id): Path<Uuid>,
     Json(req): Json<RevisionRequest>,
 ) -> Result<StatusCode, ApiError> {
-    if identity.role != Role::Radiologist {
+    if !matches!(identity.role, Role::Radiologist | Role::Admin) {
         return Err(ApiError::forbidden("radiologist_required"));
     }
     require_report_access(&state, &identity, report_id).await?;
@@ -2481,15 +2493,16 @@ async fn submit_report(
 }
 
 async fn require_review_permission(state: &WebState, identity: &Identity) -> Result<(), ApiError> {
-    if identity.role == Role::Radiologist
-        && (identity.role.can(Permission::ReviewReport)
-            || pacs_auth::repository::has_permission_grant(
-                &state.pool,
-                identity.user_id,
-                Permission::ReviewReport,
-            )
-            .await
-            .map_err(ApiError::auth_repo)?)
+    if identity.role == Role::Admin
+        || (identity.role == Role::Radiologist
+            && (identity.role.can(Permission::ReviewReport)
+                || pacs_auth::repository::has_permission_grant(
+                    &state.pool,
+                    identity.user_id,
+                    Permission::ReviewReport,
+                )
+                .await
+                .map_err(ApiError::auth_repo)?))
     {
         Ok(())
     } else {

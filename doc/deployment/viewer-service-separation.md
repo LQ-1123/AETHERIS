@@ -40,7 +40,7 @@ AETHERIS_SERVICE_URL=https://service.example.com:8443 npm run tauri:build:remote
 npm run check:remote-artifact -- src-tauri/target/release/bundle
 ```
 
-不设置 `AETHERIS_SERVICE_URL` 时，用户在首次登录页面填写 Service HTTPS 地址。公共证书使用系统信任链；机构私有 CA 可在登录页选择 CA 文件。客户端禁止跳过 TLS 校验。
+不设置 `AETHERIS_SERVICE_URL` 时，用户在首次登录页面填写 Service HTTPS 地址。公共证书使用系统信任链。部署使用机构私有 CA 时，由管理员将根证书加入客户端系统或浏览器的信任库，用户登录时只需填写账号和密码。
 
 需要构建保留原单机栈的 Local Edition 时使用：
 

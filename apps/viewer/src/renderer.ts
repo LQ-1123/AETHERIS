@@ -409,7 +409,7 @@ export class Renderer {
       selected ? context.fill() : context.stroke();
     }
 
-    const label = this.annotationValue(annotation, frame);
+    const label = formatAnnotationSummary(annotation, frame);
     if (label) this.drawLabel(label, points[points.length - 1], color);
     context.restore();
   }
@@ -464,19 +464,6 @@ export class Renderer {
       context.lineTo(points[1].x, points[1].y);
     }
     context.stroke();
-  }
-
-  private annotationValue(annotation: Annotation, frame: FrameMetadata): string | null {
-    const statistics = annotationLabel(annotation);
-    if (statistics) return statistics;
-    if (annotation.kind === 'length') {
-      const distance = measurementValue(annotation.start, annotation.end, frame.spacing);
-      const caveat = frame.spacing.confidence === 'detector' ? '  探测器平面' : '';
-      return `${distance.value.toFixed(distance.unit === 'mm' ? 1 : 0)} ${distance.unit}${caveat}`;
-    }
-    if (annotation.kind === 'angle') return `${angleDegrees(annotation, frame.spacing).toFixed(1)}°`;
-    if (annotation.measurementError) return annotation.measurementError;
-    return annotation.syncState === 'error' ? '同步失败' : null;
   }
 
   private drawLabel(label: string, anchor: Point, color: string): void {
@@ -535,6 +522,107 @@ function drawArrowHead(
   context.closePath();
   context.fill();
   context.restore();
+}
+
+export function formatAnnotationSummary(annotation: Annotation, frame: FrameMetadata): string | null {
+  const statistics = annotationLabel(annotation);
+  if (statistics) return statistics;
+  if (annotation.kind === 'length') {
+    const distance = measurementValue(annotation.start, annotation.end, frame.spacing);
+    const caveat = frame.spacing.confidence === 'detector' ? '  探测器平面' : '';
+    return `${distance.value.toFixed(distance.unit === 'mm' ? 1 : 0)} ${distance.unit}${caveat}`;
+  }
+  if (annotation.kind === 'angle') return `${angleDegrees(annotation, frame.spacing).toFixed(1)}°`;
+  if (annotation.measurementError) return annotation.measurementError;
+  return annotation.syncState === 'error' ? '同步失败' : null;
+}
+
+/** 在图像原始像素坐标上离线绘制矢量与测量标注，输出透明底 RGBA PNG 供导出合成。 */
+export async function renderAnnotationsOverlayPng(
+  frame: FrameMetadata,
+  annotations: Annotation[],
+): Promise<number[] | null> {
+  if (!annotations.length || typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = frame.cols;
+  canvas.height = frame.rows;
+  const context = canvas.getContext('2d');
+  if (!context) return null;
+
+  const scale = Math.max(0.8, Math.min(frame.cols, frame.rows) / 512);
+  const lineWidth = Math.max(1.5, 1.75 * scale);
+  const fontSize = Math.max(11, Math.round(12 * scale));
+  const lineHeight = Math.round(fontSize * 1.35);
+
+  for (const annotation of annotations) {
+    const color = '#ffd166';
+    const points = annotationPoints(annotation);
+    context.save();
+    context.strokeStyle = color;
+    context.fillStyle = color;
+    context.lineWidth = lineWidth;
+
+    context.beginPath();
+    if (annotation.kind === 'ellipse_roi') {
+      const cx = (annotation.start.x + annotation.end.x) / 2;
+      const cy = (annotation.start.y + annotation.end.y) / 2;
+      const rx = Math.abs(annotation.end.x - annotation.start.x) / 2;
+      const ry = Math.abs(annotation.end.y - annotation.start.y) / 2;
+      context.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+    } else if (annotation.kind === 'rectangle_roi') {
+      const x = Math.min(annotation.start.x, annotation.end.x);
+      const y = Math.min(annotation.start.y, annotation.end.y);
+      const w = Math.abs(annotation.end.x - annotation.start.x);
+      const h = Math.abs(annotation.end.y - annotation.start.y);
+      context.rect(x, y, w, h);
+    } else if (annotation.kind === 'angle') {
+      context.moveTo(points[0].x, points[0].y);
+      context.lineTo(points[1].x, points[1].y);
+      context.lineTo(points[2].x, points[2].y);
+    } else if (annotation.kind === 'point_probe') {
+      const p = points[0];
+      const r = 6 * scale;
+      context.moveTo(p.x - r, p.y);
+      context.lineTo(p.x + r, p.y);
+      context.moveTo(p.x, p.y - r);
+      context.lineTo(p.x, p.y + r);
+    } else {
+      context.moveTo(points[0].x, points[0].y);
+      context.lineTo(points[1].x, points[1].y);
+    }
+    context.stroke();
+
+    if (annotation.kind === 'arrow') drawArrowHead(context, points[0], points[1], color);
+    for (const point of points) {
+      context.beginPath();
+      context.arc(point.x, point.y, 2.5 * scale, 0, Math.PI * 2);
+      context.stroke();
+    }
+
+    const label = formatAnnotationSummary(annotation, frame);
+    if (label && points.length) {
+      const anchor = points[points.length - 1];
+      const lines = label.split('\n');
+      context.font = `${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+      const width = Math.max(...lines.map((line) => context.measureText(line).width));
+      const padX = Math.round(5 * scale);
+      const x = Math.min(Math.max(4, anchor.x + 8 * scale), Math.max(4, frame.cols - width - padX * 2 - 4));
+      const y = Math.min(
+        Math.max(lineHeight + 4, anchor.y - 6 * scale),
+        Math.max(lineHeight + 4, frame.rows - lines.length * lineHeight - 4),
+      );
+      context.fillStyle = 'rgba(10, 14, 18, 0.88)';
+      context.fillRect(x - padX, y - fontSize, width + padX * 2, lines.length * lineHeight + 2);
+      context.fillStyle = color;
+      lines.forEach((line, index) => context.fillText(line, x, y + index * lineHeight));
+    }
+    context.restore();
+  }
+
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+  if (!blob) return null;
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  return Array.from(bytes);
 }
 
 export function imageGeometry(frame: FrameMetadata): ImageGeometry {

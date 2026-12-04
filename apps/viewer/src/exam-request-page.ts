@@ -50,7 +50,7 @@ export class ExamRequestPage {
   private opened = false;
 
   constructor(private readonly options: ExamRequestPageOptions) {
-    required<HTMLButtonElement>('exam-request-btn').addEventListener('click', () => this.open());
+    document.getElementById('exam-request-btn')?.addEventListener('click', () => this.open());
     required<HTMLButtonElement>('exam-request-back').addEventListener('click', () => this.close());
     required<HTMLButtonElement>('exam-request-refresh').addEventListener('click', () => void this.load());
     required<HTMLButtonElement>('exam-request-new').addEventListener('click', () => this.openEditor());
@@ -94,7 +94,7 @@ export class ExamRequestPage {
     this.workspace.hidden = false;
     if (this.navigator) this.navigator.hidden = false;
     this.options.onClose?.();
-    required<HTMLButtonElement>('exam-request-btn').focus();
+    document.getElementById('exam-request-btn')?.focus();
   }
 
   isOpen(): boolean { return this.opened; }

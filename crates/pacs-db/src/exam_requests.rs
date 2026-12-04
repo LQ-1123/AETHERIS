@@ -46,15 +46,19 @@ pub struct ExamRequestInput<'a> {
 
 /// 为已入库检查开具申请单时可填写的请求信息。
 ///
-/// 患者快照和目标 Study 一律从服务端的已入库检查读取，避免客户端把申请单
-/// 绑定到另一位患者或另一家机构的检查。
-#[derive(Debug, Clone)]
+/// 当设备上传的影像尚未绑定完整患者信息时，技师或管理员可随申请单
+/// 补全或重绑定患者 ID / 姓名 / 性别 / 出生日期（同机构边界内）。
+#[derive(Debug, Clone, Default)]
 pub struct ExistingStudyExamRequestInput<'a> {
     pub modality: &'a str,
     pub body_part: &'a str,
     pub request_type: &'a str,
     pub clinical_indication: &'a str,
     pub scheduled_at: Option<DateTime<Utc>>,
+    pub patient_id: Option<&'a str>,
+    pub patient_name: Option<&'a str>,
+    pub patient_sex: Option<&'a str>,
+    pub patient_birth_date: Option<NaiveDate>,
 }
 
 const EXAM_REQUEST_SELECT: &str = r#"SELECT er.id,er.patient_id,er.patient_name,er.patient_birth_date,er.patient_sex,
@@ -98,7 +102,30 @@ fn validate_existing_study_input(input: &ExistingStudyExamRequestInput<'_>) -> R
         input.body_part,
         input.request_type,
         input.clinical_indication,
-    )
+    )?;
+    if let Some(pid) = input
+        .patient_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        && pid.chars().count() > 64
+    {
+        return Err(DbError::Invalid("患者 ID 不能超过 64 个字符".to_owned()));
+    }
+    if let Some(name) = input
+        .patient_name
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        && name.chars().count() > 256
+    {
+        return Err(DbError::Invalid("患者姓名不能超过 256 个字符".to_owned()));
+    }
+    if input
+        .patient_sex
+        .is_some_and(|value| !value.trim().is_empty() && value.trim().chars().count() > 16)
+    {
+        return Err(DbError::Invalid("患者性别格式无效".to_owned()));
+    }
+    Ok(())
 }
 
 fn validate_request_fields(
@@ -216,6 +243,126 @@ pub async fn create_exam_request_for_study(
     validate_existing_study_input(&input)?;
     let id = Uuid::new_v4();
     let mut tx = pool.begin().await?;
+
+    let target: Option<(i64, i64, String)> = sqlx::query_as(
+        r#"SELECT st.id, st.patient_fk, p.patient_id
+           FROM studies st
+           JOIN patients p ON p.id=st.patient_fk
+           JOIN users u ON u.id=$3 AND u.institution_id=$1 AND u.is_active
+           WHERE st.institution_id=$1 AND st.study_instance_uid=$2 AND st.storage_tier<>'quarantine'
+             AND EXISTS(SELECT 1 FROM series se JOIN instances i ON i.series_fk=se.id
+                        WHERE se.study_fk=st.id)"#,
+    )
+    .bind(institution_id)
+    .bind(study_uid)
+    .bind(requested_by)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some((study_id, current_patient_fk, current_patient_id)) = target else {
+        return Err(DbError::NotFound);
+    };
+
+    let already_bound: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM exam_requests WHERE institution_id=$1 AND study_fk=$2)",
+    )
+    .bind(institution_id)
+    .bind(study_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if already_bound {
+        return Err(DbError::Conflict("该检查已绑定其他申请单".to_owned()));
+    }
+
+    let next_patient_id = input
+        .patient_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let next_name = input
+        .patient_name
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let next_norm = next_name.map(pacs_core::normalize_person_name);
+    let next_sex = input
+        .patient_sex
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let next_birth_date = input.patient_birth_date;
+
+    if next_patient_id.is_some()
+        || next_name.is_some()
+        || next_sex.is_some()
+        || next_birth_date.is_some()
+    {
+        if let Some(pid) = next_patient_id.filter(|pid| *pid != current_patient_id) {
+            let existing_patient_fk: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM patients WHERE institution_id=$1 AND patient_id=$2",
+            )
+            .bind(institution_id)
+            .bind(pid)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(existing_fk) = existing_patient_fk {
+                sqlx::query("UPDATE studies SET patient_fk=$1 WHERE id=$2")
+                    .bind(existing_fk)
+                    .bind(study_id)
+                    .execute(&mut *tx)
+                    .await?;
+                if next_name.is_some() || next_sex.is_some() || next_birth_date.is_some() {
+                    sqlx::query(
+                        r#"UPDATE patients SET
+                             name=COALESCE($2,name),
+                             name_normalized=COALESCE($3,name_normalized),
+                             sex=COALESCE($4,sex),
+                             birth_date=COALESCE($5,birth_date)
+                           WHERE id=$1"#,
+                    )
+                    .bind(existing_fk)
+                    .bind(next_name)
+                    .bind(next_norm.as_deref())
+                    .bind(next_sex)
+                    .bind(next_birth_date)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            } else {
+                sqlx::query(
+                    r#"UPDATE patients SET
+                         patient_id=$2,
+                         name=COALESCE($3,name),
+                         name_normalized=COALESCE($4,name_normalized),
+                         sex=COALESCE($5,sex),
+                         birth_date=COALESCE($6,birth_date)
+                       WHERE id=$1"#,
+                )
+                .bind(current_patient_fk)
+                .bind(pid)
+                .bind(next_name)
+                .bind(next_norm.as_deref())
+                .bind(next_sex)
+                .bind(next_birth_date)
+                .execute(&mut *tx)
+                .await?;
+            }
+        } else {
+            sqlx::query(
+                r#"UPDATE patients SET
+                     name=COALESCE($2,name),
+                     name_normalized=COALESCE($3,name_normalized),
+                     sex=COALESCE($4,sex),
+                     birth_date=COALESCE($5,birth_date)
+                   WHERE id=$1"#,
+            )
+            .bind(current_patient_fk)
+            .bind(next_name)
+            .bind(next_norm.as_deref())
+            .bind(next_sex)
+            .bind(next_birth_date)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+
     let created: Option<Uuid> = sqlx::query_scalar(
         r#"INSERT INTO exam_requests(
              id,institution_id,patient_id,patient_name,patient_birth_date,patient_sex,
@@ -230,9 +377,7 @@ pub async fn create_exam_request_for_study(
            FROM studies st
            JOIN patients p ON p.id=st.patient_fk
            JOIN users u ON u.id=$8 AND u.institution_id=$2 AND u.is_active
-           WHERE st.institution_id=$2 AND st.study_instance_uid=$3 AND st.storage_tier<>'quarantine'
-             AND EXISTS(SELECT 1 FROM series se JOIN instances i ON i.series_fk=se.id
-                        WHERE se.study_fk=st.id)
+           WHERE st.id=$10 AND st.institution_id=$2 AND st.study_instance_uid=$3
            RETURNING id"#,
     )
     .bind(id)
@@ -244,6 +389,7 @@ pub async fn create_exam_request_for_study(
     .bind(input.clinical_indication.trim())
     .bind(requested_by)
     .bind(input.scheduled_at)
+    .bind(study_id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(|error| match error {

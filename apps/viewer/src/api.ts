@@ -769,7 +769,17 @@ async function webInvoke<T>(command: string, args: Record<string, unknown> = {})
     case 'list_worklist': return browserRequest('GET', `api/v1/worklist${queryString({ status: args.status })}`) as Promise<T>;
     case 'list_exam_requests': return browserRequest('GET', `api/v1/exam-requests${queryString({ status: args.status, limit: args.limit, offset: args.offset })}`) as Promise<T>;
     case 'create_exam_request': return browserRequest('POST', 'api/v1/exam-requests', args) as Promise<T>;
-    case 'create_exam_request_for_study': return browserRequest('POST', `api/v1/exam-requests/study/${id(String(args.studyUid))}`, args) as Promise<T>;
+    case 'create_exam_request_for_study': return browserRequest('POST', `api/v1/exam-requests/study/${id(String(args.studyUid))}`, {
+      modality: args.modality,
+      body_part: args.bodyPart,
+      request_type: args.requestType,
+      clinical_indication: args.clinicalIndication,
+      scheduled_at: args.scheduledAt ?? null,
+      patient_id: args.patientId ?? null,
+      patient_name: args.patientName ?? null,
+      patient_sex: args.patientSex ?? null,
+      patient_birth_date: args.patientBirthDate ?? null,
+    }) as Promise<T>;
     case 'update_exam_request': return browserRequest('PUT', `api/v1/exam-requests/${id(String(args.requestId))}`, args) as Promise<T>;
     case 'bind_exam_request': return browserRequest('POST', `api/v1/exam-requests/${id(String(args.requestId))}/bind`, { study_uid: args.studyUid, revision: args.revision }) as Promise<T>;
     case 'exam_request_for_study': return browserRequest('GET', `api/v1/exam-requests/study/${id(String(args.studyUid))}`) as Promise<T>;
@@ -796,6 +806,7 @@ async function webInvoke<T>(command: string, args: Record<string, unknown> = {})
     case 'begin_report_amendment': return browserRequest('POST', `api/v1/reports/${id(String(args.reportId))}/amendments`, { reason: args.reason }) as Promise<T>;
     case 'list_report_versions': return browserRequest('GET', `api/v1/reports/${id(String(args.reportId))}/versions`) as Promise<T>;
     case 'list_study_qc': return browserRequest('GET', `api/v1/study-qc${queryString({ status: args.status, limit: args.limit, offset: args.offset })}`) as Promise<T>;
+    case 'get_study_qc': return browserRequest('GET', `api/v1/studies/${id(String(args.studyUid))}/qc`) as Promise<T>;
     case 'update_study_qc': return browserRequest('PUT', `api/v1/studies/${id(String(args.studyUid))}/qc`, { revision: args.revision, status: args.status, error_type: args.errorType, comment: args.comment }) as Promise<T>;
     case 'list_segmentation_projects': return browserRequest('GET', `api/studies/${id(String(args.studyUid))}/series/${id(String(args.seriesUid))}/segmentations`) as Promise<T>;
     case 'create_segmentation_project': return browserRequest('POST', `api/studies/${id(String(args.studyUid))}/series/${id(String(args.seriesUid))}/segmentations`, args.input) as Promise<T>;
@@ -897,7 +908,7 @@ export async function chooseDicomFiles(): Promise<string[] | null> {
   const selected = await open({
     multiple: true,
     directory: false,
-    filters: [{ name: 'DICOM', extensions: ['dcm', 'dicom', '*'] }],
+    filters: [{ name: 'DICOM / NIfTI', extensions: ['dcm', 'dicom', 'nii', 'gz', '*'] }],
   });
   if (!selected) return null;
   return Array.isArray(selected) ? selected : [selected];
@@ -964,6 +975,103 @@ export async function exportFromPacs(studyUid: string, seriesUid?: string): Prom
   if (!destination) return null;
   const invoke = await getInvoke();
   return invoke('export_from_pacs', { studyUid, seriesUid, destination });
+}
+
+export type SeriesExportFormat = 'dicom' | 'nifti' | 'png';
+
+export interface ExportMaskSlicePayload {
+  slice_index: number;
+  rle_runs: number[];
+}
+
+export interface ExportMaskSegmentPayload {
+  segment_number: number;
+  label: string;
+  description: string | null;
+  color: [number, number, number];
+  opacity: number;
+  tags: string[];
+  slices: ExportMaskSlicePayload[];
+}
+
+export interface ExportAnnotationOverlayPayload {
+  slice_index: number;
+  png_bytes: number[];
+}
+
+export interface ExportExtrasPayload {
+  annotations_json?: unknown | null;
+  annotation_overlays?: ExportAnnotationOverlayPayload[];
+  mask_segments?: ExportMaskSegmentPayload[];
+}
+
+export interface SeriesExportRequest {
+  format: SeriesExportFormat;
+  handle?: number | null;
+  stackIndex?: number | null;
+  studyUid?: string | null;
+  seriesUid?: string | null;
+  defaultStem?: string;
+  windowCenter?: number | null;
+  windowWidth?: number | null;
+  voiFunction?: string | null;
+  inverted?: boolean;
+  extras?: ExportExtrasPayload | null;
+}
+
+export interface LocalExportResult {
+  destination: string;
+  format: string;
+  slice_count: number;
+  bytes_written: number;
+}
+
+export async function exportSeriesFormat(
+  request: SeriesExportRequest,
+): Promise<LocalExportResult | null> {
+  if (!isTauriRuntime()) {
+    if (request.format === 'dicom' && request.studyUid && !request.extras) {
+      await exportFromPacs(request.studyUid, request.seriesUid ?? undefined);
+      return {
+        destination: `${request.seriesUid ?? request.studyUid}.zip`,
+        format: 'dicom',
+        slice_count: 0,
+        bytes_written: 0,
+      };
+    }
+    throw new Error('带标注 / 转格式序列导出请在桌面端（Tauri）使用');
+  }
+  const { save } = await import('@tauri-apps/plugin-dialog');
+  const stem = (request.defaultStem || request.seriesUid || 'series-export')
+    .replace(/[\\/:*?"<>|]/g, '_');
+  const niftiBundle = request.format === 'nifti' && Boolean(
+    request.extras?.annotations_json != null
+    || (request.extras?.mask_segments && request.extras.mask_segments.length > 0),
+  );
+  const defaultPath = request.format === 'nifti'
+    ? (niftiBundle ? `${stem}_nifti_bundle.zip` : `${stem}.nii.gz`)
+    : request.format === 'png'
+      ? `${stem}_png.zip`
+      : `${stem}.zip`;
+  const filters = request.format === 'nifti' && !niftiBundle
+    ? [{ name: 'NIfTI (.nii.gz)', extensions: ['gz', 'nii.gz'] }]
+    : [{ name: 'ZIP', extensions: ['zip'] }];
+  const destination = await save({ defaultPath, filters });
+  if (!destination) return null;
+  const invoke = await getInvoke();
+  return invoke<LocalExportResult>('export_series_format', {
+    handle: request.handle ?? null,
+    stackIndex: request.stackIndex ?? null,
+    studyUid: request.studyUid ?? null,
+    seriesUid: request.seriesUid ?? null,
+    format: request.format,
+    destination,
+    windowCenter: request.windowCenter ?? null,
+    windowWidth: request.windowWidth ?? null,
+    voiFunction: request.voiFunction ?? null,
+    inverted: request.inverted ?? false,
+    extras: request.extras ?? null,
+  });
 }
 
 export async function cancelTransfer(kind: 'exports'): Promise<void> {
@@ -1094,17 +1202,6 @@ export const approvePurgeRequest = (id: string, graceHours: number): Promise<Pur
 export const rejectPurgeRequest = (id: string): Promise<PurgeRequest> =>
   lifecycleWrite('POST', `purge-requests/${id}/reject`);
 export const listLifecycleEvents = (): Promise<LifecycleEvent[]> => lifecycleGet('events');
-
-export async function chooseCaCertificate(): Promise<string | null> {
-  if (!isTauriRuntime()) return null;
-  const { open } = await import('@tauri-apps/plugin-dialog');
-  const selected = await open({
-    multiple: false,
-    directory: false,
-    filters: [{ name: 'CA certificate', extensions: ['crt', 'pem', 'cer'] }],
-  });
-  return typeof selected === 'string' ? selected : null;
-}
 
 /** 在桌面端按本地 PACS 的标准目录自动发现 CA；浏览器环境会返回 null。 */
 export async function discoverCaCertificate(serverUrl: string): Promise<string | null> {
@@ -1267,6 +1364,11 @@ export async function listStudyQc(
 ): Promise<StudyQcQueueRow[]> {
   const invoke = await getInvoke();
   return invoke<StudyQcQueueRow[]>('list_study_qc', { status, limit, offset });
+}
+
+export async function getStudyQc(studyUid: string): Promise<StudyQcQueueRow> {
+  const invoke = await getInvoke();
+  return invoke<StudyQcQueueRow>('get_study_qc', { studyUid });
 }
 
 export async function updateStudyQc(
@@ -1552,6 +1654,16 @@ export async function listenReportContext(
   }
   const module = await import('@tauri-apps/api/event');
   return module.listen<ReportWindowContext>('report-context', (event) => callback(event.payload));
+}
+
+export async function listenReportWindowClosed(callback: () => void): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    const channel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('aetheris.report-window-closed') : null;
+    channel?.addEventListener('message', () => callback());
+    return () => { channel?.close(); };
+  }
+  const module = await import('@tauri-apps/api/event');
+  return module.listen('report-window-closed', () => callback());
 }
 
 export async function claimWorkItem(workId: string, revision: number): Promise<void> {
@@ -2137,14 +2249,30 @@ export async function cancelMprBuild(): Promise<void> {
   await invoke('cancel_mpr_build');
 }
 
+function tauriProtocolUrl(scheme: string, path: string): string {
+  const internals = (
+    window as Window & {
+      __TAURI_INTERNALS__?: { convertFileSrc?: (filePath: string, protocol?: string) => string };
+    }
+  ).__TAURI_INTERNALS__;
+  const normalized = path.replace(/^\/+/, '');
+  if (typeof internals?.convertFileSrc === 'function') {
+    // Tauri 2 maps custom protocols to http(s)://<scheme>.localhost/ on Windows/Android
+    // and <scheme>://localhost/ on macOS/Linux. Take only the prefix so `/` in path is not percent-encoded.
+    const prefix = internals.convertFileSrc('', scheme).replace(/\/+$/, '');
+    return `${prefix}/${normalized}`;
+  }
+  return `${scheme}://localhost/${normalized}`;
+}
+
 export function getFrameUrl(handle: number, stack: number, frame: number): string {
   if (!isTauriRuntime()) return browserEndpoint(`frames/${handle}/${stack}/${frame}`);
-  return `pacs-frame://localhost/${handle}/${stack}/${frame}`;
+  return tauriProtocolUrl('pacs-frame', `${handle}/${stack}/${frame}`);
 }
 
 export function getVolumeUrl(handle: number): string {
   if (!isTauriRuntime()) return browserEndpoint(`volume/${handle}`);
-  return `pacs-volume://localhost/${handle}`;
+  return tauriProtocolUrl('pacs-volume', `${handle}`);
 }
 
 export async function loadVolume(handle: number, signal?: AbortSignal): Promise<ArrayBuffer> {

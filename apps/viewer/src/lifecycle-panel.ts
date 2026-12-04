@@ -30,6 +30,7 @@ import type {
   PurgeRequest,
   StorageTier,
 } from './types';
+import { formatPersonName } from './dicom-name';
 
 type PendingLifecycleAction =
   | { kind: 'hold'; study: LifecycleStudy }
@@ -578,9 +579,6 @@ function element<T extends HTMLElement = HTMLElement>(id: string): T {
 }
 function tierLabel(tier: StorageTier): string {
   return ({ hot: '热存储', cold: '冷存储', quarantine: '隔离区' })[tier];
-}
-function formatPersonName(value: string | null): string {
-  return value?.split('=')[0].split('^').filter(Boolean).join(' ') ?? '';
 }
 function purgeStatus(status: PurgeRequest['status']): string {
   return ({ pending: '待审批', approved: '宽限期', paused_hold: '因 Legal Hold 暂停', executing: '清除中', completed: '已清除', rejected: '已拒绝', cancelled: '已取消', failed: '失败' })[status];

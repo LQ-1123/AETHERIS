@@ -1407,10 +1407,13 @@ pub async fn list_reports(
                   EXISTS(SELECT 1 FROM report_review_events e
                          WHERE e.report_fk=r.id AND e.action='reviewer_modified') reviewer_modified,
                   inst.review_required,
-                  EXISTS(SELECT 1 FROM user_permission_grants pg JOIN users reviewer ON reviewer.id=pg.user_fk
-                         WHERE pg.user_fk=$3 AND pg.permission='review_report'
-                           AND reviewer.institution_id=$1 AND reviewer.role='radiologist'
-                           AND reviewer.is_active) can_review,
+                  (EXISTS(SELECT 1 FROM users admin_reviewer WHERE admin_reviewer.id=$3
+                            AND admin_reviewer.institution_id=$1 AND admin_reviewer.role='admin'
+                            AND admin_reviewer.is_active)
+                   OR EXISTS(SELECT 1 FROM user_permission_grants pg JOIN users reviewer ON reviewer.id=pg.user_fk
+                             WHERE pg.user_fk=$3 AND pg.permission='review_report'
+                               AND reviewer.institution_id=$1 AND reviewer.role='radiologist'
+                               AND reviewer.is_active)) can_review,
                   r.created_at,r.updated_at
            FROM diagnostic_reports r JOIN studies st ON st.id=r.study_fk
            JOIN institutions inst ON inst.id=r.institution_id

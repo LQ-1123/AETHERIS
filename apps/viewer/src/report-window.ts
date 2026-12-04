@@ -70,8 +70,13 @@ function bodyPartLabel(bodyPart: string): string {
   return BODY_PART_LABELS[bodyPart] ?? bodyPart;
 }
 
-/** 报告独立小窗：左侧结构化录入，右侧自然语言预览，适合双屏工作流。 */
+export interface ReportWindowOptions {
+  embedded?: boolean;
+}
+
+/** 报告工作台：支持嵌入主窗右侧临床停靠栏，也可弹出为双屏独立小窗。 */
 export class ReportWindow {
+  private readonly embedded: boolean;
   private context: ReportWindowContext | null = null;
   private report: DiagnosticReport | null = null;
   private versions: ReportVersion[] = [];
@@ -97,8 +102,12 @@ export class ReportWindow {
   private readonly positive = el<HTMLInputElement>('rw-positive');
   private readonly drawer = el<HTMLElement>('rw-drawer');
 
-  constructor() {
-    el<HTMLButtonElement>('rw-image').addEventListener('click', async () => {
+  constructor(options: ReportWindowOptions = {}) {
+    this.embedded = Boolean(options.embedded);
+    const imageButton = el<HTMLButtonElement>('rw-image');
+    imageButton.hidden = this.embedded;
+    imageButton.addEventListener('click', async () => {
+      if (this.embedded) return;
       // 聚焦主窗（切回影像）
       if (typeof window !== 'undefined' && !(window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
         window.close();
@@ -108,6 +117,15 @@ export class ReportWindow {
       const main = await WebviewWindow.getByLabel('main');
       await main?.setFocus();
     });
+    if (!this.embedded && typeof window !== 'undefined') {
+      window.addEventListener('pagehide', () => {
+        try {
+          new BroadcastChannel('aetheris.report-window-closed').postMessage(true);
+        } catch {
+          /* ignore */
+        }
+      });
+    }
     el<HTMLButtonElement>('rw-save').addEventListener('click', () => void this.save());
     el<HTMLButtonElement>('rw-submit').addEventListener('click', () => void this.submit());
     el<HTMLButtonElement>('rw-review-start').addEventListener('click', () => void this.startReview());
@@ -115,7 +133,6 @@ export class ReportWindow {
     el<HTMLButtonElement>('rw-modify').addEventListener('click', () => void this.modifyOrApprove());
     el<HTMLButtonElement>('rw-return').addEventListener('click', () => void this.returnToAuthor());
     el<HTMLButtonElement>('rw-amend').addEventListener('click', () => void this.amend());
-    el<HTMLButtonElement>('rw-create').addEventListener('click', () => void this.create());
     el<HTMLButtonElement>('rw-ai-generate').addEventListener('click', () => void this.generateAiDraft());
     el<HTMLButtonElement>('rw-template-btn').addEventListener('click', () => this.openTemplates());
     el<HTMLButtonElement>('rw-versions-btn').addEventListener('click', () => this.openVersions());
@@ -152,6 +169,7 @@ export class ReportWindow {
   }
 
   async init(): Promise<void> {
+    if (this.embedded) return;
     try {
       await listenReportContext((context) => void this.applyContext(context));
       const context = await getReportContext();
@@ -160,6 +178,26 @@ export class ReportWindow {
       console.error('报告窗初始化失败', error);
       this.showError(`初始化失败：${errorMessage(error)}`);
     }
+  }
+
+  async setContext(context: ReportWindowContext | null): Promise<void> {
+    if (!context) {
+      this.context = null;
+      this.report = null;
+      this.examRequest = null;
+      this.templates = [];
+      this.versions = [];
+      this.reviewEvents = [];
+      this.reviewEditing = false;
+      this.drawer.hidden = true;
+      el('rw-title').textContent = '诊断报告';
+      el('rw-patient-strip').textContent = '';
+      el('rw-clinical-context').hidden = true;
+      el('rw-workitem').hidden = true;
+      this.renderEmpty();
+      return;
+    }
+    await this.applyContext(context);
   }
 
   private async applyContext(context: ReportWindowContext): Promise<void> {
@@ -187,7 +225,7 @@ export class ReportWindow {
   }
 
   private writable(): boolean {
-    return this.context?.user.role === 'radiologist';
+    return this.context?.user.role === 'radiologist' || this.context?.user.role === 'admin';
   }
 
   async refresh(): Promise<void> {
@@ -238,7 +276,8 @@ export class ReportWindow {
     this.renderStatus();
     const report = this.report;
     if (!report) {
-      this.renderEmpty();
+      if (this.context && this.writable()) this.renderNewDraft();
+      else this.renderEmpty();
       return;
     }
     this.renderDocument(report);
@@ -272,9 +311,7 @@ export class ReportWindow {
     const badge = el('rw-status');
     badge.textContent = mapping.text;
     badge.dataset.status = mapping.status;
-    // 新建按钮：待书写且可写时显示
-    const showCreate = key === 'pending' && this.writable();
-    el<HTMLButtonElement>('rw-create').hidden = !showCreate;
+    el<HTMLButtonElement>('rw-create').hidden = true;
     const sameAuthor = report?.author_id === this.context?.user.id;
     const reviewRole = this.context?.user.role === 'radiologist' || this.context?.user.role === 'admin';
     const canStart = report?.status === 'submitted' && report.can_review && !sameAuthor;
@@ -286,13 +323,11 @@ export class ReportWindow {
     reviewStart.disabled = !canStart;
     reviewStart.title = canStart ? '开始审核' : '请管理员在账号管理中授予“可审核报告”权限';
     const workItemRow = el('rw-workitem');
-    if (showCreate || canStart || reviewCandidate) {
+    if (canStart || reviewCandidate) {
       workItemRow.hidden = false;
-      el('rw-workitem-text').textContent = showCreate
-        ? '待书写'
-        : canStart
-          ? '报告已提交，可开始审核'
-          : '当前账号未授予审核权限，请管理员在账号管理中勾选“可审核报告”';
+      el('rw-workitem-text').textContent = canStart
+        ? '报告已提交，可开始审核'
+        : '当前账号未授予审核权限，请管理员在账号管理中勾选“可审核报告”';
     } else if (report?.status === 'returned') {
       workItemRow.hidden = false;
       el('rw-workitem-text').textContent = sameAuthor
@@ -338,17 +373,16 @@ export class ReportWindow {
     el('rw-review-comment-row').hidden = true;
   }
 
-  private renderDocument(report: DiagnosticReport): void {
-    // 草稿即锁：只有作者本人能编辑 draft/amending。
-    const isAuthorDraft = (report.status === 'draft' || report.status === 'returned' || report.status === 'amending')
-      && report.author_id === this.context?.user.id;
-    const isAssignedReviewer = report.status === 'under_review'
-      && report.reviewer_id === this.context?.user.id && report.can_review;
-    const editable = isAuthorDraft || (isAssignedReviewer && this.reviewEditing);
-    const payload = this.draftPayload ?? report.template_payload;
+  private renderPayloadOrFreeform(
+    payload: StructuredPayload | null,
+    editable: boolean,
+    fallbackFindings: string,
+    fallbackImpression: string,
+    fallbackRecommendation: string,
+  ): void {
     if (payload) {
       this.structuredEmpty.hidden = true;
-      if (!this.draftPayload) this.draftPayload = structuredClone(payload);
+      this.draftPayload = this.draftPayload ?? structuredClone(payload);
       this.renderStructuredForms(this.draftPayload, editable);
       const rendered = renderReportText(this.draftPayload);
       this.findings.hidden = false;
@@ -371,16 +405,60 @@ export class ReportWindow {
       this.structuredRecommendation.hidden = true;
       this.recommendationInputBlock.hidden = true;
       this.recommendationBlock.hidden = true;
-      this.findings.innerHTML = sanitizeReportHtml(contentForEditor(report.findings, false));
-      this.impression.innerHTML = sanitizeReportHtml(contentForEditor(report.impression, false));
-      this.recommendation.innerHTML = sanitizeReportHtml(contentForEditor(report.recommendation ?? '', false));
+      this.findings.innerHTML = sanitizeReportHtml(contentForEditor(fallbackFindings, false));
+      this.impression.innerHTML = sanitizeReportHtml(contentForEditor(fallbackImpression, false));
+      this.recommendation.innerHTML = sanitizeReportHtml(contentForEditor(fallbackRecommendation, false));
     }
-    // 模板字段填写后由结构化值驱动预览；AI 生成自然语言后，预览框成为医生可修改的最终草稿。
+    // 模板字段填写后由结构化值驱动预览；AI 生成自然语言或无模板时，预览框直接可编辑。
     const structured = Boolean(payload);
     const narrativeEditable = editable && (!structured || Boolean(payload?.narrative));
     this.findings.contentEditable = narrativeEditable ? 'true' : 'false';
     this.impression.contentEditable = narrativeEditable ? 'true' : 'false';
     this.recommendation.contentEditable = narrativeEditable ? 'true' : 'false';
+  }
+
+  private renderNewDraft(): void {
+    if (!this.draftPayload && this.templates[0]) {
+      this.draftPayload = payloadFromTemplate(this.templates[0]);
+    }
+    this.renderPayloadOrFreeform(this.draftPayload, true, '', '', '');
+    this.positive.disabled = false;
+    this.positive.checked = false;
+    el('rw-author').textContent = this.context?.user.displayName?.trim() || this.context?.user.username || '--';
+    el('rw-reviewer').textContent = '--';
+    const saveButton = el<HTMLButtonElement>('rw-save');
+    saveButton.hidden = false;
+    saveButton.disabled = false;
+    el<HTMLButtonElement>('rw-submit').hidden = false;
+    el<HTMLButtonElement>('rw-amend').hidden = true;
+    el<HTMLButtonElement>('rw-approve').hidden = true;
+    el<HTMLButtonElement>('rw-modify').hidden = true;
+    el<HTMLButtonElement>('rw-return').hidden = true;
+    el('rw-review-comment-row').hidden = true;
+    const aiButton = el<HTMLButtonElement>('rw-ai-generate');
+    aiButton.hidden = !this.draftPayload;
+    aiButton.disabled = this.aiBusy;
+    this.renderAiMeta(this.draftPayload);
+  }
+
+  private renderDocument(report: DiagnosticReport): void {
+    // 草稿即锁：只有作者本人能编辑 draft/amending。
+    const isAuthorDraft = (report.status === 'draft' || report.status === 'returned' || report.status === 'amending')
+      && report.author_id === this.context?.user.id;
+    const isAssignedReviewer = report.status === 'under_review'
+      && report.reviewer_id === this.context?.user.id && report.can_review;
+    const editable = isAuthorDraft || (isAssignedReviewer && this.reviewEditing);
+    const payload = this.draftPayload ?? report.template_payload;
+    if (payload && !this.draftPayload) {
+      this.draftPayload = structuredClone(payload);
+    }
+    this.renderPayloadOrFreeform(
+      this.draftPayload,
+      editable,
+      report.findings,
+      report.impression,
+      report.recommendation ?? '',
+    );
     this.positive.disabled = !editable;
     this.positive.checked = report.is_positive;
     el<HTMLButtonElement>('rw-save').hidden = !editable;
@@ -417,11 +495,11 @@ export class ReportWindow {
   private async generateAiDraft(): Promise<void> {
     const report = this.report;
     const payload = this.draftPayload;
-    const editable = report
-      && payload
-      && ['draft', 'returned', 'amending'].includes(report.status)
-      && report.author_id === this.context?.user.id;
-    if (!editable || !report || !payload) return;
+    const editable = Boolean(payload) && (report
+      ? ['draft', 'returned', 'amending'].includes(report.status)
+        && report.author_id === this.context?.user.id
+      : this.writable());
+    if (!editable || !payload) return;
     const validation = validatePayload(payload);
     if (!validation.ok) {
       this.showError(validation.errors.slice(0, 3).join('；'));
@@ -530,15 +608,18 @@ export class ReportWindow {
 
   private applyTemplate(template: ReportTemplate): void {
     const report = this.report;
-    const editable = report && (report.status === 'draft' || report.status === 'returned' || report.status === 'amending')
-      && report.author_id === this.context?.user.id;
+    const editable = report
+      ? ['draft', 'returned', 'amending'].includes(report.status)
+        && report.author_id === this.context?.user.id
+      : this.writable();
     if (!editable) {
-      this.showError('当前报告不可编辑，需先新建或修订');
+      this.showError('当前报告不可编辑，需先退回或修订');
       return;
     }
     if (this.draftPayload && !window.confirm('切换模板会清空当前结构化字段内容，是否继续？')) return;
     this.draftPayload = payloadFromTemplate(template);
-    this.renderDocument(report);
+    if (report) this.renderDocument(report);
+    else this.renderNewDraft();
     el<HTMLButtonElement>('rw-save').disabled = false;
     this.showSuccess(`已载入模板「${template.name}」，请完成必填字段并保存。`);
   }
@@ -636,23 +717,6 @@ export class ReportWindow {
     return input;
   }
 
-  private async create(): Promise<void> {
-    if (!this.context) return;
-    try {
-      // 报告按检查一份：覆盖医生有访问权的全部序列（list_study_series 已按授权过滤）
-      const series = await listStudySeries(this.context.studyUid);
-      const seriesUids = series.map((entry) => entry.series_uid);
-      const defaultTemplate = this.templates[0];
-      const payload = defaultTemplate ? payloadFromTemplate(defaultTemplate) : null;
-      const report = await createReport(this.context.studyUid, seriesUids, payload, false);
-      this.report = report;
-      this.draftPayload = report.template_payload ? structuredClone(report.template_payload) : null;
-      this.render();
-    } catch (error) {
-      this.showError(errorMessage(error));
-    }
-  }
-
   private collect(): { findings: string; impression: string; recommendation: string | null; payload: StructuredPayload | null; isPositive: boolean } {
     if (this.draftPayload) {
       const validation = validatePayload(this.draftPayload);
@@ -679,21 +743,32 @@ export class ReportWindow {
   }
 
   private async save(): Promise<boolean> {
-    const report = this.report;
-    if (!report || !['draft', 'returned', 'amending'].includes(report.status)) return false;
+    let report = this.report;
+    const writableExisting = report && ['draft', 'returned', 'amending'].includes(report.status);
+    if (!report && !this.writable()) return false;
+    if (report && !writableExisting) return false;
     const { findings, impression, recommendation, payload, isPositive } = this.collect();
     if (!htmlToText(findings) || !htmlToText(impression)) {
       this.showError('影像所见和意见不能为空');
       return false;
     }
-    const clearing = payload == null && report.template_payload != null;
     try {
+      if (!report) {
+        if (!this.context) return false;
+        const series = await listStudySeries(this.context.studyUid);
+        const seriesUids = series.map((entry) => entry.series_uid);
+        report = await createReport(this.context.studyUid, seriesUids, payload, isPositive);
+        this.report = report;
+      }
+      const clearing = payload == null && report.template_payload != null;
       const updated = await updateReportDraft(
         report.id, report.revision, findings, impression, recommendation,
         payload, isPositive, clearing,
       );
       this.report = updated;
       this.draftPayload = updated.template_payload ? structuredClone(updated.template_payload) : null;
+      this.renderStatus();
+      this.renderSignature(updated);
       const aiRunId = payload?.narrative?.source === 'llm' ? payload.narrative.ai_run_id : undefined;
       if (aiRunId) {
         try {

@@ -701,6 +701,14 @@ impl RemoteState {
         self.get_json(url).await
     }
 
+    pub async fn get_study_qc(&self, study_uid: &str) -> Result<StudyQcQueueRow, RemoteError> {
+        validate_uid(study_uid)?;
+        let url = self
+            .session_url(&format!("api/v1/studies/{study_uid}/qc"))
+            .await?;
+        self.get_json(url).await
+    }
+
     pub async fn update_study_qc(
         &self,
         study_uid: &str,
@@ -1008,6 +1016,7 @@ impl RemoteState {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_exam_request_for_study(
         &self,
         study_uid: &str,
@@ -1016,6 +1025,10 @@ impl RemoteState {
         request_type: &str,
         clinical_indication: &str,
         scheduled_at: Option<&str>,
+        patient_id: Option<&str>,
+        patient_name: Option<&str>,
+        patient_sex: Option<&str>,
+        patient_birth_date: Option<&str>,
     ) -> Result<ExamRequest, RemoteError> {
         validate_uid(study_uid)?;
         let url = self
@@ -1030,6 +1043,10 @@ impl RemoteState {
                 "request_type": request_type,
                 "clinical_indication": clinical_indication,
                 "scheduled_at": scheduled_at,
+                "patient_id": patient_id,
+                "patient_name": patient_name,
+                "patient_sex": patient_sex,
+                "patient_birth_date": patient_birth_date,
             })),
         )
         .await
