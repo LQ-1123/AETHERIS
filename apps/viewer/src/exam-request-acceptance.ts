@@ -108,7 +108,21 @@ export function installExamRequestAcceptanceMock(): void {
       item.revision += 1;
       return item;
     }
-    if (command === 'list_devices' || command === 'list_password_reset_requests') return [];
+    if (command === 'list_devices' || command === 'list_password_reset_requests' || command === 'list_series_sources') return [];
+    if (command === 'get_admin_overview') {
+      return {
+        counts: {
+          pending_devices: 0, active_devices: 0, disabled_devices: 0, retrieval_sources: 0,
+          total_users: 3, active_users: 3, pending_password_resets: 0, unattributed_series: 0,
+          today_studies: 0, pending_routes: 0, online_routes: 0, dead_letter_deliveries: 0,
+          failed_retrieval_jobs: 0, failed_transform_jobs: 0, pending_purge_requests: 0,
+        },
+        storage_used_percent: null,
+        storage_total_bytes: null,
+        storage_available_bytes: null,
+        local_node: null,
+      };
+    }
     if (command === 'list_users') return [
       { id: 1, username: 'admin.wang', display_name: '王管理员', role: 'admin', is_active: true, must_change_password: false, last_login_at: null, created_at: '2026-01-01T00:00:00Z' },
       { id: 5, username: 'doctor.li', display_name: '李医生', role: 'radiologist', is_active: true, must_change_password: false, last_login_at: null, created_at: '2026-01-01T00:00:00Z' },

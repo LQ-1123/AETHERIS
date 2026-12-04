@@ -70,6 +70,16 @@ export class LifecyclePanel {
     for (const tab of this.root.querySelectorAll<HTMLButtonElement>('[data-lifecycle-tab]')) {
       tab.addEventListener('click', () => this.selectTab(tab.dataset.lifecycleTab ?? 'storage'));
     }
+    document.getElementById('lifecycle-filter-form')?.addEventListener('submit', (event) => {
+      event.preventDefault();
+      void this.refresh();
+    });
+    document.getElementById('lifecycle-filter-tier')?.addEventListener('change', () => {
+      void this.refresh();
+    });
+    document.getElementById('lifecycle-filter-hold')?.addEventListener('change', () => {
+      void this.refresh();
+    });
     this.actionDialog.addEventListener('close', () => { this.pendingAction = null; });
   }
 
@@ -91,8 +101,12 @@ export class LifecyclePanel {
     if (this.busy) return;
     this.setBusy(true);
     try {
+      const q = (document.getElementById('lifecycle-filter-query') as HTMLInputElement | null)?.value.trim() || undefined;
+      const tierVal = ((document.getElementById('lifecycle-filter-tier') as HTMLSelectElement | null)?.value || undefined) as StorageTier | undefined;
+      const holdVal = (document.getElementById('lifecycle-filter-hold') as HTMLSelectElement | null)?.value;
+      const legal_hold = holdVal === 'true' ? true : holdVal === 'false' ? false : undefined;
       [this.summary, this.policies, this.studies, this.holds, this.purges, this.events, this.jobs] = await Promise.all([
-        getLifecycleSummary(), listLifecyclePolicies(), listLifecycleStudies(), listLegalHolds(),
+        getLifecycleSummary(), listLifecyclePolicies(), listLifecycleStudies({ q, tier: tierVal, legal_hold }), listLegalHolds(),
         listPurgeRequests(), listLifecycleEvents(), listLifecycleJobs(),
       ]);
       this.render();
@@ -117,7 +131,10 @@ export class LifecyclePanel {
     metric('lifecycle-hot-value', value.hot_studies, value.hot_bytes);
     metric('lifecycle-cold-value', value.cold_studies, value.cold_bytes);
     metric('lifecycle-quarantine-value', value.quarantine_studies, value.quarantine_bytes);
-    text('lifecycle-summary', `${value.active_legal_holds} 个 Legal Hold · ${value.pending_purge_requests} 个待处理清除`);
+    const diskText = value.storage_used_percent != null
+      ? `磁盘已用 ${value.storage_used_percent.toFixed(1)}% · `
+      : '';
+    text('lifecycle-summary', `${diskText}${value.active_legal_holds} 个 Legal Hold · ${value.pending_purge_requests} 个待处理清除`);
   }
 
   private renderStudies(): void {
@@ -224,8 +241,14 @@ export class LifecyclePanel {
         actions.append(button('批准', () => this.approvePurge(request), 'danger'));
         actions.append(button('拒绝', () => this.rejectPurge(request)));
       }
-      purges.append(dataRow(
-        primary(request.study_instance_uid, request.reason),
+      const patientLabel = [
+        request.patient_name ? formatPersonName(request.patient_name) : '',
+        request.patient_id ? `(${request.patient_id})` : '',
+        request.modalities?.length ? request.modalities.join('/') : '',
+      ].filter(Boolean).join(' ') || request.study_instance_uid;
+      const actorText = request.actor_name ? `申请人 ${request.actor_name} · ` : '';
+      const rowEl = dataRow(
+        primary(patientLabel, `${actorText}${request.reason}`),
         primary(
           purgeStatus(request.status),
           request.status === 'paused_hold' && request.grace_remaining_seconds != null
@@ -233,16 +256,25 @@ export class LifecyclePanel {
             : request.grace_until ? `宽限至 ${formatTime(request.grace_until)}` : formatTime(request.requested_at),
         ),
         actions,
-      ));
+      );
+      rowEl.title = `StudyInstanceUID: ${request.study_instance_uid}`;
+      purges.append(rowEl);
     }
     const events = element<HTMLElement>('lifecycle-event-list');
     events.replaceChildren();
     if (!this.events.length) events.append(empty('暂无生命周期审计记录'));
     for (const event of this.events) {
-      events.append(dataRow(
-        primary(event.study_instance_uid, eventLabel(event.action)),
+      const patientLabel = [
+        event.patient_name ? formatPersonName(event.patient_name) : '',
+        event.patient_id ? `(${event.patient_id})` : '',
+      ].filter(Boolean).join(' ') || event.study_instance_uid;
+      const actorPrefix = event.actor_name ? `${event.actor_name} · ` : '';
+      const rowEl = dataRow(
+        primary(patientLabel, `${actorPrefix}${eventLabel(event.action)}`),
         primary(formatTime(event.created_at), [event.from_tier, event.to_tier].filter(Boolean).map((tier) => tierLabel(tier as StorageTier)).join(' → ')),
-      ));
+      );
+      rowEl.title = `StudyInstanceUID: ${event.study_instance_uid}`;
+      events.append(rowEl);
     }
   }
 

@@ -130,6 +130,14 @@ pub struct PurgeRequest {
     pub requested_at: DateTime<Utc>,
     pub approved_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub patient_name: Option<String>,
+    #[serde(default)]
+    pub patient_id: Option<String>,
+    #[serde(default)]
+    pub modalities: Vec<String>,
+    #[serde(default)]
+    pub actor_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,6 +150,14 @@ pub struct LifecycleEvent {
     pub job_id: Option<Uuid>,
     pub details: Value,
     pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub patient_name: Option<String>,
+    #[serde(default)]
+    pub patient_id: Option<String>,
+    #[serde(default)]
+    pub modalities: Vec<String>,
+    #[serde(default)]
+    pub actor_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,6 +170,21 @@ pub struct LifecycleSummary {
     pub quarantine_bytes: i64,
     pub active_legal_holds: i64,
     pub pending_purge_requests: i64,
+    #[serde(default)]
+    pub storage_used_percent: Option<f64>,
+    #[serde(default)]
+    pub storage_total_bytes: Option<u64>,
+    #[serde(default)]
+    pub storage_available_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LifecycleStudyFilter {
+    pub q: Option<String>,
+    pub tier: Option<StorageTier>,
+    pub legal_hold: Option<bool>,
+    pub limit: i64,
+    pub offset: i64,
 }
 
 pub async fn create_lifecycle_policy(
@@ -384,25 +415,71 @@ pub async fn list_lifecycle_studies(
     institution_id: i64,
     limit: i64,
 ) -> Result<Vec<LifecycleStudy>, DbError> {
+    list_lifecycle_studies_filtered(
+        pool,
+        institution_id,
+        &LifecycleStudyFilter {
+            limit,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+pub async fn list_lifecycle_studies_filtered(
+    pool: &PgPool,
+    institution_id: i64,
+    filter: &LifecycleStudyFilter,
+) -> Result<Vec<LifecycleStudy>, DbError> {
+    let q = filter
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let tier = filter.tier.map(StorageTier::as_str);
+    let limit = if filter.limit <= 0 {
+        100
+    } else {
+        filter.limit.clamp(1, 1000)
+    };
+    let offset = filter.offset.max(0);
     let rows = sqlx::query(
-        r#"SELECT st.study_instance_uid,p.name AS patient_name,p.patient_id,
-                  st.study_date,st.modalities,st.storage_tier,
-                  st.last_accessed_at,COALESCE(SUM(v.file_size),0)::BIGINT AS storage_bytes,
-                  EXISTS(SELECT 1 FROM dicom_legal_holds h
-                         WHERE h.institution_id=st.institution_id
-                           AND h.study_instance_uid=st.study_instance_uid
-                           AND h.released_at IS NULL
-                           AND (h.expires_at IS NULL OR h.expires_at>now())) AS legal_hold
-           FROM studies st
-           JOIN patients p ON p.id=st.patient_fk AND p.institution_id=st.institution_id
-           LEFT JOIN series se ON se.study_fk=st.id
+        r#"WITH filtered AS (
+             SELECT st.id, st.study_instance_uid, p.name AS patient_name, p.patient_id,
+                    st.study_date, st.modalities, st.storage_tier,
+                    st.last_accessed_at, st.lifecycle_updated_at,
+                    EXISTS(SELECT 1 FROM dicom_legal_holds h
+                           WHERE h.institution_id=st.institution_id
+                             AND h.study_instance_uid=st.study_instance_uid
+                             AND h.released_at IS NULL
+                             AND (h.expires_at IS NULL OR h.expires_at>now())) AS legal_hold
+             FROM studies st
+             JOIN patients p ON p.id=st.patient_fk AND p.institution_id=st.institution_id
+             WHERE st.institution_id=$1
+               AND ($2::TEXT IS NULL OR st.storage_tier=$2)
+               AND ($3::TEXT IS NULL OR COALESCE(p.name,'') ILIKE '%' || $3 || '%'
+                    OR p.patient_id ILIKE '%' || $3 || '%'
+                    OR st.study_instance_uid ILIKE '%' || $3 || '%')
+           )
+           SELECT f.study_instance_uid, f.patient_name, f.patient_id, f.study_date,
+                  f.modalities, f.storage_tier, f.last_accessed_at, f.legal_hold,
+                  COALESCE(SUM(v.file_size),0)::BIGINT AS storage_bytes
+           FROM filtered f
+           LEFT JOIN series se ON se.study_fk=f.id
            LEFT JOIN instances i ON i.series_fk=se.id
            LEFT JOIN dicom_instance_versions v ON v.instance_fk=i.id
-           WHERE st.institution_id=$1 GROUP BY st.id,p.id
-           ORDER BY st.lifecycle_updated_at DESC,st.id LIMIT $2"#,
+           WHERE ($4::BOOLEAN IS NULL OR f.legal_hold=$4)
+           GROUP BY f.id, f.study_instance_uid, f.patient_name, f.patient_id, f.study_date,
+                    f.modalities, f.storage_tier, f.last_accessed_at, f.legal_hold, f.lifecycle_updated_at
+           ORDER BY f.lifecycle_updated_at DESC, f.id
+           LIMIT $5 OFFSET $6"#,
     )
     .bind(institution_id)
-    .bind(limit.clamp(1, 1000))
+    .bind(tier)
+    .bind(q)
+    .bind(filter.legal_hold)
+    .bind(limit)
+    .bind(offset)
     .fetch_all(pool)
     .await?;
     rows.iter().map(decode_study).collect()
@@ -972,7 +1049,19 @@ pub async fn list_purge_requests(
     institution_id: i64,
 ) -> Result<Vec<PurgeRequest>, DbError> {
     let rows = sqlx::query(
-        "SELECT * FROM dicom_purge_requests WHERE institution_id=$1 ORDER BY requested_at DESC",
+        r#"SELECT r.*,
+                  p.name AS patient_name,
+                  p.patient_id AS patient_id,
+                  COALESCE(st.modalities, ARRAY[]::TEXT[]) AS modalities,
+                  COALESCE(u.display_name, u.username) AS actor_name
+           FROM dicom_purge_requests r
+           LEFT JOIN studies st
+             ON st.id = r.study_fk
+             OR (r.study_fk IS NULL AND st.institution_id = r.institution_id AND st.study_instance_uid = r.study_instance_uid)
+           LEFT JOIN patients p ON p.id = st.patient_fk
+           LEFT JOIN users u ON u.id = r.requested_by
+           WHERE r.institution_id=$1
+           ORDER BY r.requested_at DESC"#,
     )
     .bind(institution_id)
     .fetch_all(pool)
@@ -1218,7 +1307,20 @@ pub async fn list_lifecycle_events(
     limit: i64,
 ) -> Result<Vec<LifecycleEvent>, DbError> {
     let rows = sqlx::query(
-        "SELECT * FROM dicom_lifecycle_events WHERE institution_id=$1 ORDER BY created_at DESC,id DESC LIMIT $2",
+        r#"SELECT e.*,
+                  p.name AS patient_name,
+                  p.patient_id AS patient_id,
+                  COALESCE(st.modalities, ARRAY[]::TEXT[]) AS modalities,
+                  COALESCE(u.display_name, u.username) AS actor_name
+           FROM dicom_lifecycle_events e
+           LEFT JOIN studies st
+             ON st.institution_id = e.institution_id
+            AND st.study_instance_uid = e.study_instance_uid
+           LEFT JOIN patients p ON p.id = st.patient_fk
+           LEFT JOIN users u ON u.id = e.actor_fk
+           WHERE e.institution_id=$1
+           ORDER BY e.created_at DESC, e.id DESC
+           LIMIT $2"#,
     ).bind(institution_id).bind(limit.clamp(1,1000)).fetch_all(pool).await?;
     rows.iter()
         .map(|row| {
@@ -1231,6 +1333,10 @@ pub async fn list_lifecycle_events(
                 job_id: row.try_get("job_fk")?,
                 details: row.try_get("details")?,
                 created_at: row.try_get("created_at")?,
+                patient_name: row.try_get("patient_name").ok().flatten(),
+                patient_id: row.try_get("patient_id").ok().flatten(),
+                modalities: row.try_get("modalities").unwrap_or_default(),
+                actor_name: row.try_get("actor_name").ok().flatten(),
             })
         })
         .collect()
@@ -1269,6 +1375,9 @@ pub async fn lifecycle_summary(
         quarantine_bytes: row.try_get("quarantine_bytes")?,
         active_legal_holds: row.try_get("active_legal_holds")?,
         pending_purge_requests: row.try_get("pending_purge_requests")?,
+        storage_used_percent: None,
+        storage_total_bytes: None,
+        storage_available_bytes: None,
     })
 }
 
@@ -1359,6 +1468,10 @@ fn decode_purge(row: &sqlx::postgres::PgRow) -> Result<PurgeRequest, DbError> {
         requested_at: row.try_get("requested_at")?,
         approved_at: row.try_get("approved_at")?,
         completed_at: row.try_get("completed_at")?,
+        patient_name: row.try_get("patient_name").ok().flatten(),
+        patient_id: row.try_get("patient_id").ok().flatten(),
+        modalities: row.try_get("modalities").unwrap_or_default(),
+        actor_name: row.try_get("actor_name").ok().flatten(),
     })
 }
 

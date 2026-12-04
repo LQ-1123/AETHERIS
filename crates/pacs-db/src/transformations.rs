@@ -512,6 +512,10 @@ pub struct JobRecord {
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub actor_name: Option<String>,
+    #[serde(default)]
+    pub target_summary: Option<String>,
 }
 
 #[derive(FromRow)]
@@ -532,6 +536,10 @@ struct JobRow {
     created_at: DateTime<Utc>,
     started_at: Option<DateTime<Utc>>,
     completed_at: Option<DateTime<Utc>>,
+    #[sqlx(default)]
+    actor_name: Option<String>,
+    #[sqlx(default)]
+    target_summary: Option<String>,
 }
 
 impl TryFrom<JobRow> for JobRecord {
@@ -557,6 +565,8 @@ impl TryFrom<JobRow> for JobRecord {
             created_at: row.created_at,
             started_at: row.started_at,
             completed_at: row.completed_at,
+            actor_name: row.actor_name,
+            target_summary: row.target_summary,
         })
     }
 }
@@ -567,6 +577,24 @@ const JOB_COLUMNS: &str = r#"
     error_message, created_at, started_at, completed_at
 "#;
 
+const JOB_ENRICHED_COLUMNS: &str = r#"
+    j.id, j.mode, j.target_type, j.target_key, j.status, j.reason, j.rules,
+    j.progress_completed, j.progress_total, j.preview, j.result_summary, j.pixel_risk,
+    j.error_message, j.created_at, j.started_at, j.completed_at,
+    COALESCE(actor.display_name, actor.username, j.username) AS actor_name,
+    (
+        SELECT NULLIF(concat_ws(' · ', NULLIF(p.name, ''), NULLIF(p.patient_id, ''), NULLIF(st.study_description, '')), '')
+        FROM dicom_transform_items ti
+        JOIN instances i ON i.id = ti.instance_fk
+        JOIN series se ON se.id = i.series_fk
+        JOIN studies st ON st.id = se.study_fk
+        JOIN patients p ON p.id = st.patient_fk
+        WHERE ti.job_fk = j.id
+        ORDER BY ti.id
+        LIMIT 1
+    ) AS target_summary
+"#;
+
 pub async fn get_job(
     pool: &PgPool,
     institution_id: i64,
@@ -574,7 +602,8 @@ pub async fn get_job(
     job_id: Uuid,
 ) -> Result<JobRecord, DbError> {
     let sql = format!(
-        r#"SELECT {JOB_COLUMNS} FROM dicom_transform_jobs j
+        r#"SELECT {JOB_ENRICHED_COLUMNS} FROM dicom_transform_jobs j
+           LEFT JOIN users actor ON actor.id = j.created_by
            WHERE j.id = $1 AND j.institution_id = $2
              AND EXISTS (
                SELECT 1 FROM users u
@@ -619,7 +648,8 @@ pub async fn list_jobs(
     limit: i64,
 ) -> Result<Vec<JobRecord>, DbError> {
     let sql = format!(
-        r#"SELECT {JOB_COLUMNS} FROM dicom_transform_jobs j
+        r#"SELECT {JOB_ENRICHED_COLUMNS} FROM dicom_transform_jobs j
+         LEFT JOIN users actor ON actor.id = j.created_by
          WHERE j.institution_id = $1
            AND EXISTS (
              SELECT 1 FROM users u

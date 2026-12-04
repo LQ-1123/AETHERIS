@@ -589,6 +589,27 @@ pub async fn list_admin_report_templates(
 }
 
 #[tauri::command]
+pub async fn create_admin_report_template(
+    name: String,
+    modality: String,
+    body_part: Option<String>,
+    structure: serde_json::Value,
+    source: serde_json::Value,
+    state: State<'_, RemoteState>,
+) -> Result<ReportTemplate, String> {
+    state
+        .create_admin_report_template(
+            &name,
+            &modality,
+            body_part.as_deref(),
+            &structure,
+            &source,
+        )
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 pub async fn save_admin_report_template(
     template_id: String,
     name: String,
@@ -1163,6 +1184,76 @@ pub async fn set_device_status(
 }
 
 #[tauri::command]
+pub async fn update_device(
+    device_id: String,
+    name: String,
+    calling_ae_title: Option<String>,
+    source_ip: String,
+    modality_hint: Option<String>,
+    state: State<'_, RemoteState>,
+) -> Result<DicomDevice, String> {
+    state
+        .update_device(
+            &device_id,
+            &name,
+            calling_ae_title.as_deref(),
+            &source_ip,
+            modality_hint.as_deref(),
+        )
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn delete_device(
+    device_id: String,
+    state: State<'_, RemoteState>,
+) -> Result<(), String> {
+    state
+        .delete_device(&device_id)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn get_admin_overview(
+    state: State<'_, RemoteState>,
+) -> Result<serde_json::Value, String> {
+    state
+        .get_admin_overview()
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn list_audit_logs(
+    username: Option<String>,
+    action: Option<String>,
+    outcome: Option<String>,
+    patient_id: Option<String>,
+    date_from: Option<String>,
+    date_to: Option<String>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+    state: State<'_, RemoteState>,
+) -> Result<serde_json::Value, String> {
+    state
+        .list_audit_logs(
+            username.as_deref(),
+            action.as_deref(),
+            outcome.as_deref(),
+            patient_id.as_deref(),
+            date_from.as_deref(),
+            date_to.as_deref(),
+            limit.unwrap_or(50),
+            offset.unwrap_or(0),
+        )
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 pub async fn list_series_sources(
     unattributed: bool,
     limit: u32,
@@ -1198,6 +1289,17 @@ pub async fn get_institution_settings(
 ) -> Result<InstitutionSettings, String> {
     state
         .institution_settings()
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn test_institution_llm(
+    llm: InstitutionLlmUpdate,
+    state: State<'_, RemoteState>,
+) -> Result<serde_json::Value, String> {
+    state
+        .test_institution_llm(&llm)
         .await
         .map_err(|error| error.to_string())
 }
@@ -1288,6 +1390,37 @@ pub async fn replace_user_permissions(
 ) -> Result<Vec<String>, String> {
     state
         .replace_user_permissions(user_id, permissions)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn list_all_user_permissions(
+    state: State<'_, RemoteState>,
+) -> Result<serde_json::Value, String> {
+    state
+        .list_all_user_permissions()
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn list_all_user_device_grants(
+    state: State<'_, RemoteState>,
+) -> Result<serde_json::Value, String> {
+    state
+        .list_all_user_device_grants()
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn revoke_user_sessions(
+    user_id: i64,
+    state: State<'_, RemoteState>,
+) -> Result<(), String> {
+    state
+        .revoke_user_sessions(user_id)
         .await
         .map_err(|error| error.to_string())
 }
@@ -1929,6 +2062,46 @@ pub async fn lifecycle_write(
 pub async fn lifecycle_delete(path: String, state: State<'_, RemoteState>) -> Result<(), String> {
     state
         .lifecycle_delete(&path)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn service_accounts_get(
+    path: String,
+    state: State<'_, RemoteState>,
+) -> Result<serde_json::Value, String> {
+    state
+        .service_accounts_get(&path)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn service_accounts_write(
+    method: String,
+    path: String,
+    body: serde_json::Value,
+    state: State<'_, RemoteState>,
+) -> Result<serde_json::Value, String> {
+    let method = reqwest::Method::from_bytes(method.as_bytes())
+        .map_err(|_| "服务账号 HTTP 方法无效".to_owned())?;
+    if !matches!(method, reqwest::Method::POST | reqwest::Method::PUT) {
+        return Err("服务账号接口只允许 POST 或 PUT".to_owned());
+    }
+    state
+        .service_accounts_write(method, &path, Some(body))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn service_accounts_delete(
+    path: String,
+    state: State<'_, RemoteState>,
+) -> Result<(), String> {
+    state
+        .service_accounts_delete(&path)
         .await
         .map_err(|error| error.to_string())
 }

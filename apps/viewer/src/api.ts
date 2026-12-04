@@ -1,10 +1,16 @@
 import type {
+  AdminOverviewResponse,
   AdminUser,
   AiModelDescriptor,
   AiPluginConfiguration,
   AiSegmentationResult,
   AiCatalog,
+  AuditLogFilter,
+  AuditLogPage,
   ClinicalWorkItem,
+  CreatedServiceAccount,
+  CreatedServiceAccountKey,
+  DeviceUpdateInput,
   DiagnosticReport,
   DicomDevice,
   DicomRevision,
@@ -14,6 +20,8 @@ import type {
   ExamRequestStudyCandidate,
   InstitutionSettings,
   InstitutionLlmUpdate,
+  LifecycleStudyFilter,
+  LlmTestResult,
   PatientSummary,
   PasswordResetRequest,
   QueueStudyRow,
@@ -29,6 +37,8 @@ import type {
   RoiStatistics,
   RemoteSeriesSummary,
   RemoteUser,
+  ServiceAccountRecord,
+  ApiScope,
   CreatedSegmentationProject,
   SegmentationMaskRecord,
   SegmentationProject,
@@ -822,19 +832,28 @@ async function webInvoke<T>(command: string, args: Record<string, unknown> = {})
     case 'register_device': return browserRequest('POST', 'api/v1/devices', { name: args.name, calling_ae_title: args.callingAeTitle, source_ip: args.sourceIp, modality_hint: args.modalityHint }) as Promise<T>;
     case 'approve_device': return browserRequest('POST', `api/v1/devices/${id(String(args.deviceId))}/approve`, { name: args.name, modality_hint: args.modalityHint }) as Promise<T>;
     case 'set_device_status': await browserRequest('PATCH', `api/v1/devices/${id(String(args.deviceId))}`, { status: args.status }); return undefined as T;
+    case 'update_device': return browserRequest('PUT', `api/v1/devices/${id(String(args.deviceId))}`, { name: args.name, calling_ae_title: args.callingAeTitle, source_ip: args.sourceIp, modality_hint: args.modalityHint }) as Promise<T>;
+    case 'delete_device': await browserRequest('DELETE', `api/v1/devices/${id(String(args.deviceId))}`); return undefined as T;
+    case 'get_admin_overview': return browserRequest('GET', 'api/v1/admin/overview') as Promise<T>;
+    case 'list_audit_logs': return browserRequest('GET', `api/v1/audit-logs${queryString({ username: args.username, action: args.action, outcome: args.outcome, patient_id: args.patientId, date_from: args.dateFrom, date_to: args.dateTo, limit: args.limit, offset: args.offset })}`) as Promise<T>;
     case 'list_series_sources': return browserRequest('GET', `api/v1/series-sources${queryString({ unattributed: args.unattributed, limit: args.limit, offset: args.offset })}`) as Promise<T>;
     case 'resolve_series_source': await browserRequest('POST', `api/v1/series/${id(String(args.seriesUid))}/resolve-source`, { device_id: args.deviceId }); return undefined as T;
     case 'get_institution_settings': return browserRequest('GET', 'api/v1/institution/settings') as Promise<T>;
     case 'update_institution_settings': return browserRequest('PATCH', 'api/v1/institution/settings', { review_required: args.reviewRequired, llm: args.llm }) as Promise<T>;
+    case 'test_institution_llm': return browserRequest('POST', 'api/v1/institution/settings/test-llm', args.llm) as Promise<T>;
     case 'create_user': return browserRequest('POST', 'api/v1/users', { username: args.username, display_name: args.displayName, role: args.role, temporary_password: args.temporaryPassword }) as Promise<T>;
     case 'update_user': return browserRequest('PATCH', `api/v1/users/${id(String(args.userId))}`, { display_name: args.displayName, role: args.role, is_active: args.isActive }) as Promise<T>;
+    case 'revoke_user_sessions': await browserRequest('POST', `api/v1/users/${id(String(args.userId))}/revoke-sessions`); return undefined as T;
     case 'list_password_reset_requests': return browserRequest('GET', 'api/v1/password-reset-requests') as Promise<T>;
     case 'review_password_reset_request': return browserRequest('POST', `api/v1/password-reset-requests/${id(String(args.requestId))}/${args.approve ? 'approve' : 'reject'}`) as Promise<T>;
     case 'list_user_permissions': return browserRequest('GET', `api/v1/users/${id(String(args.userId))}/permissions`) as Promise<T>;
+    case 'list_all_user_permissions': return browserRequest('GET', 'api/v1/users/permissions') as Promise<T>;
     case 'replace_user_permissions': return browserRequest('PUT', `api/v1/users/${id(String(args.userId))}/permissions`, { permissions: args.permissions }) as Promise<T>;
     case 'list_user_device_grants': return browserRequest('GET', `api/v1/users/${id(String(args.userId))}/device-grants`) as Promise<T>;
+    case 'list_all_user_device_grants': return browserRequest('GET', 'api/v1/users/device-grants') as Promise<T>;
     case 'replace_user_device_grants': return browserRequest('PUT', `api/v1/users/${id(String(args.userId))}/device-grants`, { device_ids: args.deviceIds }) as Promise<T>;
     case 'list_admin_report_templates': return browserRequest('GET', `api/v1/report-templates/manage${queryString({ modality: args.modality })}`) as Promise<T>;
+    case 'create_admin_report_template': return browserRequest('POST', 'api/v1/report-templates/manage', { name: args.name, modality: args.modality, body_part: args.bodyPart, structure: args.structure, source: args.source }) as Promise<T>;
     case 'save_admin_report_template': return browserRequest('PUT', `api/v1/report-templates/manage/${id(String(args.templateId))}`, { name: args.name, body_part: args.bodyPart, structure: args.structure, source: args.source }) as Promise<T>;
     case 'publish_admin_report_template': return browserRequest('POST', `api/v1/report-templates/manage/${id(String(args.templateId))}/publish`) as Promise<T>;
     case 'archive_admin_report_template': await browserRequest('POST', `api/v1/report-templates/manage/${id(String(args.templateId))}/archive`); return undefined as T;
@@ -1185,7 +1204,47 @@ export const previewLifecyclePolicy = (id: string): Promise<Record<string, unkno
   lifecycleWrite('POST', `policies/${id}/preview`);
 export const runLifecyclePolicy = (id: string): Promise<Record<string, unknown>> =>
   lifecycleWrite('POST', `policies/${id}/run`);
-export const listLifecycleStudies = (): Promise<LifecycleStudy[]> => lifecycleGet('studies');
+export const listLifecycleStudies = (filter?: LifecycleStudyFilter): Promise<LifecycleStudy[]> => {
+  const qs = filter ? queryString({
+    q: filter.q,
+    tier: filter.tier,
+    legal_hold: filter.legal_hold,
+    limit: filter.limit,
+    offset: filter.offset,
+  }) : '';
+  return lifecycleGet(`studies${qs}`);
+};
+
+async function serviceAccountsGet<T>(path: string): Promise<T> {
+  const suffix = path ? `/${path}` : '';
+  if (!isTauriRuntime()) return browserRequest<T>('GET', `api/v1/service-accounts${suffix}`);
+  const invoke = await getInvoke();
+  return invoke<T>('service_accounts_get', { path });
+}
+
+async function serviceAccountsWrite<T>(method: 'POST' | 'PUT', path: string, body: unknown = {}): Promise<T> {
+  const suffix = path ? `/${path}` : '';
+  if (!isTauriRuntime()) return browserRequest<T>(method, `api/v1/service-accounts${suffix}`, body);
+  const invoke = await getInvoke();
+  return invoke<T>('service_accounts_write', { method, path, body });
+}
+
+async function serviceAccountsDelete(path: string): Promise<void> {
+  const suffix = path ? `/${path}` : '';
+  if (!isTauriRuntime()) { await browserRequest('DELETE', `api/v1/service-accounts${suffix}`); return; }
+  const invoke = await getInvoke();
+  await invoke('service_accounts_delete', { path });
+}
+
+export const listServiceAccounts = (): Promise<ServiceAccountRecord[]> => serviceAccountsGet('');
+export const createServiceAccount = (input: { name: string; scopes: ApiScope[]; expires_at?: string | null }): Promise<CreatedServiceAccount> =>
+  serviceAccountsWrite('POST', '', input);
+export const createServiceAccountKey = (accountId: string, expiresAt?: string | null): Promise<CreatedServiceAccountKey> =>
+  serviceAccountsWrite('POST', `${accountId}/keys`, { expires_at: expiresAt ?? null });
+export const revokeServiceAccountKey = (accountId: string, keyId: string): Promise<void> =>
+  serviceAccountsDelete(`${accountId}/keys/${keyId}`);
+export const deactivateServiceAccount = (accountId: string): Promise<void> =>
+  serviceAccountsDelete(accountId);
 export const moveLifecycleStudy = (studyUid: string, targetTier: 'cold' | 'quarantine'): Promise<Record<string, unknown>> =>
   lifecycleWrite('POST', `studies/${encodeURIComponent(studyUid)}/move`, { target_tier: targetTier });
 export const restoreLifecycleStudy = (studyUid: string): Promise<Record<string, unknown>> =>
@@ -1318,6 +1377,23 @@ export async function listReportTemplates(modality?: string): Promise<ReportTemp
 export async function listAdminReportTemplates(modality?: string): Promise<ReportTemplate[]> {
   const invoke = await getInvoke();
   return invoke<ReportTemplate[]>('list_admin_report_templates', { modality: modality ?? null });
+}
+
+export async function createAdminReportTemplate(input: {
+  name: string;
+  modality: string;
+  bodyPart: string | null;
+  structure: ReportTemplate['structure'];
+  source?: Record<string, unknown>;
+}): Promise<ReportTemplate> {
+  const invoke = await getInvoke();
+  return invoke<ReportTemplate>('create_admin_report_template', {
+    name: input.name,
+    modality: input.modality,
+    bodyPart: input.bodyPart,
+    structure: input.structure,
+    source: input.source ?? {},
+  });
 }
 
 export async function saveAdminReportTemplate(input: {
@@ -1710,6 +1786,41 @@ export async function setDeviceStatus(deviceId: string, status: string): Promise
   await invoke('set_device_status', { deviceId, status });
 }
 
+export async function updateDevice(deviceId: string, input: DeviceUpdateInput): Promise<DicomDevice> {
+  const invoke = await getInvoke();
+  return invoke<DicomDevice>('update_device', {
+    deviceId,
+    name: input.name,
+    callingAeTitle: input.calling_ae_title ?? null,
+    sourceIp: input.source_ip,
+    modalityHint: input.modality_hint ?? null,
+  });
+}
+
+export async function deleteDevice(deviceId: string): Promise<void> {
+  const invoke = await getInvoke();
+  await invoke('delete_device', { deviceId });
+}
+
+export async function getAdminOverview(): Promise<AdminOverviewResponse> {
+  const invoke = await getInvoke();
+  return invoke<AdminOverviewResponse>('get_admin_overview');
+}
+
+export async function listAuditLogs(filter: AuditLogFilter = {}): Promise<AuditLogPage> {
+  const invoke = await getInvoke();
+  return invoke<AuditLogPage>('list_audit_logs', {
+    username: filter.username ?? null,
+    action: filter.action ?? null,
+    outcome: filter.outcome ?? null,
+    patientId: filter.patient_id ?? null,
+    dateFrom: filter.date_from ?? null,
+    dateTo: filter.date_to ?? null,
+    limit: filter.limit ?? 50,
+    offset: filter.offset ?? 0,
+  });
+}
+
 export async function listSeriesSources(
   unattributed: boolean,
   limit: number,
@@ -1742,6 +1853,11 @@ export async function updateInstitutionSettings(
   return invoke<InstitutionSettings>('update_institution_settings', { reviewRequired, llm });
 }
 
+export async function testInstitutionLlm(llm: InstitutionLlmUpdate): Promise<LlmTestResult> {
+  const invoke = await getInvoke();
+  return invoke<LlmTestResult>('test_institution_llm', { llm });
+}
+
 export async function createUser(input: {
   username: string;
   displayName: string | null;
@@ -1758,6 +1874,11 @@ export async function updateUser(
 ): Promise<AdminUser> {
   const invoke = await getInvoke();
   return invoke<AdminUser>('update_user', { userId, ...input });
+}
+
+export async function revokeUserSessions(userId: number): Promise<void> {
+  const invoke = await getInvoke();
+  await invoke('revoke_user_sessions', { userId });
 }
 
 export async function listPasswordResetRequests(): Promise<PasswordResetRequest[]> {
@@ -1778,6 +1899,11 @@ export async function listUserPermissions(userId: number): Promise<string[]> {
   return invoke<string[]>('list_user_permissions', { userId });
 }
 
+export async function listAllUserPermissions(): Promise<Record<string, string[]>> {
+  const invoke = await getInvoke();
+  return invoke<Record<string, string[]>>('list_all_user_permissions');
+}
+
 export async function replaceUserPermissions(userId: number, permissions: string[]): Promise<string[]> {
   const invoke = await getInvoke();
   return invoke<string[]>('replace_user_permissions', { userId, permissions });
@@ -1786,6 +1912,11 @@ export async function replaceUserPermissions(userId: number, permissions: string
 export async function listUserDeviceGrants(userId: number): Promise<string[]> {
   const invoke = await getInvoke();
   return invoke<string[]>('list_user_device_grants', { userId });
+}
+
+export async function listAllUserDeviceGrants(): Promise<Record<string, string[]>> {
+  const invoke = await getInvoke();
+  return invoke<Record<string, string[]>>('list_all_user_device_grants');
 }
 
 export async function replaceUserDeviceGrants(

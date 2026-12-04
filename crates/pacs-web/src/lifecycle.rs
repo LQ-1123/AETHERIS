@@ -4,7 +4,7 @@ use std::path::{Component, Path};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
-use axum::extract::{Extension, Path as UrlPath, Request, State};
+use axum::extract::{Extension, Path as UrlPath, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -154,10 +154,19 @@ async fn summary(
     user: Option<Extension<Identity>>,
     service: Option<Extension<ServiceIdentity>>,
 ) -> Result<Json<pacs_db::LifecycleSummary>, LifecycleError> {
-    Ok(Json(
+    let mut result =
         pacs_db::lifecycle_summary(&state.pool, institution(user.as_ref(), service.as_ref())?)
-            .await?,
-    ))
+            .await?;
+    if let Some(store) = &state.store
+        && let (Ok(total), Ok(available)) = (fs2::total_space(store.root()), available_space(store.root()))
+        && total > 0
+    {
+        result.storage_total_bytes = Some(total);
+        result.storage_available_bytes = Some(available);
+        result.storage_used_percent =
+            Some(((total.saturating_sub(available)) as f64 / total as f64) * 100.0);
+    }
+    Ok(Json(result))
 }
 
 async fn list_jobs(
@@ -436,16 +445,40 @@ async fn create_lifecycle_job(
     Ok(job)
 }
 
+#[derive(Debug, Deserialize)]
+struct StudiesQuery {
+    q: Option<String>,
+    tier: Option<String>,
+    legal_hold: Option<bool>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
 async fn list_studies(
     State(state): State<WebState>,
     user: Option<Extension<Identity>>,
     service: Option<Extension<ServiceIdentity>>,
+    Query(query): Query<StudiesQuery>,
 ) -> Result<Json<Vec<pacs_db::LifecycleStudy>>, LifecycleError> {
+    let tier = match query.tier.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        Some("hot") => Some(StorageTier::Hot),
+        Some("cold") => Some(StorageTier::Cold),
+        Some("quarantine") => Some(StorageTier::Quarantine),
+        Some(_) => return Err(LifecycleError::BadRequest("无效的存储层级".to_owned())),
+        None => None,
+    };
+    let filter = pacs_db::LifecycleStudyFilter {
+        q: query.q,
+        tier,
+        legal_hold: query.legal_hold,
+        limit: query.limit.unwrap_or(500),
+        offset: query.offset.unwrap_or(0),
+    };
     Ok(Json(
-        pacs_db::list_lifecycle_studies(
+        pacs_db::list_lifecycle_studies_filtered(
             &state.pool,
             institution(user.as_ref(), service.as_ref())?,
-            500,
+            &filter,
         )
         .await?,
     ))

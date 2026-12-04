@@ -5,7 +5,7 @@
 //! `report_ai_runs` 记录。
 
 use std::env;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, Url};
@@ -26,6 +26,14 @@ pub struct LlmConfig {
     api_key: Option<String>,
     model: String,
     timeout: Duration,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LlmConnectionProbe {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub model: String,
+    pub message: String,
 }
 
 impl LlmConfig {
@@ -131,6 +139,63 @@ impl LlmConfig {
             .and_then(|choice| choice.message.content.as_deref())
             .ok_or(LlmError::InvalidResponse)?;
         parse_generated_report(content)
+    }
+
+    /// 管理员测试连通性：短超时探测 `/models` 或最小化 `chat/completions`，不打印或返回 API Key。
+    pub async fn test_connection(&self) -> Result<LlmConnectionProbe, LlmError> {
+        let base = self.base_url.as_ref().ok_or(LlmError::Configuration)?;
+        if self.model.trim().is_empty() {
+            return Err(LlmError::Configuration);
+        }
+        let client = Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|_| LlmError::Configuration)?;
+        let start = Instant::now();
+
+        let models_endpoint = base.join("models").map_err(|_| LlmError::Configuration)?;
+        let mut models_req = client.get(models_endpoint);
+        if let Some(key) = &self.api_key {
+            models_req = models_req.bearer_auth(key);
+        }
+        if let Ok(resp) = models_req.send().await {
+            let status = resp.status();
+            if status.is_success() {
+                return Ok(LlmConnectionProbe {
+                    ok: true,
+                    latency_ms: start.elapsed().as_millis() as u64,
+                    model: self.model.clone(),
+                    message: "模型列表接口连通正常".to_owned(),
+                });
+            }
+            if !matches!(status.as_u16(), 404 | 405 | 501) {
+                return Err(LlmError::UpstreamStatus(status.as_u16()));
+            }
+        }
+
+        let chat_endpoint = base
+            .join("chat/completions")
+            .map_err(|_| LlmError::Configuration)?;
+        let payload = json!({
+            "model": self.model,
+            "max_tokens": 1,
+            "temperature": 0,
+            "messages": [{"role": "user", "content": "ping"}],
+        });
+        let mut chat_req = client.post(chat_endpoint).json(&payload);
+        if let Some(key) = &self.api_key {
+            chat_req = chat_req.bearer_auth(key);
+        }
+        let response = chat_req.send().await.map_err(|_| LlmError::Upstream)?;
+        if !response.status().is_success() {
+            return Err(LlmError::UpstreamStatus(response.status().as_u16()));
+        }
+        Ok(LlmConnectionProbe {
+            ok: true,
+            latency_ms: start.elapsed().as_millis() as u64,
+            model: self.model.clone(),
+            message: "对话补全接口连通正常".to_owned(),
+        })
     }
 }
 

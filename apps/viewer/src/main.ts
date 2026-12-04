@@ -16,6 +16,7 @@ import {
   Circle,
   ChartNoAxesColumnIncreasing,
   Contrast,
+  Copy,
   Download,
   DraftingCompass,
   DatabaseZap,
@@ -23,6 +24,8 @@ import {
   ExternalLink,
   Eye,
   Eraser,
+  FilePenLine,
+  Filter,
   FlipHorizontal2,
   FlipVertical2,
   FileText,
@@ -45,6 +48,7 @@ import {
   LogOut,
   ListChecks,
   KeyRound,
+  KeySquare,
   Move,
   MousePointer2,
   Network,
@@ -67,6 +71,7 @@ import {
   ScanSearch,
   ScanLine,
   Save,
+  ScrollText,
   Server,
   Share2,
   ShieldCheck,
@@ -81,6 +86,8 @@ import {
   Undo2,
   Upload,
   Users,
+  UserX,
+  Wifi,
   X,
   createIcons,
 } from 'lucide';
@@ -105,6 +112,7 @@ window.addEventListener('DOMContentLoaded', () => {
       Circle,
       ChartNoAxesColumnIncreasing,
       Contrast,
+      Copy,
       Download,
       DraftingCompass,
       DatabaseZap,
@@ -112,6 +120,8 @@ window.addEventListener('DOMContentLoaded', () => {
       ExternalLink,
       Eye,
       Eraser,
+      FilePenLine,
+      Filter,
       FlipHorizontal2,
       FlipVertical2,
       FileText,
@@ -134,6 +144,7 @@ window.addEventListener('DOMContentLoaded', () => {
       LogOut,
       ListChecks,
       KeyRound,
+      KeySquare,
       Move,
       MousePointer2,
       Network,
@@ -156,6 +167,7 @@ window.addEventListener('DOMContentLoaded', () => {
       ScanSearch,
       ScanLine,
       Save,
+      ScrollText,
       Server,
       Share2,
       ShieldCheck,
@@ -170,6 +182,8 @@ window.addEventListener('DOMContentLoaded', () => {
       Undo2,
       Upload,
       Users,
+      UserX,
+      Wifi,
       X,
     },
   });
@@ -210,6 +224,7 @@ window.addEventListener('DOMContentLoaded', () => {
     if (shell) shell.style.display = 'none';
     const dialog = document.getElementById('admin-console-dialog');
     if (dialog) dialog.classList.add('admin-console-standalone');
+    document.getElementById('admin-console-close')?.remove();
     const start = async (): Promise<void> => {
       await installBrowserAcceptanceMock();
       if (import.meta.env.DEV && import.meta.env.VITE_PASSWORD_RESET_ACCEPTANCE === '1') {

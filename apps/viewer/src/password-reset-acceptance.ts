@@ -264,6 +264,23 @@ export function installPasswordResetAcceptanceMock(): void {
         : item);
       return reportTemplates.find((item) => item.id === args.templateId);
     }
+    if (command === 'create_admin_report_template') {
+      const created: ReportTemplate = {
+        id: `00000000-0000-4000-8000-0000000009${reportTemplates.length + 20}`,
+        name: String(args.name ?? '新建模板'),
+        modality: String(args.modality ?? 'CT'),
+        body_part: args.bodyPart == null ? null : String(args.bodyPart),
+        version: 1,
+        active_version: 1,
+        status: 'draft',
+        builtin: false,
+        draft_exists: true,
+        structure: (args.structure ?? reportTemplateStructure) as ReportTemplate['structure'],
+        source: (args.source ?? {}) as Record<string, unknown>,
+      };
+      reportTemplates = [created, ...reportTemplates];
+      return created;
+    }
     if (command === 'publish_admin_report_template') {
       reportTemplates = reportTemplates.map((item) => item.id === args.templateId
         ? { ...item, version: item.version + 1, active_version: item.version + 1, draft_exists: false }
@@ -364,7 +381,105 @@ export function installPasswordResetAcceptanceMock(): void {
     if (command === 'list_user_device_grants') {
       return ['00000000-0000-4000-8000-000000000603'];
     }
+    if (command === 'list_all_user_device_grants') {
+      return { '8': ['00000000-0000-4000-8000-000000000603'] };
+    }
     if (command === 'list_user_permissions') return [];
+    if (command === 'list_all_user_permissions') return { '1': [], '8': [] };
+    if (command === 'revoke_user_sessions') return null;
+    if (command === 'update_device') {
+      return {
+        id: String(args.deviceId),
+        name: String(args.name),
+        calling_ae_title: String(args.callingAeTitle ?? 'CTROOM1'),
+        source_ip: String(args.sourceIp),
+        modality_hint: args.modalityHint == null ? null : String(args.modalityHint),
+        status: 'active',
+        is_retrieval_source: false,
+        retrieval_port: null,
+        retrieval_use_tls: false,
+        approved_at: '2026-08-19T01:00:00Z',
+        linked_series_count: 46,
+      };
+    }
+    if (command === 'delete_device') return null;
+    if (command === 'get_admin_overview') {
+      return {
+        counts: {
+          pending_devices: adopted ? 1 : 0,
+          active_devices: 1,
+          disabled_devices: 0,
+          retrieval_sources: 0,
+          total_users: 2,
+          active_users: 2,
+          pending_password_resets: state.approved ? 0 : 1,
+          unattributed_series: 0,
+          today_studies: 18,
+          pending_routes: 0,
+          online_routes: 1,
+          dead_letter_deliveries: 0,
+          failed_retrieval_jobs: 0,
+          failed_transform_jobs: 0,
+          pending_purge_requests: 1,
+        },
+        storage_used_percent: 64.5,
+        storage_total_bytes: 4_000_000_000_000,
+        storage_available_bytes: 1_420_000_000_000,
+        local_node: { ae_title: 'REMOTE_PACS', listen_host: '127.0.0.1', listen_port: 11113 },
+      };
+    }
+    if (command === 'list_audit_logs') {
+      return {
+        items: [{
+          id: 901,
+          occurred_at: '2026-08-21T03:00:00Z',
+          user_id: 1,
+          username: 'admin.wang',
+          action: 'device_approved',
+          outcome: 'success',
+          patient_id: null,
+          study_instance_uid: null,
+          series_instance_uid: null,
+          sop_instance_uid: null,
+          client_ip: '127.0.0.1',
+          detail: { device_name: '已批准 CT' },
+        }],
+        total: 1,
+      };
+    }
+    if (command === 'service_accounts_get') {
+      return [{
+        id: '00000000-0000-4000-8000-000000000a01',
+        institution_id: 1,
+        name: 'RIS-Gateway',
+        scopes: ['search', 'read'],
+        is_active: true,
+        expires_at: null,
+        created_at: '2026-08-01T00:00:00Z',
+        last_used_at: '2026-08-21T02:00:00Z',
+      }];
+    }
+    if (command === 'service_accounts_write') {
+      const body = (args.body ?? {}) as Record<string, unknown>;
+      return {
+        account: {
+          id: '00000000-0000-4000-8000-000000000a02',
+          institution_id: 1,
+          name: String(body.name ?? 'AI-Integration'),
+          scopes: (body.scopes ?? ['read']) as string[],
+          is_active: true,
+          expires_at: null,
+          created_at: '2026-08-21T03:00:00Z',
+          last_used_at: null,
+        },
+        key_id: 'aeth_mock',
+        api_key: 'aeth_mock_secret_key_for_acceptance_only',
+      };
+    }
+    if (command === 'service_accounts_delete') return null;
+    if (command === 'test_institution_llm') {
+      return { ok: true, latency_ms: 42, model: String((args.llm as Record<string, unknown> | undefined)?.model ?? 'example-model'), message: 'HTTP 200 OK' };
+    }
     if (command === 'workload_report') return [{
       user_id: 8,
       username: 'doctor.li',
@@ -434,6 +549,8 @@ export function installPasswordResetAcceptanceMock(): void {
         active_associations: 0, association_count: 4, first_seen_at: '2026-08-20T01:00:00Z', last_seen_at: '2026-08-20T02:00:00Z', last_disconnected_at: '2026-08-20T02:01:00Z',
       }];
       if (path === 'destinations') return routeDestinations;
+      if (path === 'rules') return [];
+      if (path.startsWith('deliveries')) return [];
     }
     if (command === 'router_write') {
       const path = String(args.path ?? '');
@@ -503,7 +620,7 @@ export function installPasswordResetAcceptanceMock(): void {
         last_preview_at: '2026-08-21T01:30:00Z', last_preview: { matched_studies: 128 },
         last_run_at: '2026-08-21T01:35:00Z',
       }];
-      if (path === 'studies') return [{
+      if (path.startsWith('studies')) return [{
         study_instance_uid: '1.2.840.113619.2.55.3.604688123.20260821', patient_name: '演示患者',
         patient_id: 'PACS-20260821', study_date: '2026-08-20', modalities: ['CT'],
         storage_tier: 'hot', last_accessed_at: '2026-08-21T02:10:00Z', storage_bytes: 536_870_912,

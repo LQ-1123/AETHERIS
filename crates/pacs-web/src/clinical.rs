@@ -1,5 +1,6 @@
 //! Public v1 administration and radiology workflow API.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::{Extension, Path, Query, State};
@@ -8,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use chrono::{DateTime, NaiveDate, Utc};
+use fs2::available_space;
 use pacs_auth::{AuthService, Identity, Permission, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -19,7 +21,11 @@ pub fn routes(state: WebState, auth: Arc<AuthService>) -> Router {
     let admin_auth = Arc::clone(&auth);
     let admin = Router::new()
         .route("/roles", get(roles))
+        .route("/admin/overview", get(admin_overview))
+        .route("/audit-logs", get(audit_logs))
         .route("/users", get(users).post(create_user))
+        .route("/users/permissions", get(all_user_permissions))
+        .route("/users/device-grants", get(all_user_grants))
         .route("/users/{user_id}", patch(update_user))
         .route(
             "/users/{user_id}/permissions",
@@ -41,7 +47,12 @@ pub fn routes(state: WebState, auth: Arc<AuthService>) -> Router {
         .route("/users/{user_id}/revoke-sessions", post(revoke_sessions))
         .route("/devices", get(devices).post(register_device))
         .route("/devices/{device_id}/approve", post(approve_device))
-        .route("/devices/{device_id}", patch(update_device_status))
+        .route(
+            "/devices/{device_id}",
+            patch(update_device_status)
+                .put(update_device)
+                .delete(delete_device),
+        )
         .route("/series/{series_uid}/resolve-source", post(resolve_source))
         .route("/series-sources", get(series_sources))
         .route("/worklist/{work_id}/assign", post(assign))
@@ -50,7 +61,11 @@ pub fn routes(state: WebState, auth: Arc<AuthService>) -> Router {
             "/institution/settings",
             get(institution_settings).patch(update_institution_settings),
         )
-        .route("/report-templates/manage", get(admin_report_templates))
+        .route("/institution/settings/test-llm", post(test_institution_llm))
+        .route(
+            "/report-templates/manage",
+            get(admin_report_templates).post(create_admin_report_template),
+        )
         .route(
             "/report-templates/manage/{template_id}",
             put(save_admin_report_template),
@@ -174,6 +189,17 @@ async fn users(
         pacs_auth::repository::list_users_for_institution(&state.pool, identity.institution_id)
             .await
             .map_err(ApiError::auth_repo)?,
+    ))
+}
+
+async fn all_user_permissions(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+) -> Result<Json<HashMap<i64, Vec<String>>>, ApiError> {
+    Ok(Json(
+        pacs_db::list_all_user_permissions(&state.pool, identity.institution_id)
+            .await
+            .map_err(ApiError::db)?,
     ))
 }
 
@@ -427,6 +453,17 @@ async fn update_user(
     Ok(Json(updated))
 }
 
+async fn all_user_grants(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+) -> Result<Json<HashMap<i64, Vec<Uuid>>>, ApiError> {
+    Ok(Json(
+        pacs_db::list_all_user_device_grants(&state.pool, identity.institution_id)
+            .await
+            .map_err(ApiError::db)?,
+    ))
+}
+
 async fn user_grants(
     State(state): State<WebState>,
     Extension(identity): Extension<Identity>,
@@ -541,6 +578,13 @@ async fn revoke_sessions(
     pacs_auth::repository::revoke_all_for_user(&state.pool, user.id)
         .await
         .map_err(ApiError::auth_repo)?;
+    audit(
+        &state,
+        &identity,
+        pacs_auth::audit::Action::SessionsRevoked,
+        serde_json::json!({"user_id": user.id, "username": user.username}),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -680,7 +724,170 @@ async fn update_device_status(
     pacs_db::set_device_status(&state.pool, identity.institution_id, device_id, &req.status)
         .await
         .map_err(ApiError::db)?;
+    audit(
+        &state,
+        &identity,
+        pacs_auth::audit::Action::DeviceUpdated,
+        serde_json::json!({"device_id": device_id, "status": req.status}),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct UpdateDeviceRequest {
+    name: String,
+    calling_ae_title: Option<String>,
+    source_ip: String,
+    modality_hint: Option<String>,
+}
+
+async fn update_device(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+    Path(device_id): Path<Uuid>,
+    Json(req): Json<UpdateDeviceRequest>,
+) -> Result<Json<pacs_db::DicomDevice>, ApiError> {
+    let device = pacs_db::update_device(
+        &state.pool,
+        identity.institution_id,
+        device_id,
+        pacs_db::UpdateDevice {
+            name: &req.name,
+            calling_ae_title: req.calling_ae_title.as_deref(),
+            source_ip: &req.source_ip,
+            modality_hint: req.modality_hint.as_deref(),
+        },
+    )
+    .await
+    .map_err(ApiError::db)?;
+    audit(
+        &state,
+        &identity,
+        pacs_auth::audit::Action::DeviceUpdated,
+        serde_json::json!({
+            "device_id": device.id,
+            "name": device.name,
+            "calling_ae_title": device.calling_ae_title,
+            "source_ip": device.source_ip,
+            "modality_hint": device.modality_hint,
+        }),
+    )
+    .await;
+    Ok(Json(device))
+}
+
+async fn delete_device(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+    Path(device_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let deleted = pacs_db::delete_device(&state.pool, identity.institution_id, device_id)
+        .await
+        .map_err(ApiError::db)?;
+    audit(
+        &state,
+        &identity,
+        pacs_auth::audit::Action::DeviceDeleted,
+        serde_json::json!({
+            "device_id": deleted.id,
+            "name": deleted.name,
+            "calling_ae_title": deleted.calling_ae_title,
+            "source_ip": deleted.source_ip,
+        }),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+struct AdminOverviewNode {
+    ae_title: String,
+    listen_host: String,
+    listen_port: u16,
+}
+
+#[derive(Serialize)]
+struct AdminOverviewResponse {
+    counts: pacs_db::AdminOverviewCounts,
+    storage_used_percent: Option<f64>,
+    storage_total_bytes: Option<u64>,
+    storage_available_bytes: Option<u64>,
+    local_node: Option<AdminOverviewNode>,
+}
+
+async fn admin_overview(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+) -> Result<Json<AdminOverviewResponse>, ApiError> {
+    let counts = pacs_db::admin_overview_counts(&state.pool, identity.institution_id)
+        .await
+        .map_err(ApiError::db)?;
+    let (storage_used_percent, storage_total_bytes, storage_available_bytes) =
+        if let Some(store) = &state.store
+            && let (Ok(total), Ok(available)) =
+                (fs2::total_space(store.root()), available_space(store.root()))
+            && total > 0
+        {
+            let used_pct = ((total.saturating_sub(available)) as f64 / total as f64) * 100.0;
+            (Some(used_pct), Some(total), Some(available))
+        } else {
+            (None, None, None)
+        };
+    let local_node = state.dicom_node.as_ref().map(|node| AdminOverviewNode {
+        ae_title: node.ae_title.clone(),
+        listen_host: node.bind.ip().to_string(),
+        listen_port: node.bind.port(),
+    });
+    Ok(Json(AdminOverviewResponse {
+        counts,
+        storage_used_percent,
+        storage_total_bytes,
+        storage_available_bytes,
+        local_node,
+    }))
+}
+
+#[derive(Deserialize)]
+struct AuditLogsQuery {
+    username: Option<String>,
+    action: Option<String>,
+    outcome: Option<String>,
+    patient_id: Option<String>,
+    date_from: Option<NaiveDate>,
+    date_to: Option<NaiveDate>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct AuditLogsResponse {
+    items: Vec<pacs_db::AuditLogRow>,
+    total: i64,
+}
+
+async fn audit_logs(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+    Query(q): Query<AuditLogsQuery>,
+) -> Result<Json<AuditLogsResponse>, ApiError> {
+    if !identity.role.can(Permission::ViewAuditLog) {
+        return Err(ApiError::forbidden("missing_view_audit_log"));
+    }
+    let filter = pacs_db::AuditLogFilter {
+        username: q.username,
+        action: q.action,
+        outcome: q.outcome,
+        patient_id: q.patient_id,
+        date_from: q.date_from,
+        date_to: q.date_to,
+        limit: q.limit.unwrap_or(50),
+        offset: q.offset.unwrap_or(0),
+    };
+    let (items, total) = pacs_db::query_audit_logs(&state.pool, identity.institution_id, &filter)
+        .await
+        .map_err(ApiError::db)?;
+    Ok(Json(AuditLogsResponse { items, total }))
 }
 
 #[derive(Deserialize)]
@@ -1393,6 +1600,73 @@ async fn institution_settings(
     }))
 }
 
+async fn test_institution_llm(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+    Json(req): Json<UpdateInstitutionLlmSettings>,
+) -> Result<Json<crate::llm::LlmConnectionProbe>, ApiError> {
+    if req.provider != "openai_compatible" {
+        return Err(ApiError::bad(
+            "llm_provider_invalid",
+            "当前仅支持 OpenAI-compatible provider",
+        ));
+    }
+    let base_url = req
+        .base_url
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let Some(base_url_str) = base_url.as_deref() else {
+        return Err(ApiError::bad("llm_base_url_invalid", "请填写 LLM Base URL"));
+    };
+    if crate::llm::normalize_base_url_for_validation(base_url_str).is_none() {
+        return Err(ApiError::bad(
+            "llm_base_url_invalid",
+            "LLM Base URL 必须是 HTTP(S) 地址（非本机需 HTTPS）",
+        ));
+    }
+    let model = req
+        .model
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if model.is_none() {
+        return Err(ApiError::bad("llm_model_invalid", "请填写 LLM 模型名"));
+    }
+    let row = institution_settings_row(&state.pool, identity.institution_id).await?;
+    let api_key = if req.clear_api_key {
+        None
+    } else if let Some(new_key) = req.api_key.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()) {
+        Some(new_key)
+    } else {
+        row.llm_api_key_ciphertext
+            .as_deref()
+            .map(crate::llm::open_api_key)
+            .transpose()
+            .map_err(|_| {
+                ApiError::service_unavailable("llm_configuration_error", "已保存的 LLM 密钥无法解密")
+            })?
+    };
+    let config = crate::llm::LlmConfig::from_stored(
+        true,
+        &req.provider,
+        Some(base_url_str),
+        model.as_deref(),
+        api_key,
+    )
+    .map_err(|_| ApiError::bad("llm_configuration_invalid", "LLM 配置无效"))?;
+    let probe = config.test_connection().await.map_err(|error| match error {
+        crate::llm::LlmError::UpstreamStatus(status) => ApiError::bad(
+            "llm_probe_failed",
+            format!("LLM 上游返回状态码 HTTP {status}"),
+        ),
+        crate::llm::LlmError::Upstream => ApiError::bad(
+            "llm_probe_failed",
+            "无法连接到 LLM 服务地址，请检查网络或 URL",
+        ),
+        _ => ApiError::bad("llm_probe_failed", "LLM 连通性测试失败"),
+    })?;
+    Ok(Json(probe))
+}
+
 async fn update_institution_settings(
     State(state): State<WebState>,
     Extension(identity): Extension<Identity>,
@@ -1947,6 +2221,80 @@ async fn admin_report_templates(
         .await
         .map_err(ApiError::db)?,
     ))
+}
+
+#[derive(Deserialize)]
+struct AdminTemplateCreateRequest {
+    name: String,
+    modality: String,
+    body_part: Option<String>,
+    structure: serde_json::Value,
+    source: Option<serde_json::Value>,
+}
+
+async fn create_admin_report_template(
+    State(state): State<WebState>,
+    Extension(identity): Extension<Identity>,
+    Json(req): Json<AdminTemplateCreateRequest>,
+) -> Result<(StatusCode, Json<pacs_db::ReportTemplate>), ApiError> {
+    let name = req.name.trim();
+    let modality = req.modality.trim().to_uppercase();
+    if name.is_empty() || name.chars().count() > 120 {
+        return Err(ApiError::bad(
+            "template_name_invalid",
+            "模板名称不能为空且不能超过 120 个字符",
+        ));
+    }
+    if modality.is_empty() || modality.chars().count() > 16 {
+        return Err(ApiError::bad(
+            "template_modality_invalid",
+            "模态不能为空且不能超过 16 个字符",
+        ));
+    }
+    validate_template_structure(&req.structure)?;
+    if serde_json::to_vec(&req.structure)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX)
+        > MAX_TEMPLATE_PAYLOAD_BYTES
+    {
+        return Err(ApiError::bad(
+            "template_structure_too_large",
+            "模板结构超过 1 MiB 上限",
+        ));
+    }
+    let body_part = req
+        .body_part
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let source = req.source.unwrap_or_else(|| {
+        serde_json::json!({
+            "organization": "本机构自定义",
+            "derived_from": "管理员工作台新建"
+        })
+    });
+    let template = pacs_db::create_report_template(
+        &state.pool,
+        pacs_db::CreateReportTemplateParams {
+            institution_id: identity.institution_id,
+            actor_id: identity.user_id,
+            name,
+            modality: &modality,
+            body_part,
+            structure: &req.structure,
+            source: &source,
+        },
+    )
+    .await
+    .map_err(ApiError::db)?;
+    audit(
+        &state,
+        &identity,
+        pacs_auth::audit::Action::ReportTemplateCreated,
+        serde_json::json!({"template_id": template.id, "name": template.name, "modality": template.modality}),
+    )
+    .await;
+    Ok((StatusCode::CREATED, Json(template)))
 }
 
 async fn save_admin_report_template(
@@ -2753,6 +3101,7 @@ async fn audit(
         action,
         pacs_auth::audit::Outcome::Success,
         pacs_auth::audit::Entry::for_user(identity.user_id, &identity.username, identity.role)
+            .with_institution(identity.institution_id)
             .with_detail(detail),
     )
     .await;

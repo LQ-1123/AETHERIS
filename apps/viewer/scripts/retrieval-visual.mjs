@@ -25,12 +25,15 @@ try {
   await page.click('#admin-console-btn');
   await page.locator('#admin-console-dialog').waitFor({ state: 'visible' });
   await page.click('[data-admin-tab="retrieval"]');
-  await page.getByText('华东影像中心 PACS', { exact: true }).first().waitFor({ state: 'visible' });
-
-  assert.equal(await page.locator('.retrieval-source-row').count(), 2, '应列出可配置的已批准设备');
+  await page.locator('.retrieval-query-form').waitFor({ state: 'visible' });
   assert.equal(await page.locator('.retrieval-query-form').isVisible(), true, '应显示外部 PACS 查询表单');
   assert.equal(await page.locator('.retrieval-job').count(), 2, '应显示持久化拉取任务');
   assert.equal(await page.getByRole('button', { name: '取消拉取' }).count(), 1, '运行中任务应可取消');
+
+  // 展开折叠的检索源端口与 TLS 配置抽屉验证设备行
+  await page.locator('.admin-collapsible summary').click();
+  await page.getByText('华东影像中心 PACS', { exact: true }).first().waitFor({ state: 'visible' });
+  assert.equal(await page.locator('.retrieval-source-row').count(), 2, '应列出可配置的已批准设备');
   await page.screenshot({ path: `${outputDirectory}/external-pacs-config.png`, fullPage: true });
 
   await page.fill('.retrieval-query-form label:nth-of-type(2) input', 'P-2026');
@@ -40,6 +43,8 @@ try {
     .waitFor({ state: 'visible' });
   assert.equal(await page.locator('.retrieval-results .admin-row').count(), 2, '查询应展示两项远端检查');
   assert.equal(await page.getByRole('button', { name: '拉取入库' }).count(), 2, '每项检查应有拉取入口');
+  assert.equal(await page.locator('.retrieval-query-form label:nth-of-type(2) input').inputValue(), 'P-2026', '提交后患者ID筛选条件应保留');
+  assert.equal(await page.locator('.retrieval-query-form label:nth-of-type(3) input').inputValue(), 'CT', '提交后模态筛选条件应保留');
   await page.locator('.retrieval-results .admin-row').last().scrollIntoViewIfNeeded();
   await page.screenshot({ path: `${outputDirectory}/external-pacs-query-results.png`, fullPage: true });
 

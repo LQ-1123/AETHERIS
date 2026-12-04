@@ -265,6 +265,21 @@ export function installQueueAcceptanceMock(): void {
     }
     if (command === 'list_users') return [];
     if (command === 'list_password_reset_requests') return [];
+    if (command === 'list_series_sources') return [];
+    if (command === 'get_admin_overview') {
+      return {
+        counts: {
+          pending_devices: 0, active_devices: 2, disabled_devices: 0, retrieval_sources: 1,
+          total_users: 0, active_users: 0, pending_password_resets: 0, unattributed_series: 0,
+          today_studies: 2, pending_routes: 0, online_routes: 0, dead_letter_deliveries: 0,
+          failed_retrieval_jobs: 0, failed_transform_jobs: 0, pending_purge_requests: 0,
+        },
+        storage_used_percent: 42.0,
+        storage_total_bytes: 2_000_000_000_000,
+        storage_available_bytes: 1_160_000_000_000,
+        local_node: { ae_title: 'LOCAL_PACS', listen_host: '127.0.0.1', listen_port: 11112 },
+      };
+    }
     if (command === 'retrieval_get') {
       const path = String(args.path ?? '');
       if (path === 'jobs') {
@@ -328,6 +343,7 @@ export function installQueueAcceptanceMock(): void {
     if (command === 'list_segmentation_masks' || command === 'list_segmentation_volume') return [];
     if (command === 'list_patients' || command === 'list_report_templates') return [];
     if (command === 'plugin:event|listen') return 1;
+    if (command === 'open_admin_window') throw new Error('浏览器验收模式降级为弹窗');
     if (command === 'plugin:event|unlisten' || command === 'close_series') return null;
     return null;
   };

@@ -1,5 +1,7 @@
 //! Device-scoped clinical access, diagnostic work queue and reports.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -568,6 +570,191 @@ pub async fn set_device_status(
     } else {
         Ok(())
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateDevice<'a> {
+    pub name: &'a str,
+    pub calling_ae_title: Option<&'a str>,
+    pub source_ip: &'a str,
+    pub modality_hint: Option<&'a str>,
+}
+
+pub async fn update_device(
+    pool: &PgPool,
+    institution_id: i64,
+    id: Uuid,
+    input: UpdateDevice<'_>,
+) -> Result<DicomDevice, DbError> {
+    let name = input.name.trim();
+    let source_ip = input.source_ip.trim();
+    let modality_hint = input
+        .modality_hint
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if name.is_empty() || source_ip.is_empty() {
+        return Err(DbError::Invalid("设备名称与来源 IP 不能为空".to_owned()));
+    }
+    let mut tx = pool.begin().await?;
+    let current = sqlx::query_as::<_, DicomDevice>(
+        r#"SELECT d.id,d.institution_id,d.name,d.calling_ae_title,d.source_ip,d.modality_hint,d.status,
+                  d.is_retrieval_source,d.retrieval_port,d.retrieval_use_tls,d.retrieval_ca_pem,
+                  d.first_seen_at,d.last_seen_at,d.approved_at,
+                  (SELECT count(*) FROM series se WHERE se.source_device_fk=d.id) linked_series_count
+           FROM dicom_devices d
+           WHERE d.institution_id=$1 AND d.id=$2
+           FOR UPDATE"#,
+    )
+    .bind(institution_id)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(DbError::NotFound)?;
+
+    let next_ae = match input.calling_ae_title.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(ae) if ae != current.calling_ae_title => {
+            if current.status != "pending" {
+                return Err(DbError::Conflict(
+                    "已批准或已禁用设备不可修改 AE Title".to_owned(),
+                ));
+            }
+            if ae.chars().count() > 16 {
+                return Err(DbError::Invalid("AE Title 不能超过 16 个字符".to_owned()));
+            }
+            ae.to_owned()
+        }
+        _ => current.calling_ae_title.clone(),
+    };
+
+    let updated = sqlx::query_as::<_, DicomDevice>(
+        r#"UPDATE dicom_devices
+           SET name=$3, calling_ae_title=$4, source_ip=$5, modality_hint=$6, updated_at=now()
+           WHERE institution_id=$1 AND id=$2
+           RETURNING id,institution_id,name,calling_ae_title,source_ip,modality_hint,status,
+                     is_retrieval_source,retrieval_port,retrieval_use_tls,retrieval_ca_pem,
+                     first_seen_at,last_seen_at,approved_at,
+                     (SELECT count(*) FROM series se WHERE se.source_device_fk=id) linked_series_count"#,
+    )
+    .bind(institution_id)
+    .bind(id)
+    .bind(name)
+    .bind(&next_ae)
+    .bind(source_ip)
+    .bind(modality_hint)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|error| match error {
+        sqlx::Error::Database(db) if db.is_unique_violation() => {
+            DbError::Conflict("设备已存在（同 AE Title + 来源 IP）".to_owned())
+        }
+        other => DbError::from(other),
+    })?;
+    tx.commit().await?;
+    Ok(updated)
+}
+
+pub async fn delete_device(
+    pool: &PgPool,
+    institution_id: i64,
+    id: Uuid,
+) -> Result<DicomDevice, DbError> {
+    let mut tx = pool.begin().await?;
+    let device = sqlx::query_as::<_, DicomDevice>(
+        r#"SELECT d.id,d.institution_id,d.name,d.calling_ae_title,d.source_ip,d.modality_hint,d.status,
+                  d.is_retrieval_source,d.retrieval_port,d.retrieval_use_tls,d.retrieval_ca_pem,
+                  d.first_seen_at,d.last_seen_at,d.approved_at,
+                  (SELECT count(*) FROM series se WHERE se.source_device_fk=d.id) linked_series_count
+           FROM dicom_devices d
+           WHERE d.institution_id=$1 AND d.id=$2
+           FOR UPDATE"#,
+    )
+    .bind(institution_id)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(DbError::NotFound)?;
+
+    if device.is_retrieval_source {
+        return Err(DbError::Conflict(
+            "该设备已启用外部 PACS 检索源，请先停用检索源后再删除".to_owned(),
+        ));
+    }
+    if device.linked_series_count > 0 {
+        return Err(DbError::Conflict(format!(
+            "该设备已关联 {} 个影像序列，禁止删除（可使用禁用功能）",
+            device.linked_series_count
+        )));
+    }
+    let route_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM dicom_route_destinations WHERE institution_id=$1 AND device_fk=$2",
+    )
+    .bind(institution_id)
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if route_count > 0 {
+        return Err(DbError::Conflict(format!(
+            "该设备仍被 {route_count} 个 Router 目的地引用，请先解除关联后再删除"
+        )));
+    }
+    sqlx::query("DELETE FROM user_device_grants WHERE device_fk=$1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM dicom_devices WHERE institution_id=$1 AND id=$2")
+        .bind(institution_id)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(device)
+}
+
+pub async fn list_all_user_device_grants(
+    pool: &PgPool,
+    institution_id: i64,
+) -> Result<HashMap<i64, Vec<Uuid>>, DbError> {
+    let rows = sqlx::query(
+        r#"SELECT g.user_fk, g.device_fk
+           FROM user_device_grants g
+           JOIN users u ON u.id=g.user_fk
+           JOIN dicom_devices d ON d.id=g.device_fk
+           WHERE u.institution_id=$1 AND d.institution_id=$1
+           ORDER BY g.user_fk, g.device_fk"#,
+    )
+    .bind(institution_id)
+    .fetch_all(pool)
+    .await?;
+    let mut map: HashMap<i64, Vec<Uuid>> = HashMap::new();
+    for row in rows {
+        let user_id: i64 = row.try_get("user_fk")?;
+        let device_id: Uuid = row.try_get("device_fk")?;
+        map.entry(user_id).or_default().push(device_id);
+    }
+    Ok(map)
+}
+
+pub async fn list_all_user_permissions(
+    pool: &PgPool,
+    institution_id: i64,
+) -> Result<HashMap<i64, Vec<String>>, DbError> {
+    let rows = sqlx::query(
+        r#"SELECT p.user_fk, p.permission
+           FROM user_permission_grants p
+           JOIN users u ON u.id=p.user_fk
+           WHERE u.institution_id=$1
+           ORDER BY p.user_fk, p.permission"#,
+    )
+    .bind(institution_id)
+    .fetch_all(pool)
+    .await?;
+    let mut map: HashMap<i64, Vec<String>> = HashMap::new();
+    for row in rows {
+        let user_id: i64 = row.try_get("user_fk")?;
+        let permission: String = row.try_get("permission")?;
+        map.entry(user_id).or_default().push(permission);
+    }
+    Ok(map)
 }
 
 pub async fn user_device_grants(
@@ -1651,6 +1838,72 @@ pub struct SaveReportTemplateDraftParams<'a> {
     pub source: &'a Value,
 }
 
+pub struct CreateReportTemplateParams<'a> {
+    pub institution_id: i64,
+    pub actor_id: i64,
+    pub name: &'a str,
+    pub modality: &'a str,
+    pub body_part: Option<&'a str>,
+    pub structure: &'a Value,
+    pub source: &'a Value,
+}
+
+pub async fn create_report_template(
+    pool: &PgPool,
+    params: CreateReportTemplateParams<'_>,
+) -> Result<ReportTemplate, DbError> {
+    let CreateReportTemplateParams {
+        institution_id,
+        actor_id,
+        name,
+        modality,
+        body_part,
+        structure,
+        source,
+    } = params;
+    let id = Uuid::new_v4();
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        r#"INSERT INTO report_templates
+             (id,institution_id,name,modality,body_part,version,structure,builtin,status,active_version,revision,source)
+           VALUES ($1,$2,$3,$4,$5,1,$6,false,'draft',1,1,$7)"#,
+    )
+    .bind(id)
+    .bind(institution_id)
+    .bind(name)
+    .bind(modality)
+    .bind(body_part)
+    .bind(structure)
+    .bind(source)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        r#"INSERT INTO report_template_drafts
+             (template_fk,base_version,name,modality,body_part,structure,source,created_by)
+           VALUES ($1,1,$2,$3,$4,$5,$6,$7)"#,
+    )
+    .bind(id)
+    .bind(name)
+    .bind(modality)
+    .bind(body_part)
+    .bind(structure)
+    .bind(source)
+    .bind(actor_id)
+    .execute(&mut *tx)
+    .await?;
+    let created = sqlx::query_as::<_, ReportTemplate>(
+        r#"SELECT t.id,t.name,t.modality,t.body_part,t.version,t.structure,t.builtin,
+                  t.status,t.active_version,t.revision,t.source,true AS draft_exists
+           FROM report_templates t WHERE t.id=$1 AND t.institution_id=$2"#,
+    )
+    .bind(id)
+    .bind(institution_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(created)
+}
+
 pub async fn publish_report_template(
     pool: &PgPool,
     institution_id: i64,
@@ -2225,4 +2478,180 @@ pub async fn sign_report(
     Err(DbError::Conflict(
         "报告必须提交审核，并由非作者审核人签发".to_owned(),
     ))
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct AuditLogRow {
+    pub id: i64,
+    pub occurred_at: DateTime<Utc>,
+    pub user_id: Option<i64>,
+    pub username: Option<String>,
+    pub action: String,
+    pub outcome: String,
+    pub patient_id: Option<String>,
+    pub study_instance_uid: Option<String>,
+    pub series_instance_uid: Option<String>,
+    pub sop_instance_uid: Option<String>,
+    pub client_ip: Option<String>,
+    pub detail: Value,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AuditLogFilter {
+    pub username: Option<String>,
+    pub action: Option<String>,
+    pub outcome: Option<String>,
+    pub patient_id: Option<String>,
+    pub date_from: Option<NaiveDate>,
+    pub date_to: Option<NaiveDate>,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+pub async fn query_audit_logs(
+    pool: &PgPool,
+    institution_id: i64,
+    filter: &AuditLogFilter,
+) -> Result<(Vec<AuditLogRow>, i64), DbError> {
+    let username = filter
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let action = filter
+        .action
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let outcome = filter
+        .outcome
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let patient_id = filter
+        .patient_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let limit = filter.limit.clamp(1, 500);
+    let offset = filter.offset.max(0);
+
+    let total: i64 = sqlx::query_scalar(
+        r#"SELECT count(*)
+           FROM audit_log a
+           LEFT JOIN institutions inst ON inst.id = a.institution_id
+           WHERE a.institution_id=$1
+             AND ($2::TEXT IS NULL OR COALESCE(a.username,'') ILIKE '%' || $2 || '%')
+             AND ($3::TEXT IS NULL OR a.action=$3)
+             AND ($4::TEXT IS NULL OR a.outcome=$4)
+             AND ($5::TEXT IS NULL OR COALESCE(a.patient_id,'') ILIKE '%' || $5 || '%')
+             AND ($6::DATE IS NULL OR (a.occurred_at AT TIME ZONE COALESCE(inst.timezone,'UTC'))::date >= $6)
+             AND ($7::DATE IS NULL OR (a.occurred_at AT TIME ZONE COALESCE(inst.timezone,'UTC'))::date <= $7)"#,
+    )
+    .bind(institution_id)
+    .bind(username)
+    .bind(action)
+    .bind(outcome)
+    .bind(patient_id)
+    .bind(filter.date_from)
+    .bind(filter.date_to)
+    .fetch_one(pool)
+    .await?;
+
+    let rows = sqlx::query_as::<_, AuditLogRow>(
+        r#"SELECT a.id, a.occurred_at, a.user_fk AS user_id, a.username, a.action, a.outcome,
+                  a.patient_id, a.study_instance_uid, a.series_instance_uid, a.sop_instance_uid,
+                  a.client_ip, a.detail
+           FROM audit_log a
+           LEFT JOIN institutions inst ON inst.id = a.institution_id
+           WHERE a.institution_id=$1
+             AND ($2::TEXT IS NULL OR COALESCE(a.username,'') ILIKE '%' || $2 || '%')
+             AND ($3::TEXT IS NULL OR a.action=$3)
+             AND ($4::TEXT IS NULL OR a.outcome=$4)
+             AND ($5::TEXT IS NULL OR COALESCE(a.patient_id,'') ILIKE '%' || $5 || '%')
+             AND ($6::DATE IS NULL OR (a.occurred_at AT TIME ZONE COALESCE(inst.timezone,'UTC'))::date >= $6)
+             AND ($7::DATE IS NULL OR (a.occurred_at AT TIME ZONE COALESCE(inst.timezone,'UTC'))::date <= $7)
+           ORDER BY a.occurred_at DESC, a.id DESC
+           LIMIT $8 OFFSET $9"#,
+    )
+    .bind(institution_id)
+    .bind(username)
+    .bind(action)
+    .bind(outcome)
+    .bind(patient_id)
+    .bind(filter.date_from)
+    .bind(filter.date_to)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+
+    Ok((rows, total))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AdminOverviewCounts {
+    pub pending_devices: i64,
+    pub active_devices: i64,
+    pub disabled_devices: i64,
+    pub retrieval_sources: i64,
+    pub total_users: i64,
+    pub active_users: i64,
+    pub pending_password_resets: i64,
+    pub unattributed_series: i64,
+    pub today_studies: i64,
+    pub pending_routes: i64,
+    pub online_routes: i64,
+    pub dead_letter_deliveries: i64,
+    pub failed_retrieval_jobs: i64,
+    pub failed_transform_jobs: i64,
+    pub pending_purge_requests: i64,
+}
+
+pub async fn admin_overview_counts(
+    pool: &PgPool,
+    institution_id: i64,
+) -> Result<AdminOverviewCounts, DbError> {
+    let row = sqlx::query(
+        r#"SELECT
+             (SELECT count(*) FROM dicom_devices WHERE institution_id=$1 AND status='pending') AS pending_devices,
+             (SELECT count(*) FROM dicom_devices WHERE institution_id=$1 AND status='active') AS active_devices,
+             (SELECT count(*) FROM dicom_devices WHERE institution_id=$1 AND status='disabled') AS disabled_devices,
+             (SELECT count(*) FROM dicom_devices WHERE institution_id=$1 AND status='active' AND is_retrieval_source) AS retrieval_sources,
+             (SELECT count(*) FROM users WHERE institution_id=$1) AS total_users,
+             (SELECT count(*) FROM users WHERE institution_id=$1 AND is_active) AS active_users,
+             (SELECT count(*) FROM password_reset_requests WHERE institution_id=$1 AND status='pending') AS pending_password_resets,
+             (SELECT count(*) FROM series se JOIN studies st ON st.id=se.study_fk
+              WHERE st.institution_id=$1 AND se.source_status IN ('legacy_unattributed','needs_review')) AS unattributed_series,
+             (SELECT count(*) FROM studies st JOIN institutions inst ON inst.id=st.institution_id
+              WHERE st.institution_id=$1
+                AND (st.created_at AT TIME ZONE inst.timezone)::date = (now() AT TIME ZONE inst.timezone)::date) AS today_studies,
+             (SELECT count(*) FROM dicom_route_destinations WHERE institution_id=$1 AND approval_status='pending') AS pending_routes,
+             (SELECT count(*) FROM dicom_route_destinations WHERE institution_id=$1 AND approval_status='approved' AND enabled AND status='online') AS online_routes,
+             (SELECT count(*) FROM dicom_route_deliveries WHERE institution_id=$1 AND status='dead_letter') AS dead_letter_deliveries,
+             (SELECT count(*) FROM background_jobs WHERE institution_id=$1 AND kind='retrieval' AND status='failed') AS failed_retrieval_jobs,
+             (SELECT count(*) FROM dicom_transform_jobs WHERE institution_id=$1 AND status='failed') AS failed_transform_jobs,
+             (SELECT count(*) FROM dicom_purge_requests WHERE institution_id=$1 AND status='pending') AS pending_purge_requests"#,
+    )
+    .bind(institution_id)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(AdminOverviewCounts {
+        pending_devices: row.try_get("pending_devices")?,
+        active_devices: row.try_get("active_devices")?,
+        disabled_devices: row.try_get("disabled_devices")?,
+        retrieval_sources: row.try_get("retrieval_sources")?,
+        total_users: row.try_get("total_users")?,
+        active_users: row.try_get("active_users")?,
+        pending_password_resets: row.try_get("pending_password_resets")?,
+        unattributed_series: row.try_get("unattributed_series")?,
+        today_studies: row.try_get("today_studies")?,
+        pending_routes: row.try_get("pending_routes")?,
+        online_routes: row.try_get("online_routes")?,
+        dead_letter_deliveries: row.try_get("dead_letter_deliveries")?,
+        failed_retrieval_jobs: row.try_get("failed_retrieval_jobs")?,
+        failed_transform_jobs: row.try_get("failed_transform_jobs")?,
+        pending_purge_requests: row.try_get("pending_purge_requests")?,
+    })
 }

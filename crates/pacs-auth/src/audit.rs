@@ -46,7 +46,10 @@ pub enum Action {
     SegmentationMaskUpdated,
     DeviceApproved,
     DeviceRegistered,
+    DeviceUpdated,
+    DeviceDeleted,
     DeviceGrantChanged,
+    SessionsRevoked,
     RouterConfigurationChanged,
     InstitutionSettingsChanged,
     WorkItemClaimed,
@@ -59,6 +62,7 @@ pub enum Action {
     ReportReturned,
     ReportSigned,
     ReportAmendmentStarted,
+    ReportTemplateCreated,
     ReportTemplateDrafted,
     ReportTemplatePublished,
     ReportTemplateArchived,
@@ -93,7 +97,10 @@ impl Action {
             Self::SegmentationMaskUpdated => "segmentation_mask_updated",
             Self::DeviceApproved => "device_approved",
             Self::DeviceRegistered => "device_registered",
+            Self::DeviceUpdated => "device_updated",
+            Self::DeviceDeleted => "device_deleted",
             Self::DeviceGrantChanged => "device_grant_changed",
+            Self::SessionsRevoked => "sessions_revoked",
             Self::RouterConfigurationChanged => "router_configuration_changed",
             Self::InstitutionSettingsChanged => "institution_settings_changed",
             Self::WorkItemClaimed => "work_item_claimed",
@@ -106,6 +113,7 @@ impl Action {
             Self::ReportReturned => "report_returned",
             Self::ReportSigned => "report_signed",
             Self::ReportAmendmentStarted => "report_amendment_started",
+            Self::ReportTemplateCreated => "report_template_created",
             Self::ReportTemplateDrafted => "report_template_drafted",
             Self::ReportTemplatePublished => "report_template_published",
             Self::ReportTemplateArchived => "report_template_archived",
@@ -139,6 +147,7 @@ impl Outcome {
 /// 一条待写入的审计记录。
 #[derive(Debug, Clone, Default)]
 pub struct Entry {
+    pub institution_id: Option<i64>,
     pub user_id: Option<i64>,
     /// 用户名快照。用户被删后外键会置空,但「是谁做的」必须留下来。
     pub username: Option<String>,
@@ -168,6 +177,11 @@ impl Entry {
             username: Some(username.into()),
             ..Self::default()
         }
+    }
+
+    pub fn with_institution(mut self, institution_id: i64) -> Self {
+        self.institution_id = Some(institution_id);
+        self
     }
 
     pub fn with_study(mut self, study_instance_uid: impl Into<String>) -> Self {
@@ -211,11 +225,14 @@ pub async fn record(pool: &PgPool, action: Action, outcome: Outcome, entry: Entr
     let result = sqlx::query(
         r#"
         INSERT INTO audit_log (
-            user_fk, username, action, outcome,
+            institution_id, user_fk, username, action, outcome,
             patient_id, study_instance_uid, series_instance_uid, sop_instance_uid,
             client_ip, user_agent, detail
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        VALUES (
+            COALESCE($12, (SELECT institution_id FROM users WHERE id = $1), 1),
+            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
+        )
         "#,
     )
     .bind(entry.user_id)
@@ -229,6 +246,7 @@ pub async fn record(pool: &PgPool, action: Action, outcome: Outcome, entry: Entr
     .bind(entry.client_ip)
     .bind(&entry.user_agent)
     .bind(&detail)
+    .bind(entry.institution_id)
     .execute(pool)
     .await;
 
@@ -283,12 +301,19 @@ mod tests {
             Action::SegmentationDeleted,
             Action::SegmentationTagsUpdated,
             Action::SegmentationMaskUpdated,
+            Action::DeviceApproved,
+            Action::DeviceRegistered,
+            Action::DeviceUpdated,
+            Action::DeviceDeleted,
+            Action::DeviceGrantChanged,
+            Action::SessionsRevoked,
             Action::InstitutionSettingsChanged,
             Action::ReportDrafted,
             Action::ReportAiGenerated,
             Action::ReportReturned,
             Action::ReportSigned,
             Action::ReportAmendmentStarted,
+            Action::ReportTemplateCreated,
             Action::ReportTemplateDrafted,
             Action::ReportTemplatePublished,
             Action::ReportTemplateArchived,

@@ -614,6 +614,29 @@ impl RemoteState {
         self.get_json(url).await
     }
 
+    pub async fn create_admin_report_template(
+        &self,
+        name: &str,
+        modality: &str,
+        body_part: Option<&str>,
+        structure: &serde_json::Value,
+        source: &serde_json::Value,
+    ) -> Result<ReportTemplate, RemoteError> {
+        let url = self.session_url("api/v1/report-templates/manage").await?;
+        self.authorized_json(
+            Method::POST,
+            url,
+            Some(serde_json::json!({
+                "name": name,
+                "modality": modality,
+                "body_part": body_part,
+                "structure": structure,
+                "source": source,
+            })),
+        )
+        .await
+    }
+
     pub async fn save_admin_report_template(
         &self,
         template_id: &str,
@@ -1274,6 +1297,82 @@ impl RemoteState {
         Ok(())
     }
 
+    pub async fn update_device(
+        &self,
+        device_id: &str,
+        name: &str,
+        calling_ae_title: Option<&str>,
+        source_ip: &str,
+        modality_hint: Option<&str>,
+    ) -> Result<DicomDevice, RemoteError> {
+        let url = self
+            .session_url(&format!("api/v1/devices/{device_id}"))
+            .await?;
+        self.authorized_json(
+            Method::PUT,
+            url,
+            Some(serde_json::json!({
+                "name": name,
+                "calling_ae_title": calling_ae_title,
+                "source_ip": source_ip,
+                "modality_hint": modality_hint,
+            })),
+        )
+        .await
+    }
+
+    pub async fn delete_device(&self, device_id: &str) -> Result<(), RemoteError> {
+        let url = self
+            .session_url(&format!("api/v1/devices/{device_id}"))
+            .await?;
+        self.authorized_request(Method::DELETE, url, None).await?;
+        Ok(())
+    }
+
+    pub async fn get_admin_overview(&self) -> Result<serde_json::Value, RemoteError> {
+        let url = self.session_url("api/v1/admin/overview").await?;
+        self.get_json(url).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn list_audit_logs(
+        &self,
+        username: Option<&str>,
+        action: Option<&str>,
+        outcome: Option<&str>,
+        patient_id: Option<&str>,
+        date_from: Option<&str>,
+        date_to: Option<&str>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<serde_json::Value, RemoteError> {
+        let mut url = self.session_url("api/v1/audit-logs").await?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            if let Some(value) = username.filter(|v| !v.trim().is_empty()) {
+                pairs.append_pair("username", value);
+            }
+            if let Some(value) = action.filter(|v| !v.trim().is_empty()) {
+                pairs.append_pair("action", value);
+            }
+            if let Some(value) = outcome.filter(|v| !v.trim().is_empty()) {
+                pairs.append_pair("outcome", value);
+            }
+            if let Some(value) = patient_id.filter(|v| !v.trim().is_empty()) {
+                pairs.append_pair("patient_id", value);
+            }
+            if let Some(value) = date_from.filter(|v| !v.trim().is_empty()) {
+                pairs.append_pair("date_from", value);
+            }
+            if let Some(value) = date_to.filter(|v| !v.trim().is_empty()) {
+                pairs.append_pair("date_to", value);
+            }
+            pairs.append_pair("limit", &limit.to_string());
+            pairs.append_pair("offset", &offset.to_string());
+        }
+        self.get_json(url).await
+    }
+
     pub async fn list_series_sources(
         &self,
         unattributed: bool,
@@ -1313,6 +1412,17 @@ impl RemoteState {
     pub async fn institution_settings(&self) -> Result<InstitutionSettings, RemoteError> {
         let url = self.session_url("api/v1/institution/settings").await?;
         self.get_json(url).await
+    }
+
+    pub async fn test_institution_llm(
+        &self,
+        llm: &InstitutionLlmUpdate,
+    ) -> Result<serde_json::Value, RemoteError> {
+        let url = self
+            .session_url("api/v1/institution/settings/test-llm")
+            .await?;
+        self.authorized_json(Method::POST, url, Some(serde_json::json!(llm)))
+            .await
     }
 
     pub async fn update_institution_settings(
@@ -1412,6 +1522,24 @@ impl RemoteState {
             Some(serde_json::json!({ "permissions": permissions })),
         )
         .await
+    }
+
+    pub async fn list_all_user_permissions(&self) -> Result<serde_json::Value, RemoteError> {
+        let url = self.session_url("api/v1/users/permissions").await?;
+        self.get_json(url).await
+    }
+
+    pub async fn list_all_user_device_grants(&self) -> Result<serde_json::Value, RemoteError> {
+        let url = self.session_url("api/v1/users/device-grants").await?;
+        self.get_json(url).await
+    }
+
+    pub async fn revoke_user_sessions(&self, user_id: i64) -> Result<(), RemoteError> {
+        let url = self
+            .session_url(&format!("api/v1/users/{user_id}/revoke-sessions"))
+            .await?;
+        self.authorized_request(Method::POST, url, None).await?;
+        Ok(())
     }
 
     pub async fn list_user_device_grants(&self, user_id: i64) -> Result<Vec<String>, RemoteError> {
@@ -1987,10 +2115,50 @@ impl RemoteState {
     }
 
     pub async fn lifecycle_get(&self, path: &str) -> Result<serde_json::Value, RemoteError> {
+        validate_relative_proxy_path(path)?;
         let url = self
             .session_url(&format!("api/v1/lifecycle/{path}"))
             .await?;
         self.get_json(url).await
+    }
+
+    pub async fn service_accounts_get(&self, path: &str) -> Result<serde_json::Value, RemoteError> {
+        validate_relative_proxy_path(path)?;
+        let suffix = if path.is_empty() {
+            "api/v1/service-accounts".to_owned()
+        } else {
+            format!("api/v1/service-accounts/{path}")
+        };
+        let url = self.session_url(&suffix).await?;
+        self.get_json(url).await
+    }
+
+    pub async fn service_accounts_write(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, RemoteError> {
+        validate_relative_proxy_path(path)?;
+        let suffix = if path.is_empty() {
+            "api/v1/service-accounts".to_owned()
+        } else {
+            format!("api/v1/service-accounts/{path}")
+        };
+        let url = self.session_url(&suffix).await?;
+        self.authorized_json(method, url, body).await
+    }
+
+    pub async fn service_accounts_delete(&self, path: &str) -> Result<(), RemoteError> {
+        validate_relative_proxy_path(path)?;
+        let suffix = if path.is_empty() {
+            "api/v1/service-accounts".to_owned()
+        } else {
+            format!("api/v1/service-accounts/{path}")
+        };
+        let url = self.session_url(&suffix).await?;
+        self.authorized_request(Method::DELETE, url, None).await?;
+        Ok(())
     }
 
     pub async fn lifecycle_write(
@@ -2226,6 +2394,19 @@ fn client_for(server_url: &str, ca_cert_path: Option<&Path>) -> Result<(Client, 
         .build()
         .map_err(|error| RemoteError::Request(error.to_string()))?;
     Ok((client, base_url))
+}
+
+fn validate_relative_proxy_path(path: &str) -> Result<(), RemoteError> {
+    let path_part = path.split('?').next().unwrap_or(path);
+    if path.starts_with('/')
+        || path.contains('\\')
+        || path.contains("://")
+        || path.contains('@')
+        || path_part.split('/').any(|seg| seg == "..")
+    {
+        return Err(RemoteError::InvalidUrl("代理路径无效".to_owned()));
+    }
+    Ok(())
 }
 
 fn endpoint(base: &Url, path: &str) -> Result<Url, RemoteError> {

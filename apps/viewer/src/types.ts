@@ -521,6 +521,17 @@ export interface LifecycleSummary {
   quarantine_bytes: number;
   active_legal_holds: number;
   pending_purge_requests: number;
+  storage_used_percent?: number | null;
+  storage_total_bytes?: number | null;
+  storage_available_bytes?: number | null;
+}
+
+export interface LifecycleStudyFilter {
+  q?: string;
+  tier?: StorageTier | '';
+  legal_hold?: boolean;
+  limit?: number;
+  offset?: number;
 }
 
 export interface LifecyclePolicy {
@@ -587,6 +598,10 @@ export interface PurgeRequest {
   requested_at: string;
   approved_at: string | null;
   completed_at: string | null;
+  patient_name?: string | null;
+  patient_id?: string | null;
+  modalities?: string[];
+  actor_name?: string | null;
 }
 
 export interface LifecycleEvent {
@@ -598,6 +613,10 @@ export interface LifecycleEvent {
   job_id: string | null;
   details: Record<string, unknown>;
   created_at: string;
+  patient_name?: string | null;
+  patient_id?: string | null;
+  modalities?: string[];
+  actor_name?: string | null;
 }
 
 export interface LifecycleJob {
@@ -747,6 +766,8 @@ export interface TransformJob {
   error_message: string | null;
   created_at: string;
   completed_at: string | null;
+  actor_name?: string | null;
+  target_summary?: string | null;
 }
 
 export interface DicomRevision {
@@ -1149,4 +1170,100 @@ export interface PasswordResetRequest {
   reviewed_by: number | null;
   reviewer_name: string | null;
   reviewed_at: string | null;
+}
+
+export interface DeviceUpdateInput {
+  name: string;
+  calling_ae_title?: string | null;
+  source_ip: string;
+  modality_hint?: string | null;
+}
+
+export interface AdminOverviewCounts {
+  pending_devices: number;
+  active_devices: number;
+  disabled_devices: number;
+  retrieval_sources: number;
+  total_users: number;
+  active_users: number;
+  pending_password_resets: number;
+  unattributed_series: number;
+  today_studies: number;
+  pending_routes: number;
+  online_routes: number;
+  dead_letter_deliveries: number;
+  failed_retrieval_jobs: number;
+  failed_transform_jobs: number;
+  pending_purge_requests: number;
+}
+
+export interface AdminOverviewResponse {
+  counts: AdminOverviewCounts;
+  storage_used_percent: number | null;
+  storage_total_bytes: number | null;
+  storage_available_bytes: number | null;
+  local_node: LocalDicomNode | null;
+}
+
+export interface AuditLogEntry {
+  id: number;
+  occurred_at: string;
+  user_id: number | null;
+  username: string | null;
+  action: string;
+  outcome: 'success' | 'failure' | 'denied' | string;
+  patient_id: string | null;
+  study_instance_uid: string | null;
+  series_instance_uid: string | null;
+  sop_instance_uid: string | null;
+  client_ip: string | null;
+  detail: Record<string, unknown>;
+}
+
+export interface AuditLogPage {
+  items: AuditLogEntry[];
+  total: number;
+}
+
+export interface AuditLogFilter {
+  username?: string;
+  action?: string;
+  outcome?: string;
+  patient_id?: string;
+  date_from?: string;
+  date_to?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export type ApiScope = 'search' | 'read' | 'upload' | 'export' | 'route' | 'admin';
+
+export interface ServiceAccountRecord {
+  id: string;
+  institution_id: number;
+  name: string;
+  scopes: ApiScope[];
+  is_active: boolean;
+  expires_at: string | null;
+  created_at: string;
+  last_used_at: string | null;
+}
+
+export interface CreatedServiceAccount {
+  account: ServiceAccountRecord;
+  key_id: string;
+  api_key: string;
+}
+
+export interface CreatedServiceAccountKey {
+  key_id: string;
+  api_key: string;
+  expires_at: string | null;
+}
+
+export interface LlmTestResult {
+  ok: boolean;
+  latency_ms: number;
+  model: string;
+  message: string;
 }

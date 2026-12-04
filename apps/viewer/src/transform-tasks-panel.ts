@@ -4,8 +4,16 @@ import type { TransformJob } from './types';
 export class TransformTasksPanel {
   private timer: number | null = null;
   private active = false;
+  private lastJobs: TransformJob[] = [];
+  private statusFilter = '';
 
-  constructor(private readonly reportError: (message: string) => void) {}
+  constructor(private readonly reportError: (message: string) => void) {
+    const filter = document.getElementById('transform-tasks-filter') as HTMLSelectElement | null;
+    filter?.addEventListener('change', () => {
+      this.statusFilter = filter.value;
+      this.render(this.lastJobs);
+    });
+  }
 
   async activate(): Promise<void> {
     this.active = true;
@@ -23,8 +31,9 @@ export class TransformTasksPanel {
     status.textContent = '正在刷新';
     try {
       const jobs = await listTransformJobs();
+      this.lastJobs = jobs;
       this.render(jobs);
-      status.textContent = `${jobs.length} 项`;
+      status.textContent = `共 ${jobs.length} 项任务`;
       if (this.active && jobs.some((job) => job.status === 'queued' || job.status === 'running')) {
         this.timer = window.setTimeout(() => void this.refresh(), 1_500);
       }
@@ -44,14 +53,17 @@ export class TransformTasksPanel {
   private render(jobs: TransformJob[]): void {
     const container = element<HTMLElement>('transform-task-list');
     container.replaceChildren();
-    if (!jobs.length) {
+    const filtered = this.statusFilter
+      ? jobs.filter((job) => job.status === this.statusFilter)
+      : jobs;
+    if (!filtered.length) {
       const empty = document.createElement('p');
-      empty.className = 'admin-empty';
-      empty.textContent = '没有 DICOM 转换任务';
+      empty.className = 'empty-hint';
+      empty.textContent = jobs.length ? '当前筛选状态下没有转换任务' : '没有 DICOM 转换任务';
       container.append(empty);
       return;
     }
-    for (const job of jobs) {
+    for (const job of filtered) {
       const row = document.createElement('section');
       row.className = 'transform-task-row';
       row.dataset.status = job.status;
@@ -59,13 +71,16 @@ export class TransformTasksPanel {
       mode.textContent = job.mode === 'clinical_correction' ? '临床修订' : '版本回滚';
       const detail = document.createElement('div');
       detail.className = 'transform-task-detail';
-      const reason = document.createElement('span');
-      reason.textContent = job.reason;
-      const time = document.createElement('small');
-      time.textContent = new Date(job.created_at).toLocaleString('zh-CN');
-      detail.append(reason, time);
+      const titleLine = document.createElement('span');
+      const targetPart = job.target_summary ? `${job.target_summary} · ` : '';
+      titleLine.textContent = `${targetPart}${job.reason}`;
+      const metaLine = document.createElement('small');
+      const actorPart = job.actor_name ? `操作人 ${job.actor_name} · ` : '';
+      metaLine.textContent = `${actorPart}${new Date(job.created_at).toLocaleString('zh-CN', { hour12: false })}`;
+      detail.append(titleLine, metaLine);
       if (job.error_message) {
         const failure = document.createElement('small');
+        failure.className = 'transform-task-error';
         failure.textContent = job.error_message;
         detail.append(failure);
       }
