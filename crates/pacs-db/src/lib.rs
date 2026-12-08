@@ -170,11 +170,11 @@ pub use clinical::{
     list_report_template_versions, list_report_templates, list_report_templates_admin,
     list_report_versions, list_reports, list_retrieval_sources, list_series_sources,
     mark_report_ai_applied, move_destination_by_ae, observe_device, prepare_report_ai_run,
-    publish_report_template, query_audit_logs, record_dimse_origin, register_device,
-    release_study, release_work_item, replace_user_device_grants, resolve_series_source,
-    retrieval_source, return_report, save_report_template_draft, set_device_status, sign_report,
-    start_report_review, study_work_items, submit_report, update_device, update_report_draft,
-    user_device_grants, work_item_for_series,
+    publish_report_template, query_audit_logs, record_dimse_origin, register_device, release_study,
+    release_work_item, replace_user_device_grants, resolve_series_source, retrieval_source,
+    return_report, save_report_template_draft, set_device_status, sign_report, start_report_review,
+    study_work_items, submit_report, update_device, update_report_draft, user_device_grants,
+    work_item_for_series,
 };
 pub use exam_requests::{
     ExamRequest, ExamRequestInput, ExamRequestStudyCandidate, ExistingStudyExamRequestInput,

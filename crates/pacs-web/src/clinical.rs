@@ -823,17 +823,19 @@ async fn admin_overview(
     let counts = pacs_db::admin_overview_counts(&state.pool, identity.institution_id)
         .await
         .map_err(ApiError::db)?;
-    let (storage_used_percent, storage_total_bytes, storage_available_bytes) =
-        if let Some(store) = &state.store
-            && let (Ok(total), Ok(available)) =
-                (fs2::total_space(store.root()), available_space(store.root()))
-            && total > 0
-        {
-            let used_pct = ((total.saturating_sub(available)) as f64 / total as f64) * 100.0;
-            (Some(used_pct), Some(total), Some(available))
-        } else {
-            (None, None, None)
-        };
+    let (storage_used_percent, storage_total_bytes, storage_available_bytes) = if let Some(store) =
+        &state.store
+        && let (Ok(total), Ok(available)) = (
+            fs2::total_space(store.root()),
+            available_space(store.root()),
+        )
+        && total > 0
+    {
+        let used_pct = ((total.saturating_sub(available)) as f64 / total as f64) * 100.0;
+        (Some(used_pct), Some(total), Some(available))
+    } else {
+        (None, None, None)
+    };
     let local_node = state.dicom_node.as_ref().map(|node| AdminOverviewNode {
         ae_title: node.ae_title.clone(),
         listen_host: node.bind.ip().to_string(),
@@ -1634,7 +1636,11 @@ async fn test_institution_llm(
     let row = institution_settings_row(&state.pool, identity.institution_id).await?;
     let api_key = if req.clear_api_key {
         None
-    } else if let Some(new_key) = req.api_key.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()) {
+    } else if let Some(new_key) = req
+        .api_key
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+    {
         Some(new_key)
     } else {
         row.llm_api_key_ciphertext
@@ -1642,7 +1648,10 @@ async fn test_institution_llm(
             .map(crate::llm::open_api_key)
             .transpose()
             .map_err(|_| {
-                ApiError::service_unavailable("llm_configuration_error", "已保存的 LLM 密钥无法解密")
+                ApiError::service_unavailable(
+                    "llm_configuration_error",
+                    "已保存的 LLM 密钥无法解密",
+                )
             })?
     };
     let config = crate::llm::LlmConfig::from_stored(
@@ -1653,17 +1662,20 @@ async fn test_institution_llm(
         api_key,
     )
     .map_err(|_| ApiError::bad("llm_configuration_invalid", "LLM 配置无效"))?;
-    let probe = config.test_connection().await.map_err(|error| match error {
-        crate::llm::LlmError::UpstreamStatus(status) => ApiError::bad(
-            "llm_probe_failed",
-            format!("LLM 上游返回状态码 HTTP {status}"),
-        ),
-        crate::llm::LlmError::Upstream => ApiError::bad(
-            "llm_probe_failed",
-            "无法连接到 LLM 服务地址，请检查网络或 URL",
-        ),
-        _ => ApiError::bad("llm_probe_failed", "LLM 连通性测试失败"),
-    })?;
+    let probe = config
+        .test_connection()
+        .await
+        .map_err(|error| match error {
+            crate::llm::LlmError::UpstreamStatus(status) => ApiError::bad(
+                "llm_probe_failed",
+                format!("LLM 上游返回状态码 HTTP {status}"),
+            ),
+            crate::llm::LlmError::Upstream => ApiError::bad(
+                "llm_probe_failed",
+                "无法连接到 LLM 服务地址，请检查网络或 URL",
+            ),
+            _ => ApiError::bad("llm_probe_failed", "LLM 连通性测试失败"),
+        })?;
     Ok(Json(probe))
 }
 

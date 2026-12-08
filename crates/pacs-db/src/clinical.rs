@@ -611,7 +611,11 @@ pub async fn update_device(
     .await?
     .ok_or(DbError::NotFound)?;
 
-    let next_ae = match input.calling_ae_title.map(str::trim).filter(|value| !value.is_empty()) {
+    let next_ae = match input
+        .calling_ae_title
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         Some(ae) if ae != current.calling_ae_title => {
             if current.status != "pending" {
                 return Err(DbError::Conflict(

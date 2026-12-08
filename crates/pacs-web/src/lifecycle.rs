@@ -158,7 +158,10 @@ async fn summary(
         pacs_db::lifecycle_summary(&state.pool, institution(user.as_ref(), service.as_ref())?)
             .await?;
     if let Some(store) = &state.store
-        && let (Ok(total), Ok(available)) = (fs2::total_space(store.root()), available_space(store.root()))
+        && let (Ok(total), Ok(available)) = (
+            fs2::total_space(store.root()),
+            available_space(store.root()),
+        )
         && total > 0
     {
         result.storage_total_bytes = Some(total);
@@ -460,7 +463,12 @@ async fn list_studies(
     service: Option<Extension<ServiceIdentity>>,
     Query(query): Query<StudiesQuery>,
 ) -> Result<Json<Vec<pacs_db::LifecycleStudy>>, LifecycleError> {
-    let tier = match query.tier.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+    let tier = match query
+        .tier
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
         Some("hot") => Some(StorageTier::Hot),
         Some("cold") => Some(StorageTier::Cold),
         Some("quarantine") => Some(StorageTier::Quarantine),

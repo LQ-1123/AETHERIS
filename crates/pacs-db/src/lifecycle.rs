@@ -1321,7 +1321,11 @@ pub async fn list_lifecycle_events(
            WHERE e.institution_id=$1
            ORDER BY e.created_at DESC, e.id DESC
            LIMIT $2"#,
-    ).bind(institution_id).bind(limit.clamp(1,1000)).fetch_all(pool).await?;
+    )
+    .bind(institution_id)
+    .bind(limit.clamp(1, 1000))
+    .fetch_all(pool)
+    .await?;
     rows.iter()
         .map(|row| {
             Ok(LifecycleEvent {
