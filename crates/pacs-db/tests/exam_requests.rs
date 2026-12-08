@@ -374,7 +374,7 @@ async fn exam_request_for_study_can_bind_and_update_patient() {
     .unwrap();
     let placeholder_pid = format!("UNBOUND-{suffix}");
     let placeholder_pk: i64 = sqlx::query_scalar(
-        "INSERT INTO patients(institution_id,patient_id,patient_name,name_normalized) VALUES(1,$1,'','') RETURNING id",
+        "INSERT INTO patients(institution_id,patient_id,name) VALUES(1,$1,'') RETURNING id",
     )
     .bind(&placeholder_pid)
     .fetch_one(&pool)
